@@ -242,12 +242,59 @@ fn verify_board(path: &Path) -> Result<()> {
         ),
         ("/memory@0", "reg", "x", "0 0 0 8000000"),
         (
+            "/interrupt-controller@40000000",
+            "compatible",
+            "s",
+            "brcm,bcm2836-l1-intc",
+        ),
+        (
+            "/interrupt-controller@40000000",
+            "reg",
+            "x",
+            "0 40000000 0 100",
+        ),
+        (
+            "/interrupt-controller@40000000",
+            "#interrupt-cells",
+            "x",
+            "2",
+        ),
+        ("/interrupt-controller@40000000", "#address-cells", "x", "0"),
+        (
+            "/soc@7e000000/interrupt-controller@7e00b200",
+            "compatible",
+            "s",
+            "brcm,bcm2836-armctrl-ic",
+        ),
+        (
+            "/soc@7e000000/interrupt-controller@7e00b200",
+            "reg",
+            "x",
+            "7e00b200 200",
+        ),
+        (
+            "/soc@7e000000/interrupt-controller@7e00b200",
+            "#interrupt-cells",
+            "x",
+            "2",
+        ),
+        (
+            "/soc@7e000000/interrupt-controller@7e00b200",
+            "interrupts",
+            "x",
+            "8 4",
+        ),
+        (
             "/soc@7e000000",
             "ranges",
             "x",
             "7e000000 0 3f000000 1000000",
         ),
         ("/soc@7e000000/gpio@7e200000", "reg", "x", "7e200000 b4"),
+        ("/soc@7e000000/mmc@7e202000", "reg", "x", "7e202000 100"),
+        ("/soc@7e000000/mmc@7e202000", "interrupts", "x", "2 18"),
+        ("/soc@7e000000/mailbox@7e00b880", "reg", "x", "7e00b880 40"),
+        ("/soc@7e000000", "dma-ranges", "x", "c0000000 0 0 3f000000"),
         ("/soc@7e000000/aux@7e215000", "reg", "x", "7e215000 100"),
         ("/soc@7e000000/serial@7e201000", "reg", "x", "7e201000 200"),
         ("/soc@7e000000/serial@7e215040", "reg", "x", "7e215040 40"),
@@ -256,6 +303,19 @@ fn verify_board(path: &Path) -> Result<()> {
         ensure!(
             property(path, node, name, kind)? == expected,
             "wrong board {node}/{name}"
+        );
+    }
+    let local = "/interrupt-controller@40000000";
+    let local_phandle = property(path, local, "phandle", "x")?;
+    ensure!(local_phandle != "0", "zero local interrupt-domain phandle");
+    for node in [local, "/soc@7e000000/interrupt-controller@7e00b200"] {
+        ensure!(
+            property(path, node, "interrupt-parent", "x")? == local_phandle,
+            "wrong board {node}/interrupt-parent"
+        );
+        ensure!(
+            property(path, node, "interrupt-controller", "x")?.is_empty(),
+            "wrong board {node}/interrupt-controller"
         );
     }
     Ok(())
@@ -452,8 +512,62 @@ mod tests {
             .arg(&dtb)
             .arg("arch/aarch64/platform/raspberrypi-3b-plus/board.dts"))
         .unwrap();
-        let bytes = fs::read(dtb).unwrap();
+        verify_board(&dtb).unwrap();
+        let bytes = fs::read(&dtb).unwrap();
         let tree = crate::dtb::RuntimeDtb::from_bytes(&bytes).unwrap();
+        let peripheral_window = crate::dtb::MmioRange {
+            start: 0x3f00_0000,
+            size: 0x0100_0000,
+        };
+        let local_window = crate::dtb::MmioRange {
+            start: 0x4000_0000,
+            size: 0x100,
+        };
+        let irq = crate::bcm2837_interrupt_discovery_checks::discover(
+            &tree,
+            local_window,
+            peripheral_window,
+        )
+        .unwrap();
+        assert_eq!(irq.local, local_window);
+        assert_eq!(
+            irq.gpu,
+            crate::dtb::MmioRange {
+                start: 0x3f00_b200,
+                size: 0x200
+            }
+        );
+        assert_ne!(irq.gpu_phandle, 0);
+        assert!(
+            crate::bcm2837_interrupt_discovery_checks::discover(
+                &tree,
+                local_window,
+                crate::dtb::MmioRange {
+                    start: peripheral_window.start,
+                    size: 0xb3ff,
+                },
+            )
+            .is_err()
+        );
+        let sd =
+            crate::sdhost_discovery_checks::discover(&tree, peripheral_window, irq.gpu_phandle)
+                .unwrap()
+                .unwrap();
+        assert_eq!(sd.host.start, 0x3f20_2000);
+        assert_eq!(sd.mailbox.start, 0x3f00_b880);
+        assert_eq!((sd.host_irq, sd.mailbox_irq), ([2, 24], [0, 1]));
+        assert_eq!((sd.ram.bus, sd.ram.cpu), (0xc000_0000, 0));
+        assert!(
+            crate::sdhost_discovery_checks::discover(
+                &tree,
+                crate::dtb::MmioRange {
+                    start: peripheral_window.start,
+                    size: 0x1000,
+                },
+                irq.gpu_phandle,
+            )
+            .is_err()
+        );
         let pl011 = tree
             .fdt()
             .all_nodes()
@@ -470,6 +584,92 @@ mod tests {
             !tree
                 .enabled_nodes()
                 .any(|node| node.compatibles().any(|name| name == "arm,pl011"))
+        );
+        // PL011 registers are a device resource, not the surrounding mapping.
+        assert!(crate::uart_discovery_checks::parse_pl011(&tree, peripheral_window).is_none());
+        run(Command::new("fdtput").args(["-t", "s"]).arg(&dtb).args([
+            "/soc@7e000000/serial@7e201000",
+            "status",
+            "okay",
+        ]))
+        .unwrap();
+        let enabled = fs::read(&dtb).unwrap();
+        let enabled = crate::dtb::RuntimeDtb::from_bytes(&enabled).unwrap();
+        let registers =
+            crate::uart_discovery_checks::parse_pl011(&enabled, peripheral_window).unwrap();
+        assert_eq!(registers, tree.mmio_reg(&pl011, 0).unwrap());
+        assert_ne!(registers.start, peripheral_window.start);
+        assert!(
+            crate::uart_discovery_checks::parse_pl011(
+                &enabled,
+                crate::dtb::MmioRange {
+                    start: peripheral_window.start,
+                    size: registers.start + registers.size - peripheral_window.start - 1,
+                },
+            )
+            .is_none()
+        );
+        fs::write(&dtb, &bytes).unwrap();
+        assert!(
+            crate::sdhost_discovery_checks::discover(&tree, peripheral_window, irq.gpu_phandle + 1)
+                .is_err()
+        );
+        // A compiled, relocated tree must feed the same selected domain to SDHOST.
+        let local_node = "/interrupt-controller@40000000";
+        let gpu_node = "/soc@7e000000/interrupt-controller@7e00b200";
+        let put = |node: &str, name: &str, values: &[&str]| {
+            run(Command::new("fdtput")
+                .args(["-t", "x"])
+                .arg(&dtb)
+                .args([node, name])
+                .args(values))
+            .unwrap();
+        };
+        put(local_node, "reg", &["0", "41000000", "0", "100"]);
+        put(gpu_node, "reg", &["7e00c200", "200"]);
+        put(gpu_node, "interrupts", &["9", "4"]);
+        let relocated = fs::read(&dtb).unwrap();
+        let relocated = crate::dtb::RuntimeDtb::from_bytes(&relocated).unwrap();
+        let relocated_local = crate::dtb::MmioRange {
+            start: 0x4100_0000,
+            size: 0x100,
+        };
+        let irq = crate::bcm2837_interrupt_discovery_checks::discover(
+            &relocated,
+            relocated_local,
+            peripheral_window,
+        )
+        .unwrap();
+        assert_eq!(irq.gpu.start, 0x3f00_c200);
+        assert_eq!(irq.cascade_mask, 1 << 9);
+        assert!(
+            crate::sdhost_discovery_checks::discover(
+                &relocated,
+                peripheral_window,
+                irq.gpu_phandle
+            )
+            .unwrap()
+            .is_some()
+        );
+        assert!(
+            crate::bcm2837_interrupt_discovery_checks::discover(
+                &relocated,
+                local_window,
+                peripheral_window
+            )
+            .is_err()
+        );
+        fs::write(&dtb, &bytes).unwrap();
+        put(gpu_node, "interrupt-parent", &["0"]);
+        let invalid = fs::read(&dtb).unwrap();
+        let invalid = crate::dtb::RuntimeDtb::from_bytes(&invalid).unwrap();
+        assert!(
+            crate::bcm2837_interrupt_discovery_checks::discover(
+                &invalid,
+                local_window,
+                peripheral_window
+            )
+            .is_err()
         );
         for source in ["bcm2837_uart", "bcm2837_interrupts"] {
             let executable = directory.join(source);

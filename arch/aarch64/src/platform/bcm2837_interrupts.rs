@@ -1,57 +1,86 @@
-//! BCM2837 runtime: CPU0 GPU IRQ cascade and per-CPU timer/mailbox.
+//! BCM2837 interrupt controllers: CPU0 GPU IRQ cascade and per-CPU timer/mailbox.
 //! Register layout: BCM2835 ARM Peripherals and BCM2836 ARM-local peripherals.
 //! No GIC or PSCI is assumed. Firmware spin-table and watchdog live separately.
 
-use super::{BootPlatformInfo, PlatformInfo};
+use super::{InterruptMap, PlatformInfo};
 use crate::{
     console,
     interrupts::{Checkpoint, InterruptController, IrqEvents},
     mmio, mmu,
 };
 
-const LOCAL: usize = 0x4000_0000;
-const GPU: usize = 0x3f00_b200;
+// BCM2835 ARM interrupt-controller offsets, relative to its DTB reg base.
+const FIQ_CONTROL: usize = 0x0c;
+const ENABLE_IRQ_1: usize = 0x10;
+const ENABLE_IRQ_2: usize = 0x14;
+const ENABLE_BASIC: usize = 0x18;
+const DISABLE_IRQ_1: usize = 0x1c;
+const DISABLE_IRQ_2: usize = 0x20;
+const DISABLE_BASIC: usize = 0x24;
+const FIQ_ENABLE: u32 = 1 << 7;
 const TIMER_PENDING: u32 = 1 << 1; // Non-secure physical timer.
 const MAILBOX_PENDING: u32 = 1 << 4; // Current CPU mailbox 0.
-const GPU_PENDING: u32 = 1 << 8;
 
 /// BCM2837 local and GPU interrupt controller selected for Pi boot.
 pub(crate) struct Controller;
 
-/// Add the ARM-local interrupt window after the DTB supplies the SoC MMIO range.
-/// Returns nothing; pre-MMU and allocation-free. Only the primary interrupt
-/// slot is used; the DTB-mapped SoC range covers UART and GPU IRQ.
+fn bases(platform: &PlatformInfo) -> (usize, usize) {
+    let InterruptMap::Bcm2837 { local, gpu, .. } = platform.interrupts;
+    (local.start as usize, gpu.start as usize)
+}
 
-#[unsafe(link_section = ".boot.text")]
-pub(crate) fn boot_ranges(info: &mut BootPlatformInfo) {
-    info.irq_primary.start = LOCAL;
-    info.irq_primary.size = 0x1000;
-    info.irq_secondary.start = 0;
-    info.irq_secondary.size = 0;
+fn local_base() -> usize {
+    bases(super::info().expect("Pi interrupt platform not published")).0
 }
 
 fn read(pa: usize) -> u32 {
-    // SAFETY: these fixed BCM2837 registers have boot and runtime Device aliases.
+    // SAFETY: validated controller ranges have permanent Device aliases.
     unsafe { mmio::mmio_read32(mmu::phys_to_hva(pa)) }
 }
 fn write(pa: usize, value: u32) {
     // SAFETY: CPU0 owns these controller registers with local IRQ masked.
     unsafe { mmio::mmio_write32(mmu::phys_to_hva(pa), value) }
 }
+
+/// Check that a GPU source is IRQ-masked and all GPU FIQ routing is disabled.
+/// Late bootstrap only; reads mapped registers without allocation or DTB walks.
+/// # Arguments
+/// * `bank` - DT binding bank: 0 for BASIC, 1 or 2 for GPU IRQ banks.
+/// * `bit` - BASIC source 0..7, or bank-1/bank-2 source 0..31.
+/// # Returns
+/// True only for a valid masked source with FIQ disabled. Invalid bank/bit
+/// returns false before any shift or MMIO access.
+/// # Panics
+/// Called before immutable platform publication.
+pub(crate) fn gpu_irq_is_masked(bank: u32, bit: u32) -> bool {
+    let offset = match (bank, bit) {
+        (0, 0..=7) => ENABLE_BASIC,
+        (1, 0..=31) => ENABLE_IRQ_1,
+        (2, 0..=31) => ENABLE_IRQ_2,
+        _ => return false,
+    };
+    let (_, gpu) = bases(super::info().expect("Pi interrupt platform not published"));
+    read(gpu + offset) & (1 << bit) == 0 && read(gpu + FIQ_CONTROL) & FIQ_ENABLE == 0
+}
+
 impl InterruptController for Controller {
-    /// Initialize CPU0 interrupt routing; `_platform` has already mapped MMIO.
+    /// Initialize CPU0 interrupt routing from validated `platform` MMIO.
     /// Returns nothing. CPU0-only, IRQ-masked and allocation-free before CPU release.
-    fn init_global(_platform: &PlatformInfo) {
-        write(GPU + 0x1c, u32::MAX);
-        write(GPU + 0x20, u32::MAX);
-        write(GPU + 0x24, u32::MAX);
-        write(GPU + 0x0c, 0); // Disable GPU FIQ selection.
-        write(LOCAL + 0x0c, 0); // Route GPU IRQ to CPU0.
-        write(LOCAL, 0); // Crystal source, increment by one.
-        write(LOCAL + 8, 0x8000_0000); // 1:1 architected-counter prescaler.
+    fn init_global(platform: &PlatformInfo) {
+        let (local, gpu) = bases(platform);
+        write(gpu + DISABLE_IRQ_1, u32::MAX);
+        write(gpu + DISABLE_IRQ_2, u32::MAX);
+        write(gpu + DISABLE_BASIC, u32::MAX);
+        write(gpu + FIQ_CONTROL, 0); // Disable GPU FIQ selection.
+        write(local + 0x0c, 0); // Route GPU IRQ to CPU0.
+        write(local, 0); // Crystal source, increment by one.
+        write(local + 8, 0x8000_0000); // 1:1 architected-counter prescaler.
         console::enable_rx_interrupts();
         let irq = super::uart::bcm2837::runtime::gpu_irq();
-        write(GPU + 0x10 + (irq as usize / 32) * 4, 1 << (irq % 32));
+        write(
+            gpu + ENABLE_IRQ_1 + (irq as usize / 32) * 4,
+            1 << (irq % 32),
+        );
     }
 
     /// Enable the executing CPU's CNTPNSIRQ and mailbox0; return true on success.
@@ -61,9 +90,10 @@ impl InterruptController for Controller {
         if cpu >= 4 {
             return false;
         }
-        write(LOCAL + 0x40 + cpu * 4, TIMER_PENDING);
-        write(LOCAL + 0xc0 + cpu * 16, u32::MAX);
-        write(LOCAL + 0x50 + cpu * 4, 1);
+        let local = local_base();
+        write(local + 0x40 + cpu * 4, TIMER_PENDING);
+        write(local + 0xc0 + cpu * 16, u32::MAX);
+        write(local + 0x50 + cpu * 4, 1);
         true
     }
 
@@ -85,7 +115,7 @@ impl InterruptController for Controller {
         unsafe {
             core::arch::asm!("dsb ishst", options(nostack, preserves_flags));
         }
-        write(LOCAL + 0x80 + index * 16, 1);
+        write(local_base() + 0x80 + index * 16, 1);
         true
     }
 
@@ -100,12 +130,20 @@ impl InterruptController for Controller {
     fn acknowledge() -> Option<(Self::Token, IrqEvents)> {
         let cpu = crate::arch_current_cpu_hardware_id() as usize;
         assert!(cpu < 4, "invalid BCM2837 IRQ CPU");
-        let pending = read(LOCAL + 0x60 + cpu * 4);
+        let InterruptMap::Bcm2837 {
+            local,
+            cascade_mask,
+            ..
+        } = super::info()
+            .expect("Pi interrupt platform not published")
+            .interrupts;
+        let local = local.start as usize;
+        let pending = read(local + 0x60 + cpu * 4);
         let checkpoint = if pending & TIMER_PENDING != 0 {
             Some(Checkpoint::Timer)
         } else if pending & MAILBOX_PENDING != 0 {
             // Clear before scheduler work so a newly published request survives.
-            write(LOCAL + 0xc0 + cpu * 16, 1);
+            write(local + 0xc0 + cpu * 16, 1);
             Some(Checkpoint::SchedulerIpi)
         } else {
             None
@@ -113,7 +151,7 @@ impl InterruptController for Controller {
         Some((
             (),
             IrqEvents {
-                uart: cpu == 0 && pending & GPU_PENDING != 0,
+                uart: cpu == 0 && pending & cascade_mask != 0,
                 checkpoint,
                 unexpected: None,
             },

@@ -36,7 +36,7 @@ pub(crate) fn apply_fallback_platform_info(info: &mut BootPlatformInfo) {
         start: RAM_START,
         size: RAM_SIZE,
     };
-    info.uart = BootDeviceRange {
+    info.device_mmio = BootDeviceRange {
         start: UART_START,
         size: EMERGENCY_MMIO_SIZE,
     };

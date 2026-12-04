@@ -10,19 +10,27 @@ macro_rules! warn {
     };
 }
 
+const LOCAL: usize = 0x5100_0000;
+const GPU: usize = 0x5200_b200;
 
-#[derive(Default)]
-pub struct Range {
-    start: usize,
-    size: usize,
+#[derive(Clone, Copy)]
+pub struct DeviceRange {
+    pub start: u64,
+    pub size: u64,
 }
-#[derive(Default)]
-pub struct BootPlatformInfo {
-    uart: Range,
-    irq_primary: Range,
-    irq_secondary: Range,
+#[derive(Clone, Copy)]
+pub enum InterruptMap {
+    Bcm2837 {
+        local: DeviceRange,
+        gpu: DeviceRange,
+        gpu_phandle: u32,
+        cascade_mask: u32,
+    },
 }
-pub struct PlatformInfo;
+#[derive(Clone, Copy)]
+pub struct PlatformInfo {
+    interrupts: InterruptMap,
+}
 
 #[derive(Debug, PartialEq)]
 enum Event {
@@ -37,6 +45,9 @@ thread_local! {
     static PENDING: RefCell<u32> = const { RefCell::new(0) };
     static UART_IRQ: RefCell<u32> = const { RefCell::new(57) };
     static CPU: RefCell<usize> = const { RefCell::new(0) };
+    static PLATFORM: std::cell::OnceCell<&'static PlatformInfo> = const { std::cell::OnceCell::new() };
+    // FIQ, bank 1, bank 2, BASIC, in register-offset order.
+    static GPU_READS: RefCell<[u32; 4]> = const { RefCell::new([0; 4]) };
 }
 fn record(event: Event) {
     EVENTS.with_borrow_mut(|events| events.push(event));
@@ -49,7 +60,14 @@ mod mmio {
         if pa == 0x3f10001c {
             return 0x110;
         }
-        assert_eq!(pa, 0x40000060 + super::arch_current_cpu_hardware_id() * 4);
+        if (super::GPU + 0x0c..=super::GPU + 0x18).contains(&pa) {
+            assert!(pa.is_multiple_of(4));
+            return super::GPU_READS.with_borrow(|values| values[(pa - super::GPU - 0x0c) / 4]);
+        }
+        assert_eq!(
+            pa,
+            super::LOCAL + 0x60 + super::arch_current_cpu_hardware_id() * 4
+        );
         super::PENDING.with_borrow(|value| *value)
     }
     pub unsafe fn mmio_write32(pa: usize, value: u32) {
@@ -96,14 +114,37 @@ fn arch_current_cpu_hardware_id() -> usize {
 }
 
 mod platform {
-    pub(crate) use crate::controller as interrupt_controller;
     pub(crate) use crate::PlatformInfo;
+    pub(crate) use crate::controller as interrupt_controller;
+}
+
+fn info() -> Option<&'static PlatformInfo> {
+    PLATFORM.with(|slot| slot.get().copied())
+}
+
+fn publish() -> PlatformInfo {
+    let platform = PlatformInfo {
+        interrupts: InterruptMap::Bcm2837 {
+            local: DeviceRange {
+                start: LOCAL as u64,
+                size: 0x100,
+            },
+            gpu: DeviceRange {
+                start: GPU as u64,
+                size: 0x200,
+            },
+            gpu_phandle: 2,
+            cascade_mask: 1 << 9,
+        },
+    };
+    PLATFORM.with(|slot| assert!(slot.set(Box::leak(Box::new(platform))).is_ok()));
+    platform
 }
 
 #[path = "../../arch/aarch64/src/interrupts.rs"]
 mod interrupts;
 
-#[path = "../../arch/aarch64/src/platform/raspberrypi.rs"]
+#[path = "../../arch/aarch64/src/platform/bcm2837_interrupts.rs"]
 mod controller;
 #[path = "../../arch/aarch64/src/platform/pi_power.rs"]
 mod power;
@@ -125,27 +166,28 @@ fn assert_power_writes(expected: &[(usize, u32)]) {
 
 #[test]
 fn routes_only_selected_uart_and_cpu0_local_sources() {
-    for (irq, enable, bit) in [(29, 0x3f00b210, 29), (57, 0x3f00b214, 25)] {
+    let platform = publish();
+    for (irq, enable, bit) in [(29, GPU + 0x10, 29), (57, GPU + 0x14, 25)] {
         EVENTS.with_borrow_mut(Vec::clear);
         UART_IRQ.with_borrow_mut(|value| *value = irq);
-        interrupts::init_global(&PlatformInfo);
+        interrupts::init_global(&platform);
         assert!(interrupts::init_local());
         EVENTS.with_borrow(|events| {
             assert_eq!(
                 events,
                 &[
-                    Event::Write(0x3f00b21c, u32::MAX),
-                    Event::Write(0x3f00b220, u32::MAX),
-                    Event::Write(0x3f00b224, u32::MAX),
-                    Event::Write(0x3f00b20c, 0),
-                    Event::Write(0x4000000c, 0),
-                    Event::Write(0x40000000, 0),
-                    Event::Write(0x40000008, 0x80000000),
+                    Event::Write(GPU + 0x1c, u32::MAX),
+                    Event::Write(GPU + 0x20, u32::MAX),
+                    Event::Write(GPU + 0x24, u32::MAX),
+                    Event::Write(GPU + 0x0c, 0),
+                    Event::Write(LOCAL + 0x0c, 0),
+                    Event::Write(LOCAL, 0),
+                    Event::Write(LOCAL + 0x08, 0x80000000),
                     Event::EnableRx,
                     Event::Write(enable, 1 << bit),
-                    Event::Write(0x40000040, 2),
-                    Event::Write(0x400000c0, u32::MAX),
-                    Event::Write(0x40000050, 1),
+                    Event::Write(LOCAL + 0x40, 2),
+                    Event::Write(LOCAL + 0xc0, u32::MAX),
+                    Event::Write(LOCAL + 0x50, 1),
                 ]
             )
         });
@@ -154,11 +196,13 @@ fn routes_only_selected_uart_and_cpu0_local_sources() {
 
 #[test]
 fn mailbox_is_cleared_before_one_return_checkpoint() {
+    publish();
     for (pending, expected) in [
         (0, vec![]),
-        (16, vec![Event::Write(0x400000c0, 1), Event::Checkpoint]),
+        (16, vec![Event::Write(LOCAL + 0xc0, 1), Event::Checkpoint]),
         (2, vec![Event::Timer]),
-        (256 | 16 | 2, vec![Event::Rx, Event::Timer]),
+        (1 << 8, vec![]),
+        ((1 << 9) | 16 | 2, vec![Event::Rx, Event::Timer]),
     ] {
         EVENTS.with_borrow_mut(Vec::clear);
         PENDING.with_borrow_mut(|value| *value = pending);
@@ -169,24 +213,18 @@ fn mailbox_is_cleared_before_one_return_checkpoint() {
 
 #[test]
 fn cpu_binding_and_notification_reject_secondary_targets() {
+    publish();
     assert!(interrupts::bind_cpu(0));
     assert!(!interrupts::bind_cpu(1));
     assert!(!interrupts::send_ipi(4));
     EVENTS.with_borrow(|events| assert!(events.is_empty()));
     assert!(interrupts::send_ipi(0));
-    EVENTS.with_borrow(|events| assert_eq!(*events, [Event::Write(0x40000080, 1)]));
-    let mut ranges = BootPlatformInfo::default();
-    ranges.uart = Range { start: 0x3f000000, size: 0x1000000 };
-    controller::boot_ranges(&mut ranges);
-    assert_eq!(ranges.uart.start, 0x3f000000);
-    assert_eq!(ranges.uart.size, 0x1000000);
-    assert_eq!(ranges.irq_primary.start, 0x40000000);
-    assert_eq!(ranges.irq_primary.size, 0x1000);
-    assert_eq!(ranges.irq_secondary.size, 0);
+    EVENTS.with_borrow(|events| assert_eq!(*events, [Event::Write(LOCAL + 0x80, 1)]));
 }
 
 #[test]
 fn secondary_registers_and_mailboxes_are_owner_local() {
+    publish();
     for cpu in 1..4 {
         CPU.with_borrow_mut(|value| *value = cpu);
         EVENTS.with_borrow_mut(Vec::clear);
@@ -194,20 +232,39 @@ fn secondary_registers_and_mailboxes_are_owner_local() {
         assert!(!interrupts::bind_cpu(0));
         assert!(interrupts::init_local());
         assert!(interrupts::send_ipi(cpu));
-        PENDING.with_borrow_mut(|value| *value = 16 | 256);
+        PENDING.with_borrow_mut(|value| *value = 16 | (1 << 9));
         interrupts::dispatch(&mut arch::ActiveContext(&mut ()));
         EVENTS.with_borrow(|events| {
             assert_eq!(
                 *events,
                 [
-                    Event::Write(0x40000040 + cpu * 4, 2),
-                    Event::Write(0x400000c0 + cpu * 16, u32::MAX),
-                    Event::Write(0x40000050 + cpu * 4, 1),
-                    Event::Write(0x40000080 + cpu * 16, 1),
-                    Event::Write(0x400000c0 + cpu * 16, 1),
+                    Event::Write(LOCAL + 0x40 + cpu * 4, 2),
+                    Event::Write(LOCAL + 0xc0 + cpu * 16, u32::MAX),
+                    Event::Write(LOCAL + 0x50 + cpu * 4, 1),
+                    Event::Write(LOCAL + 0x80 + cpu * 16, 1),
+                    Event::Write(LOCAL + 0xc0 + cpu * 16, 1),
                     Event::Checkpoint,
                 ]
             )
         });
     }
+}
+
+#[test]
+fn polling_sources_use_their_own_enable_bank_and_exclude_fiq() {
+    // Invalid inputs must not even require published MMIO resources.
+    for (bank, bit) in [(0, 8), (1, 32), (2, u32::MAX), (3, 0)] {
+        assert!(!controller::gpu_irq_is_masked(bank, bit));
+    }
+    publish();
+    for (bank, bit, register) in [(0, 1, 3), (1, 29, 1), (2, 24, 2)] {
+        GPU_READS.with_borrow_mut(|values| *values = [0; 4]);
+        assert!(controller::gpu_irq_is_masked(bank, bit));
+        GPU_READS.with_borrow_mut(|values| values[register] = 1 << bit);
+        assert!(!controller::gpu_irq_is_masked(bank, bit));
+        GPU_READS.with_borrow_mut(|values| *values = [0x80, 0, 0, 0]);
+        assert!(!controller::gpu_irq_is_masked(bank, bit));
+    }
+    GPU_READS.with_borrow_mut(|values| *values = [0, 1 << 1, 0, 0]);
+    assert!(controller::gpu_irq_is_masked(0, 1));
 }

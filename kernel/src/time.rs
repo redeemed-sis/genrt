@@ -1,3 +1,6 @@
+mod poll;
+pub use poll::{Deadline, PollClock};
+
 use crate::{
     arch::ActiveContext,
     config::{KERNEL_CPU_CAPACITY, KERNEL_THREAD_CAPACITY},
@@ -891,21 +894,7 @@ fn monotonic_time_to_counter_at_frequency(
         return Err(TimeConversionError::Overflow);
     }
 
-    let whole = seconds
-        .checked_mul(frequency)
-        .ok_or(TimeConversionError::Overflow)?;
-    // Normal counter frequencies fit this product in u64, avoiding a software
-    // 128-bit divide in the IRQ-masked sleep syscall. Keep the wider fallback.
-    let fractional = match (nanoseconds as u64).checked_mul(frequency) {
-        Some(product) => product.div_ceil(1_000_000_000),
-        None => u64::try_from(div_ceil(
-            (nanoseconds as u128) * frequency as u128,
-            1_000_000_000,
-        ))
-        .map_err(|_| TimeConversionError::Overflow)?,
-    };
-    whole
-        .checked_add(fractional)
+    poll::duration_ticks(core::time::Duration::new(seconds, nanoseconds), frequency)
         .ok_or(TimeConversionError::Overflow)
 }
 

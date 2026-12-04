@@ -76,7 +76,7 @@ fn prepare_mmio(
         let (gicd, gicc) = platform.interrupts.ranges();
         if end > (1usize << 48)
             || overlaps(platform.ram)
-            || overlaps(platform.uart)
+            || overlaps(platform.device_mmio)
             || overlaps(gicd)
             || gicc.is_some_and(overlaps)
         {

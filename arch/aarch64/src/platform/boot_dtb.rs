@@ -2,8 +2,8 @@
 //!
 //! This parser exists only for MMU bring-up. It runs before the MMU, before the
 //! heap, and before panic/logging are usable, so it deliberately understands only
-//! the small subset needed to build initial mappings: RAM, GICv2 `reg`
-//! ranges, and the UART MMIO window (a PL011 `reg` range on QEMU or the
+//! the small subset needed to build initial mappings: RAM, GICv2 or Pi ARM-local
+//! `reg` ranges, and the Device MMIO window (a PL011 `reg` range on QEMU or the
 //! translated peripheral-bus `ranges` entry on Raspberry Pi).
 
 const FDT_MAGIC: u32 = 0xd00d_feed;
@@ -35,6 +35,9 @@ static COMPAT_GICV2: [u8; 18] = *b"arm,cortex-a15-gic";
 static COMPAT_SIMPLE_BUS: [u8; 10] = *b"simple-bus";
 #[cfg(feature = "platform-raspberrypi-3b-plus")]
 #[unsafe(link_section = ".boot.rodata")]
+static COMPAT_LOCAL_INTC: [u8; 20] = *b"brcm,bcm2836-l1-intc";
+#[cfg(feature = "platform-raspberrypi-3b-plus")]
+#[unsafe(link_section = ".boot.rodata")]
 static PROP_RANGES: [u8; 6] = *b"ranges";
 
 #[derive(Copy, Clone)]
@@ -59,7 +62,8 @@ pub(crate) struct BootPlatformInfo {
     pub dtb_pa: usize,
     pub dtb_size: usize,
     pub ram: BootDeviceRange,
-    pub uart: BootDeviceRange,
+    /// Device mapping extent, not necessarily an individual device's registers.
+    pub device_mmio: BootDeviceRange,
     pub irq_primary: BootDeviceRange,
     pub irq_secondary: BootDeviceRange,
 }
@@ -71,8 +75,8 @@ impl BootPlatformInfo {
         self.dtb_size = 0;
         self.ram.start = 0;
         self.ram.size = 0;
-        self.uart.start = 0;
-        self.uart.size = 0;
+        self.device_mmio.start = 0;
+        self.device_mmio.size = 0;
         self.irq_primary.start = 0;
         self.irq_primary.size = 0;
         self.irq_secondary.start = 0;
@@ -90,6 +94,8 @@ struct NodeState {
     reg_count: u8,
     #[cfg(feature = "platform-raspberrypi-3b-plus")]
     is_soc: bool,
+    #[cfg(feature = "platform-raspberrypi-3b-plus")]
+    is_local_intc: bool,
     #[cfg(feature = "platform-raspberrypi-3b-plus")]
     child_addr_cells: u32,
     #[cfg(feature = "platform-raspberrypi-3b-plus")]
@@ -212,18 +218,22 @@ pub(crate) unsafe fn parse_boot_platform(dtb_pa: usize, out: &mut BootPlatformIn
                 }
                 if depth == 2 {
                     #[cfg(feature = "platform-raspberrypi-3b-plus")]
-                    if current.is_soc && !out.uart.is_present() {
+                    if current.is_local_intc && !out.irq_primary.is_present() {
+                        out.irq_primary = current.reg0;
+                    }
+                    #[cfg(feature = "platform-raspberrypi-3b-plus")]
+                    if current.is_soc && !out.device_mmio.is_present() {
                         if let Some(window) = unsafe {
                             parse_pi_bus_window(dtb_pa, total_size, root_addr_cells, &current)
                         } {
-                            out.uart = window;
+                            out.device_mmio = window;
                         }
                     }
                     if current.is_memory && !out.ram.is_present() {
                         out.ram = current.reg0;
                     }
-                    if current.is_uart && !out.uart.is_present() {
-                        out.uart = current.reg0;
+                    if current.is_uart && !out.device_mmio.is_present() {
+                        out.device_mmio = current.reg0;
                     }
                     if current.is_gic
                         && !out.irq_primary.is_present()
@@ -419,6 +429,16 @@ unsafe fn parse_pi_bus_property(
         node.child_size_cells =
             unsafe { read_be_u32_at(dtb_pa, total_size, value_off) }.unwrap_or(0);
     } else if name_is(&PROP_COMPATIBLE) {
+        node.is_local_intc = unsafe {
+            compatible_contains(
+                dtb_pa,
+                total_size,
+                value_off,
+                value_len,
+                COMPAT_LOCAL_INTC.as_ptr(),
+                COMPAT_LOCAL_INTC.len(),
+            )
+        };
         node.is_soc = unsafe {
             compatible_contains(
                 dtb_pa,

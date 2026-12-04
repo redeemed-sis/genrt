@@ -1,20 +1,26 @@
 //! Staged device bootstrap over one shared runtime firmware view.
 
+#[cfg(feature = "platform-raspberrypi-3b-plus")]
+mod bcm2837;
+#[cfg(feature = "platform-raspberrypi-3b-plus")]
+mod firmware;
 #[cfg(not(feature = "platform-raspberrypi-3b-plus"))]
 mod interrupts;
+#[cfg(feature = "platform-raspberrypi-3b-plus")]
+mod sdhost;
 #[cfg(not(feature = "platform-raspberrypi-3b-plus"))]
 mod storage;
-#[cfg(feature = "platform-raspberrypi-3b-plus")]
 mod uart;
 #[cfg(not(feature = "platform-raspberrypi-3b-plus"))]
 mod virtio_mmio;
 
 use super::PlatformInfo;
+use kernel::dtb::MmioRange;
 
 /// Prepare the devices and metadata required before generic kernel boot.
 /// Runs before heap/allocator initialization and performs no heap allocation.
 /// # Arguments
-/// * `platform` - Published early MMIO ranges, already mapped by bootstrap MMU.
+/// * `platform` - Unpublished low boot ranges, already mapped by bootstrap MMU.
 /// * `dtb_pa` - Physical address of the resident firmware blob.
 /// * `bytes` - Immutable, permanently mapped bytes of the same blob.
 /// * `boot_hardware_id` - Normalized executing boot CPU identity.
@@ -22,24 +28,69 @@ use super::PlatformInfo;
 /// Permanent generic boot information. Device probing that needs DMA/heap is
 /// deferred to init_devices in the ordinary init task.
 /// # Panics
-/// Invalid/repeated DTB publication, unsupported UART/CPU/payload metadata,
+/// Invalid/repeated DTB/platform publication, unsupported IRQ/UART/CPU metadata,
 /// inconsistent CPU counts, or interrupt-controller initialization failure.
 /// # Safety
 /// Call exactly once on CPU0 with IRQs masked, before scheduler/secondary entry.
 /// The firmware bytes must remain reserved and mapped across VM transitions.
 pub(crate) unsafe fn init_early(
-    platform: &PlatformInfo,
+    platform: PlatformInfo,
     dtb_pa: usize,
     bytes: &'static [u8],
     boot_hardware_id: u64,
 ) -> &'static bootinfo::BootInfo {
     let tree = kernel::dtb::init(bytes).expect("invalid runtime DTB");
     #[cfg(feature = "platform-raspberrypi-3b-plus")]
+    let platform = {
+        use super::{DeviceRange, InterruptMap};
+        let InterruptMap::Bcm2837 { local, .. } = platform.interrupts;
+        let resources = bcm2837::discover(
+            tree,
+            MmioRange {
+                start: local.start,
+                size: local.size,
+            },
+            MmioRange {
+                start: platform.device_mmio.start,
+                size: platform.device_mmio.size,
+            },
+        )
+        .expect("invalid Pi interrupt resources");
+        PlatformInfo {
+            interrupts: InterruptMap::Bcm2837 {
+                local: DeviceRange {
+                    start: resources.local.start,
+                    size: resources.local.size,
+                },
+                gpu: DeviceRange {
+                    start: resources.gpu.start,
+                    size: resources.gpu.size,
+                },
+                gpu_phandle: resources.gpu_phandle,
+                cascade_mask: resources.cascade_mask,
+            },
+            ..platform
+        }
+    };
+    // SAFETY: CPU0 owns masked early setup; all Pi resources were checked
+    // against the low mappings before this sole immutable publication.
+    let platform = unsafe { super::init(platform) }.expect("invalid platform publication");
+    let mapped = MmioRange {
+        start: platform.device_mmio.start,
+        size: platform.device_mmio.size,
+    };
+    #[cfg(feature = "platform-raspberrypi-3b-plus")]
     super::uart::runtime::configure_from_ranges(
-        uart::parse(tree, platform).expect("invalid Pi UART resources"),
+        uart::parse_bcm2837(tree, mapped).expect("invalid Pi UART resources"),
     );
     #[cfg(not(feature = "platform-raspberrypi-3b-plus"))]
-    super::uart::runtime::configure_from_platform(platform);
+    {
+        let range = uart::parse_pl011(tree, mapped).expect("invalid PL011 resources");
+        super::uart::runtime::configure_from_range(super::DeviceRange {
+            start: range.start,
+            size: range.size,
+        });
+    }
     super::init_cpu_topology(tree, boot_hardware_id)
         .unwrap_or_else(|err| panic!("arch: invalid AArch64 CPU topology: {err:?}"));
     super::init_boot_payloads(tree);
@@ -57,15 +108,21 @@ pub(crate) unsafe fn init_early(
 /// Probe and register optional late devices after runtime VM/heap activation.
 /// Call once from CPU0's ordinary init task before namespace publication.
 /// May allocate/map and perform bounded device work, with IRQs enabled and
-/// without holding shared locks. Pi storage remains unsupported.
+/// without holding shared locks. Pi uses SDHOST PIO; QEMU uses virtio DMA.
 /// # Returns
-/// Number of registered disks (zero for diskless/Pi), or -1
+/// Number of registered disks (zero for diskless boot), or -1
 /// for absent bootstrap, invalid resources, repeated initialization or driver
 /// failure. No filesystem is initialized here.
 pub(crate) fn init_devices() -> i32 {
     #[cfg(feature = "platform-raspberrypi-3b-plus")]
     {
-        0
+        let Some(tree) = kernel::dtb::runtime() else {
+            return -1;
+        };
+        sdhost::init(tree).unwrap_or_else(|error| {
+            kernel::warn!("sdhost: initialization failed: {error:?}");
+            -1
+        })
     }
     #[cfg(not(feature = "platform-raspberrypi-3b-plus"))]
     {

@@ -20,6 +20,9 @@ extern crate self as kernel;
 #[path = "../../../kernel/src/block/mod.rs"]
 pub mod block;
 #[cfg(test)]
+#[path = "../../../kernel/src/time/poll.rs"]
+mod time;
+#[cfg(test)]
 mod sync {
     pub struct SpinLock<T>(std::sync::Mutex<T>);
     impl<T> SpinLock<T> {
@@ -32,6 +35,9 @@ mod sync {
     }
 }
 #[cfg(test)]
+#[path = "../../../arch/aarch64/src/platform/bootstrap/bcm2837.rs"]
+mod bcm2837_interrupt_discovery_checks;
+#[cfg(test)]
 #[path = "../../../kernel/src/dtb/runtime.rs"]
 #[allow(dead_code)]
 mod dtb;
@@ -39,11 +45,26 @@ mod dtb;
 #[path = "../../../arch/aarch64/src/platform/bootstrap/interrupts.rs"]
 mod interrupts;
 #[cfg(test)]
+#[path = "../../../arch/aarch64/src/platform/bootstrap/sdhost/resources.rs"]
+#[allow(dead_code)]
+mod sdhost_discovery_checks;
+#[cfg(test)]
+#[path = "../../../arch/aarch64/src/platform/block/bcm2835_sdhost/mod.rs"]
+#[allow(dead_code)]
+mod sdhost_driver_checks;
+#[cfg(test)]
 #[path = "../../../arch/aarch64/src/platform/bootstrap/virtio_mmio.rs"]
 mod storage_discovery_checks;
 #[cfg(test)]
 #[path = "../../../arch/aarch64/src/platform/block/virtio_block/queue.rs"]
 mod storage_driver_checks;
+#[cfg(test)]
+#[path = "../../../arch/aarch64/src/platform/bootstrap/uart.rs"]
+#[allow(
+    unexpected_cfgs,
+    reason = "Host checks use the QEMU-default parser without board features."
+)]
+mod uart_discovery_checks;
 
 use anyhow::Result;
 use clap::Parser;

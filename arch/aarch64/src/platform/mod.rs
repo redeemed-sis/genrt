@@ -11,7 +11,6 @@ use core::{
     sync::atomic::{AtomicU8, Ordering},
 };
 
-#[cfg(not(feature = "platform-raspberrypi-3b-plus"))]
 mod block;
 mod boot_dtb;
 pub(crate) mod bootstrap;
@@ -21,17 +20,17 @@ pub(crate) mod gic;
 #[cfg(not(feature = "platform-raspberrypi-3b-plus"))]
 pub(crate) mod virt_interrupts;
 #[cfg(feature = "platform-raspberrypi-3b-plus")]
-pub(crate) use raspberrypi as interrupt_controller;
+pub(crate) use bcm2837_interrupts as interrupt_controller;
 #[cfg(not(feature = "platform-raspberrypi-3b-plus"))]
 pub(crate) use virt_interrupts as interrupt_controller;
+#[cfg(feature = "platform-raspberrypi-3b-plus")]
+pub(crate) mod bcm2837_interrupts;
 #[cfg(feature = "platform-raspberrypi-3b-plus")]
 pub(crate) mod pi_power;
 #[cfg(not(feature = "platform-raspberrypi-3b-plus"))]
 pub(crate) mod psci;
 #[cfg(not(feature = "platform-raspberrypi-3b-plus"))]
 pub(crate) mod qemu;
-#[cfg(feature = "platform-raspberrypi-3b-plus")]
-pub(crate) mod raspberrypi;
 #[cfg(feature = "platform-raspberrypi-3b-plus")]
 mod raspberrypi_cache;
 #[cfg(feature = "platform-raspberrypi-3b-plus")]
@@ -71,8 +70,6 @@ pub(crate) unsafe fn prepare_boot_platform(firmware_dtb: usize, info: &mut BootP
         qemu::BOOT_DTB_PA
     };
     unsafe { boot_dtb::parse_boot_platform(dtb_pa, info) };
-    #[cfg(feature = "platform-raspberrypi-3b-plus")]
-    raspberrypi::boot_ranges(info);
     #[cfg(not(feature = "platform-raspberrypi-3b-plus"))]
     if !platform_info_complete(info) {
         qemu::apply_fallback_platform_info(info);
@@ -83,7 +80,7 @@ pub(crate) unsafe fn prepare_boot_platform(firmware_dtb: usize, info: &mut BootP
 #[unsafe(link_section = ".boot.text")]
 const fn platform_info_complete(info: &BootPlatformInfo) -> bool {
     info.ram.is_present()
-        && info.uart.is_present()
+        && info.device_mmio.is_present()
         && info.irq_primary.is_present()
         && info.irq_secondary.is_present()
 }
@@ -248,7 +245,8 @@ pub(crate) fn initramfs_range() -> (usize, usize) {
 pub enum PlatformError {
     AlreadyInitialized,
     MissingRam,
-    MissingUart,
+    /// The early Device MMIO mapping extent is absent.
+    MissingDeviceMmio,
     MissingInterruptController,
 }
 
@@ -273,9 +271,18 @@ pub enum InterruptMap {
         distributor: DeviceRange,
         cpu_interface: DeviceRange,
     },
-    /// Pi ARM-local interrupt window; the GPU controller is in `uart` MMIO.
+    /// Pi controller pair resolved before publication; GPU lies in `device_mmio`.
     #[cfg(feature = "platform-raspberrypi-3b-plus")]
-    Bcm2837 { local: DeviceRange },
+    Bcm2837 {
+        /// ARM-local extent, identical to the low boot mapping input.
+        local: DeviceRange,
+        /// GPU extent contained in the already mapped peripheral window.
+        gpu: DeviceRange,
+        /// Nonzero selected GPU interrupt-domain identity for late consumers.
+        gpu_phandle: u32,
+        /// Local pending-register mask decoded from the ARMCTRL interrupt specifier.
+        cascade_mask: u32,
+    },
 }
 
 impl InterruptMap {
@@ -287,14 +294,21 @@ impl InterruptMap {
                 cpu_interface,
             } => distributor.is_present() && cpu_interface.is_present(),
             #[cfg(feature = "platform-raspberrypi-3b-plus")]
-            Self::Bcm2837 { local } => local.is_present(),
+            Self::Bcm2837 {
+                local,
+                gpu,
+                gpu_phandle,
+                cascade_mask,
+            } => local.is_present() && gpu.is_present() && gpu_phandle != 0 && cascade_mask != 0,
         }
     }
 
-    /// Return the MMIO windows required by the selected controller.
+    /// Return additional MMIO mappings required by the selected controller.
     ///
     /// Takes no arguments beyond `self`. Returns the primary range and an
     /// optional second range for boot and runtime mapping without allocation.
+    /// Pi GPU MMIO is already contained in the mapped peripheral (`device_mmio`)
+    /// window; only ARM-local requires an additional mapping.
     pub(crate) fn ranges(self) -> (DeviceRange, Option<DeviceRange>) {
         match self {
             #[cfg(not(feature = "platform-raspberrypi-3b-plus"))]
@@ -303,7 +317,7 @@ impl InterruptMap {
                 cpu_interface,
             } => (distributor, Some(cpu_interface)),
             #[cfg(feature = "platform-raspberrypi-3b-plus")]
-            Self::Bcm2837 { local } => (local, None),
+            Self::Bcm2837 { local, .. } => (local, None),
         }
     }
 }
@@ -311,7 +325,9 @@ impl InterruptMap {
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct PlatformInfo {
     pub ram: DeviceRange,
-    pub uart: DeviceRange,
+    /// Early Device mapping: PL011 extent on QEMU, peripheral-bus window on Pi.
+    /// Individual drivers receive separately decoded registers within this map.
+    pub device_mmio: DeviceRange,
     pub interrupts: InterruptMap,
 }
 
@@ -320,8 +336,8 @@ impl PlatformInfo {
         if !self.ram.is_present() {
             return Err(PlatformError::MissingRam);
         }
-        if !self.uart.is_present() {
-            return Err(PlatformError::MissingUart);
+        if !self.device_mmio.is_present() {
+            return Err(PlatformError::MissingDeviceMmio);
         }
         if !self.interrupts.is_present() {
             return Err(PlatformError::MissingInterruptController);
@@ -343,8 +359,10 @@ pub(crate) struct BootPlatformParams {
     pub dtb_size: u64,
     pub ram_start: u64,
     pub ram_size: u64,
-    pub uart_start: u64,
-    pub uart_size: u64,
+    /// Physical Device mapping base, at the unchanged handoff word four.
+    pub device_mmio_start: u64,
+    /// Device mapping extent in bytes, at the unchanged handoff word five.
+    pub device_mmio_size: u64,
     pub irq_primary_start: u64,
     pub irq_primary_size: u64,
     pub irq_secondary_start: u64,
@@ -358,8 +376,8 @@ impl BootPlatformParams {
             dtb_size: 0,
             ram_start: 0,
             ram_size: 0,
-            uart_start: 0,
-            uart_size: 0,
+            device_mmio_start: 0,
+            device_mmio_size: 0,
             irq_primary_start: 0,
             irq_primary_size: 0,
             irq_secondary_start: 0,
@@ -387,6 +405,17 @@ static PLATFORM: PlatformPublication = PlatformPublication {
     value: UnsafeCell::new(MaybeUninit::uninit()),
 };
 
+/// Publish the complete immutable platform exactly once, without allocation.
+/// # Arguments
+/// * `platform` - Validated mapped ranges and resolved interrupt-domain metadata.
+/// # Returns
+/// The permanently published platform shared by boot and interrupt paths.
+/// # Errors
+/// MissingRam, MissingDeviceMmio or MissingInterruptController for incomplete input;
+/// AlreadyInitialized if publication was previously claimed.
+/// # Safety
+/// CPU0 must call before secondary release/IRQ delivery. RAM must retain its
+/// direct map and MMIO its Device mappings; Pi GPU must fit the peripheral window.
 pub unsafe fn init(platform: PlatformInfo) -> Result<&'static PlatformInfo, PlatformError> {
     let valid = platform.validate()?;
     if PLATFORM
@@ -431,8 +460,8 @@ pub(crate) unsafe fn write_boot_platform_params(
         write_platform_param(params, 1, info.dtb_size as u64);
         write_platform_param(params, 2, info.ram.start as u64);
         write_platform_param(params, 3, info.ram.size as u64);
-        write_platform_param(params, 4, info.uart.start as u64);
-        write_platform_param(params, 5, info.uart.size as u64);
+        write_platform_param(params, 4, info.device_mmio.start as u64);
+        write_platform_param(params, 5, info.device_mmio.size as u64);
         write_platform_param(params, 6, info.irq_primary.start as u64);
         write_platform_param(params, 7, info.irq_primary.size as u64);
         write_platform_param(params, 8, info.irq_secondary.start as u64);
@@ -449,6 +478,12 @@ pub(crate) fn dtb_from_boot_params(params: *const BootPlatformParams) -> (usize,
     }
 }
 
+/// Read unpublished platform input from the immutable low boot handoff.
+/// # Arguments
+/// * `params` - Valid mapped pointer to initialized boot platform parameters.
+/// # Returns
+/// Plain ranges without allocation or publication. Pi GPU metadata remains
+/// zero until early runtime DTB resolution; this value must not be published yet.
 pub(crate) fn info_from_boot_params(params: *const BootPlatformParams) -> PlatformInfo {
     let primary = unsafe {
         DeviceRange {
@@ -467,16 +502,21 @@ pub(crate) fn info_from_boot_params(params: *const BootPlatformParams) -> Platfo
         }
     };
     #[cfg(feature = "platform-raspberrypi-3b-plus")]
-    let interrupts = InterruptMap::Bcm2837 { local: primary };
+    let interrupts = InterruptMap::Bcm2837 {
+        local: primary,
+        gpu: DeviceRange { start: 0, size: 0 },
+        gpu_phandle: 0,
+        cascade_mask: 0,
+    };
     unsafe {
         PlatformInfo {
             ram: DeviceRange {
                 start: core::ptr::addr_of!((*params).ram_start).read_volatile(),
                 size: core::ptr::addr_of!((*params).ram_size).read_volatile(),
             },
-            uart: DeviceRange {
-                start: core::ptr::addr_of!((*params).uart_start).read_volatile(),
-                size: core::ptr::addr_of!((*params).uart_size).read_volatile(),
+            device_mmio: DeviceRange {
+                start: core::ptr::addr_of!((*params).device_mmio_start).read_volatile(),
+                size: core::ptr::addr_of!((*params).device_mmio_size).read_volatile(),
             },
             interrupts,
         }

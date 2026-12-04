@@ -147,15 +147,11 @@ pub extern "C" fn rust_entry(boot_mmu_params_pa: usize, bootstrap_slot: usize) -
     let (dtb_pa, dtb_size) = platform::dtb_from_boot_params(boot_platform_params);
     let dtb_va = mmu::phys_to_hva(dtb_pa);
     let platform_info = platform::info_from_boot_params(boot_platform_params);
-    let platform = unsafe {
-        platform::init(platform_info)
-            .unwrap_or_else(|err| panic!("arch: invalid AArch64 platform info: {err:?}"))
-    };
     let dtb = unsafe { core::slice::from_raw_parts(dtb_va as *const u8, dtb_size as usize) };
     // SAFETY: CPU0 owns bootstrap with IRQs masked and a resident DTB. Runtime
     // VM/heap initialization and ordinary-task driver probing happen later.
     let bootinfo = unsafe {
-        platform::bootstrap::init_early(platform, dtb_pa, dtb, arch_current_cpu_hardware_id())
+        platform::bootstrap::init_early(platform_info, dtb_pa, dtb, arch_current_cpu_hardware_id())
     };
     if !init_current_cpu_interrupt_state() {
         panic!("arch: failed to initialize CPU0 interrupt state");
@@ -473,11 +469,11 @@ pub extern "C" fn arch_counter_now() -> u64 {
 ///
 /// Call once on CPU0 from the ordinary kernel init thread, after runtime VM and
 /// heap initialization and before namespace publication. May allocate/map during
-/// initialization; never disables IRQs or holds a lock across device I/O. Pi is
-/// an explicit no-op. This hook does not initialize a filesystem.
+/// initialization; never disables IRQs or holds a lock across device I/O.
+/// Pi uses SDHOST PIO; QEMU uses virtio DMA. No filesystem is initialized here.
 /// # Returns
-/// `0` for no device, `1` for an installed device, or a negative initialization
-/// failure. Requests use preallocated DMA storage and architected timeouts.
+/// Number of installed devices, zero for diskless boot, or a negative
+/// initialization failure. All drivers use architected-counter timeouts.
 #[unsafe(no_mangle)]
 pub extern "C" fn arch_storage_init() -> i32 {
     platform::bootstrap::init_devices()

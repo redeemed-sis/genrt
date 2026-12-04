@@ -449,17 +449,18 @@ pub(super) unsafe fn switch_to_runtime_kernel_tables() -> Result<(), VmError> {
     // Reuse that L2 table instead of replacing the RAM table's descriptor.
     let ram_index = l1_index(phys_to_hva(platform.ram.start));
     let irq_index = l1_index(phys_to_hva(platform.irq.start));
-    let uart_index = l1_index(phys_to_hva(platform.uart.start));
+    let device_mmio_index = l1_index(phys_to_hva(platform.device_mmio.start));
     let mut l2_irq_frame = if irq_index == ram_index {
         None
     } else {
         Some(OwnedTableFrame::alloc()?)
     };
-    let mut l2_uart_frame = if uart_index == ram_index || uart_index == irq_index {
-        None
-    } else {
-        Some(OwnedTableFrame::alloc()?)
-    };
+    let mut l2_device_mmio_frame =
+        if device_mmio_index == ram_index || device_mmio_index == irq_index {
+            None
+        } else {
+            Some(OwnedTableFrame::alloc()?)
+        };
     let mut l2_ram_frame = OwnedTableFrame::alloc()?;
 
     let l0 = l0_frame.table();
@@ -469,10 +470,10 @@ pub(super) unsafe fn switch_to_runtime_kernel_tables() -> Result<(), VmError> {
         .as_ref()
         .map(OwnedTableFrame::table)
         .unwrap_or(l2_ram);
-    let l2_uart = l2_uart_frame
+    let l2_device_mmio = l2_device_mmio_frame
         .as_ref()
         .map(OwnedTableFrame::table)
-        .unwrap_or(if uart_index == ram_index {
+        .unwrap_or(if device_mmio_index == ram_index {
             l2_ram
         } else {
             l2_irq
@@ -481,21 +482,21 @@ pub(super) unsafe fn switch_to_runtime_kernel_tables() -> Result<(), VmError> {
     l0.clear();
     l1.clear();
     l2_irq.clear();
-    if let Some(frame) = l2_uart_frame.as_ref() {
+    if let Some(frame) = l2_device_mmio_frame.as_ref() {
         frame.table().clear();
     }
     l2_ram.clear();
 
     let high_ram = phys_to_hva(platform.ram.start);
     let high_irq = phys_to_hva(platform.irq.start);
-    let high_uart = phys_to_hva(platform.uart.start);
+    let high_device_mmio = phys_to_hva(platform.device_mmio.start);
     l0.install_table(l0_index(high_ram), l1_frame.pa());
     l1.install_table(l1_index(high_ram), l2_ram_frame.pa());
     if let Some(frame) = l2_irq_frame.as_ref() {
         l1.install_table(l1_index(high_irq), frame.pa());
     }
-    if let Some(frame) = l2_uart_frame.as_ref() {
-        l1.install_table(l1_index(high_uart), frame.pa());
+    if let Some(frame) = l2_device_mmio_frame.as_ref() {
+        l1.install_table(l1_index(high_device_mmio), frame.pa());
     }
     map_l2_2m_blocks(
         l2_ram,
@@ -514,10 +515,10 @@ pub(super) unsafe fn switch_to_runtime_kernel_tables() -> Result<(), VmError> {
         VmFlags::from_bits((1 << 1) | (1 << 4)),
     );
     map_l2_2m_blocks(
-        l2_uart,
-        high_uart,
-        platform.uart.start,
-        platform.uart.size,
+        l2_device_mmio,
+        high_device_mmio,
+        platform.device_mmio.start,
+        platform.device_mmio.size,
         VmMemoryAttr::DeviceNgRnE,
         VmFlags::from_bits((1 << 1) | (1 << 4)),
     );
@@ -528,7 +529,7 @@ pub(super) unsafe fn switch_to_runtime_kernel_tables() -> Result<(), VmError> {
     if let Some(frame) = l2_irq_frame.as_mut() {
         frame.release();
     }
-    if let Some(frame) = l2_uart_frame.as_mut() {
+    if let Some(frame) = l2_device_mmio_frame.as_mut() {
         frame.release();
     }
     l2_ram_frame.release();
@@ -670,20 +671,24 @@ pub extern "C" fn arch_user_root_writes_for_test() -> u64 {
 struct RuntimePlatformMap {
     ram: AlignedMapRange,
     irq: AlignedMapRange,
-    uart: AlignedMapRange,
+    device_mmio: AlignedMapRange,
 }
 
 impl RuntimePlatformMap {
     fn from_platform_info(platform: &crate::platform::PlatformInfo) -> Result<Self, VmError> {
         let ram = aligned_range_from_device(platform.ram)?;
-        let uart = aligned_range_from_device(platform.uart)?;
+        let device_mmio = aligned_range_from_device(platform.device_mmio)?;
         let (primary, secondary) = platform.interrupts.ranges();
         let mut irq = aligned_range_from_device(primary)?;
         if let Some(secondary) = secondary {
             irq = irq.cover(aligned_range_from_device(secondary)?)?;
         }
 
-        Ok(Self { ram, irq, uart })
+        Ok(Self {
+            ram,
+            irq,
+            device_mmio,
+        })
     }
 }
 

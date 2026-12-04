@@ -119,7 +119,7 @@ static mut TTBR1_L2_RAM: PageTable = PageTable::new();
 #[unsafe(link_section = ".boot.bss.pt")]
 static mut TTBR1_L2_IRQ: PageTable = PageTable::new();
 #[unsafe(link_section = ".boot.bss.pt")]
-static mut TTBR1_L2_UART: PageTable = PageTable::new();
+static mut TTBR1_L2_DEVICE_MMIO: PageTable = PageTable::new();
 
 unsafe extern "C" {
     static __boot_stack_bottom: u8;
@@ -131,8 +131,8 @@ unsafe extern "C" {
 ///
 /// Called from `_start` before MMU enable. It uses identity-only addressing,
 /// writes low `.boot.bss` tables, and must not reach heap, logging, panic, or
-/// high-linked helpers. The platform parser supplies RAM, UART, and selected
-/// interrupt-controller ranges. TTBR0 temporarily maps the low execution
+/// high-linked helpers. The platform parser supplies RAM, Device MMIO, and
+/// selected interrupt-controller ranges. TTBR0 temporarily maps the low execution
 /// window; TTBR1 maps RAM and the two Device windows.
 ///
 /// # Arguments
@@ -158,7 +158,7 @@ pub unsafe extern "C" fn boot_build_page_tables(params: *mut BootMmuParams, firm
     let ttbr1_l1 = addr_of_mut!(TTBR1_L1);
     let ttbr1_l2_ram = addr_of_mut!(TTBR1_L2_RAM);
     let ttbr1_l2_irq = addr_of_mut!(TTBR1_L2_IRQ);
-    let ttbr1_l2_uart = addr_of_mut!(TTBR1_L2_UART);
+    let ttbr1_l2_device_mmio = addr_of_mut!(TTBR1_L2_DEVICE_MMIO);
     let image_start = align_down_2m(core::ptr::addr_of!(__kernel_image_phys_start) as usize);
     let image_end = align_up_2m(core::ptr::addr_of!(__kernel_image_phys_end) as usize);
     let image_size = image_end.wrapping_sub(image_start);
@@ -170,7 +170,7 @@ pub unsafe extern "C" fn boot_build_page_tables(params: *mut BootMmuParams, firm
     unsafe { platform::prepare_boot_platform(firmware_dtb, platform) };
     let ram_map = aligned_range_or_image(platform.ram, image_start, image_size);
     let irq_map = cover_ranges(platform.irq_primary, platform.irq_secondary);
-    let uart_map = platform.uart;
+    let device_mmio_map = platform.device_mmio;
 
     unsafe {
         // Boot tables находятся в NOBITS `.boot.bss`, но явно чистим их здесь:
@@ -183,7 +183,7 @@ pub unsafe extern "C" fn boot_build_page_tables(params: *mut BootMmuParams, firm
         PageTable::clear_low(ttbr1_l1);
         PageTable::clear_low(ttbr1_l2_ram);
         PageTable::clear_low(ttbr1_l2_irq);
-        PageTable::clear_low(ttbr1_l2_uart);
+        PageTable::clear_low(ttbr1_l2_device_mmio);
 
         // TTBR0: low identity window. Он нужен только для переходного периода:
         // после SCTLR_EL1.M=1 текущий PC еще low, пока boot.s не сделает branch
@@ -254,24 +254,28 @@ pub unsafe extern "C" fn boot_build_page_tables(params: *mut BootMmuParams, firm
             );
         }
 
-        if uart_map.is_present() {
-            let high_uart = boot_phys_to_hva(uart_map.start);
-            let uart_l1_index = l1_index(high_uart);
+        if device_mmio_map.is_present() {
+            let high_device_mmio = boot_phys_to_hva(device_mmio_map.start);
+            let device_mmio_l1_index = l1_index(high_device_mmio);
             let ram_l1_index = l1_index(high_ram);
             let irq_l1_index = l1_index(boot_phys_to_hva(irq_map.start));
-            let uart_l2 = if uart_l1_index == ram_l1_index {
+            let device_mmio_l2 = if device_mmio_l1_index == ram_l1_index {
                 ttbr1_l2_ram
-            } else if irq_map.is_present() && uart_l1_index == irq_l1_index {
+            } else if irq_map.is_present() && device_mmio_l1_index == irq_l1_index {
                 ttbr1_l2_irq
             } else {
-                PageTable::install_table_low(ttbr1_l1, uart_l1_index, ttbr1_l2_uart as usize);
-                ttbr1_l2_uart
+                PageTable::install_table_low(
+                    ttbr1_l1,
+                    device_mmio_l1_index,
+                    ttbr1_l2_device_mmio as usize,
+                );
+                ttbr1_l2_device_mmio
             };
             PageTable::map_blocks_low(
-                uart_l2,
-                high_uart,
-                uart_map.start,
-                uart_map.size,
+                device_mmio_l2,
+                high_device_mmio,
+                device_mmio_map.start,
+                device_mmio_map.size,
                 ATTR_DEVICE_NG_RN_E,
                 false,
             );

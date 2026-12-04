@@ -56,15 +56,71 @@
         reg = <0 0 0 0x08000000>;
     };
 
+    firmware: firmware {
+        compatible = "raspberrypi,bcm2835-firmware";
+        mboxes = <&mailbox>;
+    };
+
+    local_intc: interrupt-controller@40000000 {
+        compatible = "brcm,bcm2836-l1-intc";
+        reg = <0 0x40000000 0 0x100>;
+        interrupt-controller;
+        interrupt-parent = <&local_intc>;
+        #address-cells = <0>;
+        #interrupt-cells = <2>;
+    };
+
     soc@7e000000 {
         compatible = "simple-bus";
         #address-cells = <1>;
         #size-cells = <1>;
         ranges = <0x7e000000 0 0x3f000000 0x01000000>;
+        dma-ranges = <0xc0000000 0 0 0x3f000000>;
+
+        intc: interrupt-controller@7e00b200 {
+            compatible = "brcm,bcm2836-armctrl-ic";
+            reg = <0x7e00b200 0x200>;
+            interrupt-controller;
+            interrupt-parent = <&local_intc>;
+            interrupts = <8 4>;
+            #address-cells = <0>;
+            #interrupt-cells = <2>;
+        };
+
+        mailbox: mailbox@7e00b880 {
+            compatible = "brcm,bcm2835-mbox";
+            reg = <0x7e00b880 0x40>;
+            interrupt-parent = <&intc>;
+            interrupts = <0 1>;
+            #mbox-cells = <0>;
+        };
+
+        clocks: cprman@7e101000 {
+            compatible = "brcm,bcm2835-cprman";
+            reg = <0x7e101000 0x2000>;
+            #clock-cells = <1>;
+            firmware = <&firmware>;
+        };
 
         gpio@7e200000 {
             compatible = "brcm,bcm2835-gpio";
             reg = <0x7e200000 0xb4>;
+            sdhost_pins: sdhost-gpio48 {
+                brcm,pins = <48 49 50 51 52 53>;
+                brcm,function = <4>;
+            };
+        };
+
+        mmc@7e202000 {
+            compatible = "brcm,bcm2835-sdhost";
+            reg = <0x7e202000 0x100>;
+            interrupt-parent = <&intc>;
+            interrupts = <2 24>;
+            clocks = <&clocks 20>;
+            bus-width = <4>;
+            cap-sd-highspeed;
+            pinctrl-names = "default";
+            pinctrl-0 = <&sdhost_pins>;
         };
 
         aux@7e215000 {

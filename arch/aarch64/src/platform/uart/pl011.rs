@@ -144,7 +144,7 @@ impl Device {
 #[cfg(not(feature = "platform-raspberrypi-3b-plus"))]
 mod qemu_runtime {
     use super::*;
-    use crate::{mmu::phys_to_hva, platform::PlatformInfo};
+    use crate::{mmu::phys_to_hva, platform::DeviceRange};
     use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
     const UART_UNINITIALIZED: u8 = 0;
@@ -157,14 +157,14 @@ mod qemu_runtime {
     /// Publish the UART MMIO alias before runtime console use.
     ///
     /// # Arguments
-    /// * `platform` - Validated QEMU platform ranges with a mapped PL011 UART.
+    /// * `range` - Exact decoded PL011 registers, validated within the Device map.
     ///
     /// # Returns
-    /// Returns nothing; an absent UART leaves the existing configuration unchanged.
+    /// Returns nothing; an empty range leaves the existing configuration unchanged.
     /// Boot must call this before concurrent console use. No allocation occurs.
-    pub(crate) fn configure_from_platform(platform: &PlatformInfo) {
-        if platform.uart.is_present() {
-            PL011_BASE.store(phys_to_hva(platform.uart.start as usize), Ordering::Release);
+    pub(crate) fn configure_from_range(range: DeviceRange) {
+        if range.is_present() {
+            PL011_BASE.store(phys_to_hva(range.start as usize), Ordering::Release);
             UART_INIT_STATE.store(UART_UNINITIALIZED, Ordering::Release);
         }
     }
@@ -172,7 +172,7 @@ mod qemu_runtime {
     /// Initialize the published PL011 once, without allocation.
     ///
     /// # Arguments
-    /// None; uses the base published by `configure_from_platform`.
+    /// None; uses the base published by `configure_from_range`.
     ///
     /// # Returns
     /// Returns nothing. Does nothing when unconfigured or already initialized;
