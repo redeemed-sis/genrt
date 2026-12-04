@@ -261,8 +261,95 @@ bootm 01000000
 Run `bootm` after a successful load and component integrity check. As with
 UART, the FIT is staged at `0x01000000`; U-Boot places its kernel at the FIT's
 `load` address, `0x02000000`, and supplies the DTB and initramfs.
-genrt mounts that initramfs in RAM. U-Boot performs the microSD read; this does
-not add an SD driver or writable filesystem to genrt.
+genrt mounts that initramfs in RAM. U-Boot performs the initial FIT read; after
+boot, the separate SDHOST driver provides runtime card access as described below.
+
+## Runtime microSD access
+
+The experimental `brcm,bcm2835-sdhost` PIO backend exposes the microSD as
+`/dev/disk0pN` mount sources through the existing block/FAT32/VFS stack. These
+are mount selectors, not userspace raw-device files. It does not use the
+separate Wi-Fi/SDIO controller, DMA, or U-Boot runtime services. SDHC/CSD-v2
+cards and 512-byte sectors are supported; SDSC and hotplug are not.
+
+Late bootstrap validates translated DTB MMIO, GPIO48-53 ALT0, masked GPU IRQ56,
+the CPRMAN VPU clock reference, firmware property mailbox and RAM bus alias.
+It queries CORE requested/min/max rates without changing CPU/CORE clock policy.
+Dividers use the maximum rate with `SLOW_CARD`, limiting identification to
+100-400 kHz across the reported range. The supplied board DTB enables optional
+3.3 V SD High Speed: transfers start at up to 25 MHz and can reach 50 MHz
+only after the card confirms the mode via CMD6. The SDHC boot log reports
+`bus_clock_max` in Hz (a divider-derived ceiling, not a frequency measurement).
+To force Default Speed, remove `cap-sd-highspeed` from the SDHOST node and
+rebuild the FIT. Firmware must leave the divider under kernel ownership and keep
+the source in the reported range. Active DVFS/divider rewriting and thermal
+throttling have not been verified. See the [driver guide](../../src/platform/block/bcm2835_sdhost/README.md)
+and [ADR-0074](../../../../memory/decisions/ADR-0074-raspberrypi-sdhost-and-firmware-mailbox.md).
+
+The common default initramfs mounts p1 at `/mnt/disk` **read-only**, preserving
+the firmware/U-Boot partition. It attempts p2 read-write at `/mnt/disk/DATA`;
+that directory must already exist on p1. Missing partitions/mountpoints warn
+and do not prevent shell startup. No card is formatted or repartitioned.
+For a DATA-only test, supply an initramfs fstab mounting the explicitly prepared
+data partition at `/mnt/disk`, leaving the boot partition unmounted:
+
+```fstab
+/dev/disk0p2 /mnt/disk vfat rw 0 0
+```
+
+Back up the card and prepare DATA explicitly on a host before write testing.
+Regular FAT files can also supply static ELF images through ordinary VFS I/O:
+
+```text
+cat /bin/sleep > /mnt/disk/DATA/sleep-copy
+/mnt/disk/DATA/sleep-copy 1
+```
+
+Exec owns the complete file bytes before replacing the process image; no static
+backend slice is required. Do not modify the executable concurrently. Shell
+redirection does not implicitly fsync the copied file before reboot.
+
+Do not use `disk-create` on a physical card: it provisions new QEMU image files.
+Writes can complete partially on error. CRC/controller/timeouts cause bounded
+cleanup and poison until reboot, without write replay or a card power cycle.
+`fsync` waits for clean SD programming completion; it does not certify survival
+of unexpected power loss. Existing FAT error-latch behavior remains unchanged.
+
+### Physical read-only verification
+
+An agent-executed run on 2026-11-07 used `/dev/ttyUSB0` at 115200 8N1, Pi 3B+
+revision `0xa020d3`, U-Boot 2026.07 built Sep 18 2026, and SDHC `SE16G`
+(manufacturer 2, OEM `544d`, SD 3.0). The driver detected 30244864 sectors.
+The installed configuration had `arm_freq=1400` and `force_turbo=1`; firmware
+reported CORE requested/min/max all 400000000 Hz. SDHOST used four data lines
+and a 25 MHz transfer ceiling. UART and all four CPUs remained functional.
+
+Only boot partition p1 existed: MBR type 0x0c, start LBA 2048, length 1046528.
+A RAM-loaded diagnostic FIT used the ordinary kernel and board DTB with a
+separate read-only initramfs and a local file-CRC helper. Directory traversal,
+`config.txt` reads, and all 3023104 bytes of `start.elf` succeeded through FAT32;
+its CRC32 `893a6167` matched U-Boot's independent read.
+
+Before and after the read-only runs and reset, the full boot-partition CRC32
+remained `05230867` and MBR CRC32 remained `48e642a0`.
+The existing on-card `genrt.itb` subsequently loaded through U-Boot and reached
+its shell. Neither that FIT nor the saved U-Boot environment was replaced.
+The final diagnostic FIT SHA-256 is:
+
+```text
+2184bd3df7f1941a686ba7dcf6d5f922132181c9bf96d4318f68010c69808c3e
+```
+
+After the final file read, CPU3 completed
+`taskset 3 rtbench -p 15000 -n 10000 -o 300`: release average/max 1351/6511 ns,
+TET average/max 570/625 ns, zero overruns and `result=3000000`. This ordinary
+non-profiled functional control had no simultaneous SD traffic; it is not a
+worst-case or under-I/O latency bound.
+
+Full UART/build evidence is retained locally under `target/hardware/issue25/`.
+This card had no DATA partition: physical writes, fsync, write-error recovery,
+reboot persistence and checksum comparison with host-side DATA reads remain
+**unverified**. Host model tests and QEMU contracts do not replace those checks.
 
 ### Configure automatic boot
 
@@ -334,6 +421,15 @@ taskset 3 rtbench -p 15000 -n 1000 -o 30 -v
 ```
 
 The `-v` flag enables per-STEP output; omit it for summary-only runs.
+On a physical Pi 3B+, `taskset 3 rtbench -p 7000 -n 5000 -o 300 -v`
+redirected to a fresh DATA file took 61.216 s with one write per STEP
+and 6.040 s with 4 KiB batches at Default Speed. With the same batching and
+confirmed High Speed (`bus_clock_max=50000000 Hz`, CORE fixed at 400 MHz),
+one run took 5.943 s. Readback verified all 5000 numbered rows and the summary
+result of 1500000, both before and after a reboot into the final RAM-loaded
+FIT. Without `-v` or redirection, the command returned in 0.074 s in all three
+runs. These are host wall times from UART command submission to shell prompt,
+not SD bandwidth, release latency, or fsync latency.
 Retain the full STEP output and SUMMARY with the FIT identity and firmware
 setup. See the [latest hardware results](../../../../docs/testing.md#raspberry-pi-hardware-result-user-reported).
 QEMU checks functionality; it does not establish physical-board timing bounds.
@@ -357,8 +453,14 @@ instruction costs.
   bootstrap slot from MPIDR and use private fixed stacks. CPU0 cleans the
   release word, TTBR1 handoff and tables before SEV. Generic boot waits for
   each exact scheduler-online acknowledgement with its existing timeout.
-- The early DTB parser maps the peripheral window from `soc/ranges`;
-  `platform/raspberrypi.rs` owns the ARM-local controller window.
+- The early DTB parser maps the peripheral window from `soc/ranges` and the
+  ARM-local controller from its root `reg`. `PlatformInfo.device_mmio` carries
+  that peripheral mapping independently of the UART register resources.
+  Early runtime bootstrap resolves
+  the GPU cascade and publishes both controller bases and the GPU domain
+  identity once, before IRQ initialization. Late SDHOST discovery reuses that
+  identity rather than looking up another interrupt controller. The IRQ backend
+  owns register offsets and mask queries; its bases are not hardcoded.
   CPU0 owns GPU IRQ cascade/UART; each CPU owns its physical timer and mailbox0.
   Mailboxes provide targeted scheduler IPIs. Simultaneous timer and mailbox
   sources use separate IRQ-return checkpoints.

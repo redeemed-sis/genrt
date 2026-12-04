@@ -36,7 +36,9 @@ See the [Pi bootstrap procedure](../../arch/aarch64/platform/raspberrypi-3b-plus
 Pi enters an experimental SMP runtime with
 firmware-inherited UART, CPU-local interrupts, spin-table release and watchdog
 power control. The builder's tests compile real BCM2837 UART/controller/power
-backends against mock MMIO, without requiring a board or AArch64 execution.
+backends against mock MMIO, and SDHOST against a card/FIFO model, without
+requiring a board or AArch64 execution. Pi storage resources are checked in the
+packaged board DTB. Physical evidence remains separate from these checks.
 
 ## Build artifacts
 
@@ -122,7 +124,8 @@ exist and support hard links; existing output
 entries, including symlinks, are never replaced. Formatting is bounded and
 staged privately before publication. No kernel, initramfs or fstab is installed.
 Mounts follow `/etc/fstab` entries in initramfs. The default image requests the
-first two partitions of disk0 at `/mnt/disk` and `/mnt/disk/DATA`; absent or
+first two partitions of disk0 at `/mnt/disk` (read-only) and `/mnt/disk/DATA`
+(read-write); absent or
 unsuitable partitions warn on stderr without preventing shell startup.
 See [disk preparation](../../docs/storage.md#create-a-data-disk) for dependencies
 and host-side file copying. `disk-create` does not change test fixture or release

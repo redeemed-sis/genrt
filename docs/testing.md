@@ -65,6 +65,11 @@ cargo xtask test-aarch64 --case vfs-contract
 Its supervisor, configuration/phase inputs and newly formatted disk are test fixtures.
 It checks mount traversal, host-seeded content, create/read/write/append/truncate,
 multi-cluster I/O, fsync, shared fork offsets and concurrent independent append.
+It also copies the production sleep ELF to FAT, syncs it, and executes the
+persisted copy on both boots. A truncated ELF must return ENOEXEC while the
+existing process remains usable. VFS exec additionally crosses deferred Open,
+Stat and Read callbacks, preserves inherited FD/cwd state, and succeeds with
+a full process FD table. Host capture tests cover short reads and cancellation.
 It also runs the exact production shell with an FD-backed command file,
 checks stdout truncate/append and readback through production utilities, and
 checks redirected printf output. Literal Tabs also complete a mounted FAT path
@@ -294,6 +299,20 @@ These are user-reported physical-board observations, not agent-executed runs,
 QEMU timing measurements, or worst-case guarantees. The runtime ARM CPU rate,
 exact FIT/build identity, firmware version, and competing workload were not
 measured or supplied with the summaries.
+
+## Raspberry Pi SDHOST verification
+
+The [physical read-only record](../arch/aarch64/platform/raspberrypi-3b-plus/README.md#physical-read-only-verification)
+documents agent-executed SDHC discovery, FAT32 traversal, complete-file CRC32
+comparison with U-Boot, and unchanged boot-partition/MBR CRCs after reset.
+The final kernel also completed a 10000-step CPU3 rtbench control at 15000 ns
+without overruns. This is not a latency bound under concurrent SD traffic.
+
+Host tests cover native single/multiblock I/O, sync, bounds and bounded failures,
+including a delayed read-CRC race. Physical DATA-partition writes, fsync, fault
+recovery, persistence and host-side DATA checksum comparison remain unverified;
+the available card had no dedicated DATA partition. QEMU tests do not certify
+the Pi controller or card durability.
 
 ## Sleep/wakeup phase profiling
 

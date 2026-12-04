@@ -4,6 +4,9 @@
 
 Accepted
 
+The initramfs-only runtime executable source is superseded by
+[ADR-0075](ADR-0075-vfs-backed-executable-capture.md).
+
 The shell-redirection non-goal is superseded by
 [ADR-0071](ADR-0071-unified-descriptors-and-shell-redirection.md).
 

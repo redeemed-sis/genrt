@@ -1,10 +1,11 @@
-# QEMU FAT32 storage
+# FAT32 storage
 
-Storage is optional on AArch64 QEMU `virt`. The readonly initramfs remains `/`;
+Storage is optional on AArch64 QEMU `virt` and Raspberry Pi 3B+. The readonly initramfs remains `/`;
 `/init` reads `/etc/fstab` from that initramfs and requests runtime FAT32 mounts.
 No disk is mounted implicitly by the kernel. Missing disks produce warnings
 for configured mount requests but do not prevent shell startup.
-Raspberry Pi SDHOST is not implemented.
+QEMU uses virtio; Pi uses an experimental SDHC-only SDHOST PIO driver. See the
+[Pi runtime storage procedure](../arch/aarch64/platform/raspberrypi-3b-plus/README.md#runtime-microsd-access).
 
 ## Boot mount configuration
 
@@ -21,7 +22,8 @@ in order using `mount()`, then execs `/bin/shell` in the same process.
 - Earlier successful mounts remain installed after a later mount failure;
   there is no whole-fstab rollback or unmount.
 - The default `user/initramfs/etc/fstab` requests `/dev/disk0p1` at `/mnt/disk`
-  and `/dev/disk0p2` at `/mnt/disk/DATA`, both read-write vfat. Use a distinct
+  read-only and `/dev/disk0p2` at `/mnt/disk/DATA` read-write. This protects the
+  Pi firmware/U-Boot partition by default. Use a distinct
   initramfs source tree to override it; an empty/comments-only file omits mounts.
 - A file named `/fstab` on a FAT32 partition has no special meaning.
 
@@ -250,7 +252,20 @@ Freestanding C callers use ordinary `open` with
 `O_CREAT`, `O_RDWR`/`O_WRONLY`, `O_TRUNC`, or `O_APPEND`, then read/write and
 `fsync(fd)` before closing. File I/O has no fixed 1024-byte cap. Handle short
 transfers and negative errors; large OFD staging grows fallibly and is reused.
-ELF execution still requires archive-backed ramfs, not FAT files.
+Static ELF programs can execute from FAT through the same VFS operations used
+for ramfs; no FAT-specific executable callback is needed. For example:
+
+```text
+cat /bin/sleep > /mnt/disk/DATA/sleep-copy
+/mnt/disk/DATA/sleep-copy 1
+```
+
+Exec captures the observed file size into owned memory before replacement.
+Short reads and backend waits are supported; failed I/O or invalid ELF leaves
+the calling process intact. Do not overwrite/truncate the source concurrently:
+capture is not an atomic snapshot or writer exclusion. Redirection still does
+not imply fsync. See
+[executable-source ownership](../memory/decisions/ADR-0075-vfs-backed-executable-capture.md).
 
 ## Reproducible verification
 
@@ -314,7 +329,12 @@ power-loss guarantees.
   MMIO and registers the probed device. Concrete controller modules
   live in `platform/block`: `virtio_block` identifies the mapped controller and
   owns its transport, queue, DMA and request lifecycle. Drivers receive mapped
-  resources, not DTB nodes. Raspberry Pi SD support is not implemented.
+  resources, not DTB nodes. Pi bootstrap reuses the permanent peripheral map and
+  binds `bcm2835_sdhost` after GPIO, clock and masked-interrupt validation.
+  SDHOST matches the GPU domain already published by early Pi bootstrap; the
+  interrupt backend checks the BASIC mailbox and bank-2 SDHOST masks.
+  Register containment uses `PlatformInfo.device_mmio`, the mapped peripheral
+  window, independently of the UART resources.
 - Generic block I/O uses exclusive owners and checked partition-relative
   addressing. The QEMU backend uses DTB resources and a preallocated split
   virtqueue/request page. Caller buffers never enter DMA.

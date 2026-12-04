@@ -134,6 +134,10 @@ destruction do not run with IRQs disabled.
 
 ## Userspace lifecycle
 
+Runtime exec captures regular-file bytes through ordinary VFS open/stat/read,
+including FAT32, before staging the replacement. It needs no backend executable
+shortcut or free process FD slot. See the [VFS guide](src/fs/README.md).
+
 The process layer creates TTBR0 roots, loads static ELF segments, prepares user
 stacks, and transfers each stack into a normal joinable user thread. `fork`
 performs bounded eager copying; `execve` stages a replacement before atomically

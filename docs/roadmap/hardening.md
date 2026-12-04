@@ -62,8 +62,8 @@ explicit acceptance criteria.
 
 ## Storage bootstrap
 
-- Add Pi SD controller discovery and a concrete block driver before claiming
-  runtime access to the microSD filesystem used by U-Boot.
+- Complete dedicated-DATA-partition physical write, fsync, reboot persistence
+  and host-checksum verification for the experimental Pi SDHOST PIO driver.
 - If boot-medium-relative selectors are added, define an explicit loader/platform
   identity and match it to a probed disk. Do not infer disk identity from RAM
   addresses or silently substitute discovery order. Mount policy now belongs

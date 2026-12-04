@@ -45,13 +45,18 @@ remain uninstrumented and reject diagnostic kernel markers.
   Deferred mutations verify peer progress and exactly-once effects across SVC
   restart; backend callback assertions check IRQ-enabled task context.
   Host tests additionally exercise kernel-only mount/seek/sync/metadata APIs.
+  Runtime exec of a copied ELF suspends through controlled Open/Stat/Read
+  callbacks, preserving inherited FD offsets and cwd; full FD tables do not
+  consume the private executable OFD's storage.
   No test backend or mount fixture is included in production artifacts.
 - `user-fault`: test-enabled kernel coordinator that joins a faulting EL0
   process and verifies exact fault classification.
 - `storage-contract`: production kernel on four CPUs, with a controlled raw
   MBR/FAT32 fixture and a test-only supervisor. Checks mount paths, multi-cluster
   I/O, independent append/truncate coherence, fsync, shared fork offsets and
-  cross-CPU append serialization. Two separate QEMU processes reuse the same
+  cross-CPU append serialization. A synced production ELF copy executes from
+  FAT on both boots, while a truncated ELF returns into the old process.
+  Two separate QEMU processes reuse the same
   two-partition image. Configuration is staged as initramfs `/etc/fstab` and
   applied by the exact production initializer. It checks runtime mount errors,
   concurrent publication and retained cwd/FDs. The host

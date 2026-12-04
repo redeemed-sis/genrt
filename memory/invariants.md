@@ -20,10 +20,16 @@ Changes that invalidate one require architecture review and an ADR.
   uses its own interrupt, spin-table and watchdog backends, never QEMU GIC/PSCI.
   Pi release words stay firmware-reserved and become visible at PoC before SEV;
   per-CPU timer/mailbox ownership and generic online acknowledgement remain exact.
+  Pi interrupt bases and domain identity are completed from DTB and published
+  before IRQ setup; late device binding reuses that selected domain. IRQ/IPI
+  paths never parse firmware or infer register bases.
   Its FIT supplies initramfs; the relocated /chosen extent is reserved before
   allocation. Physical hardware support is not established by emulator tests.
   Raspberry Pi adopts U-Boot's configured UART without changing its clock or
   pinmux; a working, stable firmware UART is an explicit boot prerequisite.
+  SDHOST PIO owns no DMA-visible caller buffers. Bootstrap property messages
+  use isolated physical backing, PoC maintenance and explicit firmware bus
+  translation; unanswered submissions retain their backing permanently.
 - Rust and assembly trap-frame layouts are one ABI and must change together.
 - Generic kernel live-context APIs use an opaque, non-null, exclusive
   `ActiveContext`; syscall register decoding and live-frame mutation remain in
@@ -304,6 +310,11 @@ Changes that invalidate one require architecture review and an ADR.
   cancelled reservations; one partition never has competing FAT caches.
 - Ramfs data remains archive-backed and readonly. Test-only writable/generated
   backends use the same VFS boundary and never enter production composition.
+- Runtime exec reads through ordinary VFS operations into owned kernel bytes.
+  File ownership, arguments and unfinished reads survive exact waits; no live
+  syscall-frame borrow survives handoff. Only complete captured bytes enter image
+  staging, and every precommit failure preserves the old process. Eager capture
+  is not an atomic filesystem snapshot or writer exclusion.
 
 ## Userspace and ABI
 

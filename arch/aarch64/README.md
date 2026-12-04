@@ -22,14 +22,15 @@ The feature-specific runtime selection lives in `src/platform/`: it chooses
 the interrupt controller, UART, CPU release and power backends, boot DTB
 completion, and executable-page cache maintenance. Shared MMU, console, and
 interrupt entry code calls those narrow platform operations without selecting
-a board itself. The low DTB completion hook stays in `.boot.text`.
+a board itself. The low DTB parser stays in `.boot.text`.
 
 ## Boot sequence
 
 Device bootstrap lives in `src/platform/bootstrap` and has two stages.
-`init_early` publishes one borrowed `kernel::dtb::RuntimeDtb`, configures the
-UART, CPU/firmware metadata, initramfs handoff, generic boot information and
-global interrupt controller without heap allocation. `init_devices` runs in
+`init_early` publishes one borrowed `kernel::dtb::RuntimeDtb`, completes and
+publishes immutable platform resources, then configures the UART, CPU/firmware
+metadata, initramfs handoff, generic boot information and global interrupt
+controller without heap allocation. `init_devices` runs in
 the ordinary init task after runtime VM/heap activation: it matches nodes,
 resolves their resources, maps MMIO and probes optional controllers.
 Concrete block controllers live in `src/platform/block/`; `virtio_block`
@@ -38,7 +39,8 @@ without parsing firmware or installing mappings. Bootstrap's ordinary-thread
 initialization hook stages discovered block owners in firmware order for the
 generic MBR/FAT and boot mount-policy layers.
 It never installs a storage IRQ handler; completion polling is deadline-bounded
-with IRQs enabled. Pi's storage hook is a no-op. See
+with IRQs enabled. Pi binds a separate SDHOST PIO owner after validating DTB
+resources, firmware clock bounds and GPIO48-53 ALT0. See
 [storage](../../docs/storage.md) for ownership and verification scope.
 
 On QEMU, the kernel is loaded at physical `0x4008_0000`. CPU0 enters the low-linked
@@ -102,6 +104,19 @@ late discovery reuse it without revalidating headers. Common MMIO decoding
 translates the entire extent through ancestor `ranges`. The late GIC domain
 is matched once against the already selected controller's MMIO, not searched
 again for each virtio node. Drivers receive prepared resources, not DTB bytes.
+On Pi, the low parser also extracts the root ARM-local controller's `reg`.
+Early runtime bootstrap resolves its GPU cascade and publishes both MMIO bases
+and the GPU domain phandle before IRQ setup or secondary release. Late SDHOST
+matching reuses that domain, and the IRQ driver owns bank-aware mask queries.
+GPU registers are contained in the mapped peripheral window; only ARM-local
+needs a separate IRQ mapping. Register offsets remain driver-owned, not DTB
+properties. See [ADR-0076](../../memory/decisions/ADR-0076-dtb-owned-pi-interrupt-resources.md).
+`PlatformInfo.device_mmio` describes a mapping window, not a UART resource:
+Pi uses the peripheral bus window, while QEMU initially maps its PL011 extent.
+UART bootstrap separately resolves concrete register resources from the shared
+DTB and passes them to the serial backend. SDHOST and IRQ resource checks use
+the mapping window directly. Boot handoff and MMU table names retain this same
+distinction; their address ranges and handoff layout are unchanged.
 See [ADR-0069](../../memory/decisions/ADR-0069-shared-runtime-dtb-and-staged-probe.md). The
 QEMU platform module owns a documented emergency fallback for early UART
 diagnostics; generic kernel code does not own platform constants.
@@ -176,8 +191,9 @@ notification, and controller acknowledgement/completion. The shared dispatcher
 handles UART, timer, and scheduler IPI events with at most one checkpoint per IRQ
 return. The QEMU implementation is in `src/platform/virt_interrupts.rs`, with
 GICv2 registers in `src/platform/gic.rs`; the Pi implementation is in
-`src/platform/raspberrypi.rs`. GIC retains full-IAR EOI; Pi clears its mailbox
-before scheduler dispatch and completes local MMIO ordering afterward.
+[bcm2837_interrupts.rs](src/platform/bcm2837_interrupts.rs). GIC retains full-IAR
+EOI; Pi clears its mailbox before scheduler dispatch and completes local MMIO
+ordering afterward.
 `PlatformInfo.interrupts` is a selected controller map, not generic GIC
 fields. The fixed low boot handoff carries up to two interrupt MMIO ranges.
 

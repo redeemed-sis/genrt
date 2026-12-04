@@ -27,7 +27,7 @@ growth.
 | [0019](ADR-0019-readonly-ramfs-and-fd-table.md) | Readonly ramfs and FD table | Accepted | FD ABI; original backing partially replaced | - | [0021](ADR-0021-initramfs-cpio-root.md) (backing only), [0062](ADR-0062-mount-aware-vfs-and-shared-open-descriptions.md) (descriptor representation/lifetime), [0071](ADR-0071-unified-descriptors-and-shell-redirection.md) (reserved stdio) |
 | [0020](ADR-0020-uart-stdin-and-shell.md) | UART stdin and shell | Accepted | Console/userspace | - | [0032](ADR-0032-typed-wait-registrations-and-external-wake-ownership.md) (stdin waiter identity only), [0071](ADR-0071-unified-descriptors-and-shell-redirection.md) (stdin-specific restart) |
 | [0021](ADR-0021-initramfs-cpio-root.md) | CPIO initramfs root | Accepted | Filesystem backing | [0019](ADR-0019-readonly-ramfs-and-fd-table.md) (backing only) | - |
-| [0022](ADR-0022-fork-exec-waitpid-echo.md) | Minimal process control | Accepted | Processes/syscalls | - | [0033](ADR-0033-unified-thread-model-and-scheduler-process-separation.md) (main-thread resource transfer and reap), [0062](ADR-0062-mount-aware-vfs-and-shared-open-descriptions.md) (forked descriptor offsets only), [0071](ADR-0071-unified-descriptors-and-shell-redirection.md) (shell redirection) |
+| [0022](ADR-0022-fork-exec-waitpid-echo.md) | Minimal process control | Accepted | Processes/syscalls | - | [0033](ADR-0033-unified-thread-model-and-scheduler-process-separation.md) (main-thread resource transfer and reap), [0062](ADR-0062-mount-aware-vfs-and-shared-open-descriptions.md) (forked descriptor offsets only), [0071](ADR-0071-unified-descriptors-and-shell-redirection.md) (shell redirection), [0075](ADR-0075-vfs-backed-executable-capture.md) (runtime executable source) |
 | [0023](ADR-0023-directory-fds-and-getdents64.md) | Directory FDs and getdents64 | Accepted | Filesystem ABI | - | [0062](ADR-0062-mount-aware-vfs-and-shared-open-descriptions.md) (directory-description ownership), [0066](ADR-0066-usercopy-length-and-owned-io-growth.md) (transfer cap) |
 | [0024](ADR-0024-process-cwd-and-path-resolution.md) | Process cwd and path traversal | Accepted | Filesystem/process | - | [0062](ADR-0062-mount-aware-vfs-and-shared-open-descriptions.md) (cwd/resolver identities) |
 | [0025](ADR-0025-automated-qemu-testing-and-tagged-releases.md) | Automated testing and releases | Accepted | Verification/release | - | - |
@@ -87,5 +87,11 @@ growth.
 | [0072](ADR-0072-runtime-mounts-and-userspace-init.md) | Runtime mounts and userspace initialization | Accepted | Namespace publication/mount ABI/init policy | [0062](ADR-0062-mount-aware-vfs-and-shared-open-descriptions.md) (boot-only mutation), [0070](ADR-0070-fstab-boot-mounts-and-shared-disks.md) (fstab/fallback policy) | [0073](ADR-0073-best-effort-init-mounts.md) (mount failure/default policy) |
 
 | [0073](ADR-0073-best-effort-init-mounts.md) | Best-effort init mounts | Accepted | Userspace boot/mount failure policy | [0072](ADR-0072-runtime-mounts-and-userspace-init.md) (mount failure/default policy) | - |
+
+| [0074](ADR-0074-raspberrypi-sdhost-and-firmware-mailbox.md) | Raspberry Pi SDHOST and firmware mailbox ownership | Accepted | Pi storage/clock/mailbox lifetime | - | - |
+
+| [0075](ADR-0075-vfs-backed-executable-capture.md) | VFS-backed executable capture | Accepted | Executable source ownership and restart lifecycle | [0022](ADR-0022-fork-exec-waitpid-echo.md) (runtime executable source) | - |
+
+| [0076](ADR-0076-dtb-owned-pi-interrupt-resources.md) | DTB-owned Pi interrupt resources | Accepted | Early resource publication and shared IRQ domain | - | - |
 
 Use [`TEMPLATE.md`](TEMPLATE.md) for new decisions.

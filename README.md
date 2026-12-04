@@ -31,7 +31,7 @@ a production-ready or latency-certified operating system.
 - Process-owned TTBR0 address spaces, static AArch64 ELF loading, lower-EL fault
   isolation, and eager-copy `fork`/`execve`/`waitpid`.
 - Mount-aware VFS with a readonly CPIO root, bounded per-process FD tables,
-  shared open descriptions, userspace-configured [QEMU FAT32 mounts](docs/storage.md), and UART stdin.
+  shared open descriptions, userspace-configured [FAT32 mounts](docs/storage.md), and UART stdin.
 - Freestanding C shell with stdout redirection and product programs declared by
   `user/c/programs.toml`.
 - POSIX-like monotonic clock observation and relative/absolute sleep APIs,
@@ -169,7 +169,7 @@ and [docs/releases.md](docs/releases.md).
 - No ASIDs, copy-on-write, demand paging, signals, or recoverable usercopy
   faults.
 - One main user thread per process and a deliberately small process-control ABI.
-- Production root remains readonly; FAT32 storage is opt-in on QEMU, not Pi.
+- Production root remains readonly; FAT32 uses QEMU virtio or experimental Pi SDHOST. Partition 1 defaults to read-only.
 - Raw UART stdin rather than a terminal/TTY subsystem.
 - Fixed bootstrap heap and limited kernel VM mapping granularity.
 - x86_64 and RISC-V ports are structural placeholders, not active targets.

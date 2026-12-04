@@ -4,7 +4,21 @@
 PL011 register operations), interrupt and power backends with host MMIO mocks.
 Tests check bounded UART RX/TX and firmware adoption,
 CPU-local register offsets, simultaneous IRQ arbitration, mailbox clear ordering,
-and watchdog password/reset/halt fields. CPU barriers are not modeled on hosts.
+and watchdog password/reset/halt fields. Interrupt mocks use relocated bases
+to detect fixed-address regressions, including bank-aware mask reads. Board
+checks resolve the ARM-local/GPU cascade and pass the selected domain to SDHOST.
+UART discovery also checks a PL011 register extent inside a larger mapped
+window, so the mapping base cannot silently substitute for the UART base.
+CPU barriers are not modeled on hosts.
+
+The same command host-compiles the concrete SDHOST protocol with a card/FIFO
+model. Four grouped tests cover initialization and clock division, native
+single/multiblock read/write and sync, bounds/read-only rejection, and bounded
+error cleanup without replay or power cycling. The error group includes late
+read CRC arrival across the pre-command W1C window. Board-DTB checks also
+resolve the actual GPIO/clock/interrupt/mailbox resource graph. These are not
+electrical or physical-card durability tests; see the
+[Pi hardware evidence](../../arch/aarch64/platform/raspberrypi-3b-plus/README.md#physical-read-only-verification).
 
 ## Manual BCM2837 emulator smoke
 
@@ -12,6 +26,9 @@ This is a diagnostic smoke, not a protocol-based CI contract. It uses QEMU's
 `raspi3b` model and its firmware spin loops. A tiny test-only handoff configures
 PL011 and jumps to the **unmodified production Pi Image**. It bypasses U-Boot
 FIT loading and cannot verify VideoCore firmware behavior or real cache timing.
+Disable SDHOST only in the copied emulator DTB: this handoff provisions UART
+and secondary spin loops, not SDHOST pinmux, card or firmware clock setup.
+The packaged hardware DTB remains unchanged.
 Run from the repository root:
 
 ```bash
@@ -24,6 +41,8 @@ ld.lld --image-base=0x80000 -Ttext=0x80000 --oformat=binary \
   -o target/hardware/raspberrypi-emulated/handoff.bin
 cp target/raspberrypi-3b-plus/genrt-raspberrypi-3b-plus.dtb \
   target/hardware/raspberrypi-emulated/board.dtb
+fdtput -t s target/hardware/raspberrypi-emulated/board.dtb \
+  /soc@7e000000/mmc@7e202000 status disabled
 fdtput -t x target/hardware/raspberrypi-emulated/board.dtb \
   /chosen linux,initrd-start 0 04000000
 end=$(printf '%x' "$((0x04000000 + $(stat -c %s target/raspberrypi-3b-plus/initramfs.cpio)))")
@@ -46,6 +65,7 @@ poweroff
 ```
 
 Verify the echo and return from sleep; poweroff should terminate this QEMU model.
+Missing-disk mount warnings are expected in this diskless smoke.
 For a separate reboot run, use `reboot`, observe a fresh boot, then `poweroff`.
 The timeout bounds failed tests and returns 124, which is not successful guest
 poweroff. On real hardware reset returns to U-Boot, not directly to genrt.

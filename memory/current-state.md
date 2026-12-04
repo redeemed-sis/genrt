@@ -27,7 +27,14 @@ accepted ADRs remain authoritative when details differ.
 - Pi FIT components use CRC32 to avoid requiring SHA-256 in the installed
   loader; host verification checks both component bytes and CRC32 values.
   Release SHA-256 checks remain unchanged.
-- The BCM2837 boot mapper takes its peripheral window from DTB `soc/ranges`.
+- The BCM2837 boot mapper takes its peripheral window from DTB `soc/ranges`
+  and its ARM-local IRQ window from the root controller's `reg`. Early runtime
+  bootstrap resolves the GPU cascade and publishes both controller bases and
+  the selected domain phandle once. Late SDHOST discovery reuses that domain;
+  IRQ/IPI paths use immutable resources without parsing DTB or allocating.
+  `PlatformInfo.device_mmio` carries the mapping window, not serial resources.
+  UART bootstrap resolves concrete DTB registers separately on both platforms;
+  SDHOST and IRQ discovery do not depend on a UART configuration field.
   The runtime UART resolves GPIO, PL011, AUX and mini-UART `reg` addresses
   through that window, then adopts enabled GPIO14/15 ALT0 PL011 or ALT5 mini
   UART without changing firmware clocks, baud divisors, or pinmux.
@@ -360,9 +367,14 @@ accepted ADRs remain authoritative when details differ.
 - `sched_getaffinity` reports that immutable owner as exactly one bit in a
   fixed 1024-bit userspace `cpu_set_t`. PID `0` selects the caller; positive
   generation-bearing PIDs may select another unreaped process.
-- `execve` loads a static AArch64 ELF from ramfs, preserves the process owner,
-  replaces the current user image and thread-owned stack, and builds bounded
-  `argc`, `argv`, and `envp`.
+- `execve` captures a static AArch64 ELF through ordinary VFS Open/Stat/Read,
+  including FAT32, before staging the replacement. A private OFD consumes no FD
+  slot. Owned args, bytes and transactions survive Pending; short reads continue
+  and premature EOF fails without replacing the old process. The ELF loader
+  receives a slice of owned bytes, never a backend-provided permanent slice.
+  Peak memory increases by the file buffer. Capture requires accurate regular-file
+  metadata and is not atomic against writers. Initial `/init` remains an archive
+  bootstrap policy. See [ADR-0075](decisions/ADR-0075-vfs-backed-executable-capture.md).
 - `process_join` and `waitpid` consume process-owned status, then use ordinary
   thread join/reap before releasing stack, ELF, and address-space resources.
   `waitpid` supports a specific positive child PID with options `0`.
@@ -394,14 +406,22 @@ accepted ADRs remain authoritative when details differ.
   `/init` reads `/etc/fstab` from initramfs and execs `/bin/shell` afterward.
   Missing/empty configuration mounts nothing; malformed or unreadable input
   stops initialization. The default fstab requests disk0 partitions 1 and 2 at
-  `/mnt/disk` and `/mnt/disk/DATA` with read-write vfat. Mount failures warn on
+  `/mnt/disk` read-only and `/mnt/disk/DATA` read-write. Mount failures warn on
   stderr and do not skip later entries or shell startup, even when all fail.
   No disk-root fstab or fallback remains. See
   [ADR-0073](decisions/ADR-0073-best-effort-init-mounts.md).
   Partitions share one exclusive physical owner through exact-token reservations,
   never a spinlock spanning I/O. Early boot performs no disk I/O.
-  Pi SDHOST and loader-provided boot-medium selection are not implemented; the
-  Pi storage hook still reports no disks. See the
+  Pi late bootstrap now binds an SDHC-only SDHOST PIO owner; firmware clock
+  bounds, GPIO48-53 ALT0 and masked GPU IRQ56 are validated before takeover.
+  Property messages use isolated PoC-maintained physical backing retained on
+  unanswered submissions. The common FAT/VFS has no Pi-specific branches.
+  Physical read-only tests on SE16G SDHC detected 30244864 sectors and matched
+  U-Boot's CRC32 for the complete 3023104-byte start.elf. Boot-partition and MBR
+  CRCs remained unchanged after reset. DATA writes/fsync/persistence and physical
+  fault recovery remain unverified because that card has only a boot partition.
+  See the [hardware record](../arch/aarch64/platform/raspberrypi-3b-plus/README.md#physical-read-only-verification).
+  Loader-provided boot-medium selection is not implemented. See the
   [storage bootstrap backlog](../docs/roadmap/hardening.md#storage-bootstrap).
   `--disk` shares attachments with DTB generation;
   diskless command/release composition is unchanged. See [storage](../docs/storage.md)
@@ -427,12 +447,20 @@ accepted ADRs remain authoritative when details differ.
   heap allocation; `init_devices` performs late matching, MMIO mapping and
   device registration in the IRQ-enabled init task after runtime VM/heap.
   The selected GIC's firmware domain is resolved once per late discovery.
-  The independent pre-MMU parser remains unchanged. See
-  [ADR-0069](decisions/ADR-0069-shared-runtime-dtb-and-staged-probe.md).
+  The independent pre-MMU parser extracts only mapping inputs, including the
+  Pi ARM-local window. See
+  [ADR-0069](decisions/ADR-0069-shared-runtime-dtb-and-staged-probe.md) and
+  [ADR-0076](decisions/ADR-0076-dtb-owned-pi-interrupt-resources.md).
   Concrete controller implementations
   live in `platform/block`; `virtio_block` receives mapped resources and owns
   transport identification, queue/DMA storage and bounded request execution.
-  The driver does not parse DTB nodes or select platform resources.
+  Neither driver parses DTB nodes or selects platform resources. On Pi, SDHOST
+  negotiates optional 3.3 V High Speed (up to 50 MHz) using CMD6 when the board
+  permits it; otherwise transfers stay at up to 25 MHz. SDHOST owns
+  allocation-free native multiblock PIO and bounded cleanup with permanent
+  poison after uncertain controller failures; it never replays writes or
+  power-cycles a potentially programming card. See
+  [ADR-0074](decisions/ADR-0074-raspberrypi-sdhost-and-firmware-mailbox.md).
 - FAT uses pinned resident-fat 0.3.1 with one persistent filesystem and one
   canonical file handle per stable node under an unlocked volume lease. OFDs
   share current file metadata but keep independent positions. Small library
@@ -531,7 +559,7 @@ accepted ADRs remain authoritative when details differ.
 - No FP/SIMD context ownership; the soft-float target is intentional.
 - No ASIDs, copy-on-write, demand paging, recoverable usercopy faults, signals,
   or multiple user threads within one process.
-- No Pi SDHOST, GPT/extended partitions, page cache, file metadata syscall set,
+- No GPT/extended partitions, page cache, file metadata syscall set,
   dynamic unmount, or terminal line discipline. FAT is not crash-consistent.
 - Kernel TTBR1 mutation remains limited to the current mapping granularity.
 - Heap growth and comprehensive hardware latency certification are deferred.
