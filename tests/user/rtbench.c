@@ -23,6 +23,7 @@ static size_t captured_size;
 static size_t stderr_size;
 static char captured_error[256];
 static size_t write_limit;
+static size_t stdout_calls;
 static size_t stdout_fail_after;
 static int output_error;
 static int stderr_error;
@@ -51,6 +52,7 @@ static void reset(void) {
     clock_fail_at = sleep_fail_at = malformed_at = SIZE_MAX;
     stdout_fail_after = SIZE_MAX;
     write_limit = SIZE_MAX;
+    stdout_calls = 0;
     output_error = -GENRT_EIO;
     stderr_error = adapter_error = early_output = 0;
     captured[0] = 0;
@@ -172,6 +174,7 @@ ssize_t __wrap_write(int fd, const void *buffer, size_t count) {
         return stderr_error ? -GENRT_EIO : (ssize_t)count;
     }
     if (fd != STDOUT_FILENO) return -9;
+    stdout_calls++;
     if (observed != expected_observations || slept != expected_sleeps) early_output = 1;
     if (captured_size >= stdout_fail_after) return output_error;
     if (count > write_limit) count = write_limit;
@@ -257,6 +260,7 @@ static int capacity(void) {
     expected_sleeps = MAX_STEPS;
     CHECK(sizeof(samples) == 240000);
     CHECK(run_verbose("1000", "10000", "1") == 0);
+    CHECK(stdout_calls <= captured_size / 4096 + 3);
     CHECK(observed == expected_observations && slept == MAX_STEPS);
     CHECK(!adapter_error && !early_output && stderr_size == 0);
     size_t offset = 0;

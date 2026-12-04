@@ -2,6 +2,7 @@
 #include <genrt/parse.h>
 #include <getopt.h>
 #include <stdio.h>
+#include <string.h>
 #include <unistd.h>
 
 /* One process-owned .bss sample per step; never allocate on the user stack. */
@@ -31,6 +32,38 @@ static uint64_t workload(uint64_t result, uint32_t operations) {
         __asm__ volatile("" : "+r"(result));
     }
     return result;
+}
+
+static int write_samples(const char *data, size_t count) {
+    while (count != 0) {
+        ssize_t n = write(STDOUT_FILENO, data, count);
+        if (n <= 0 || (size_t)n > count) return 0;
+        data += n;
+        count -= (size_t)n;
+    }
+    return 1;
+}
+
+static int report_steps(uint32_t steps) {
+    /* Extra space lets a formatted row cross a batch boundary. Flush full
+     * batches so sequential FAT writes do not keep rewriting partial sectors. */
+    enum { BATCH = 4096, ROW = 128 };
+    static char buf[BATCH + ROW];
+    size_t used = 0;
+    for (uint32_t i = 0; i < steps; i++) {
+        int n = snprintf(buf + used, ROW, "STEP %u release_latency_ns=%llu tet_ns=%llu overrun_ns=%llu\n",
+                         i, (unsigned long long)samples[i].latency,
+                         (unsigned long long)samples[i].tet,
+                         (unsigned long long)samples[i].overrun);
+        if (n < 0 || n >= ROW) return 0;
+        used += (size_t)n;
+        if (used >= BATCH) {
+            if (!write_samples(buf, BATCH)) return 0;
+            used -= BATCH;
+            memmove(buf, buf + BATCH, used);
+        }
+    }
+    return write_samples(buf, used);
 }
 
 int main(int argc, char **argv) {
@@ -133,14 +166,7 @@ int main(int argc, char **argv) {
     for (uint32_t index = 0; index < steps; index++) {
         if (!rtbench_accumulate(&stats, &samples[index])) return failure("statistics overflow");
     }
-    if (verbose) {
-        for (uint32_t index = 0; index < steps; index++) {
-            if (printf("STEP %u release_latency_ns=%llu tet_ns=%llu overrun_ns=%llu\n",
-                        index, (unsigned long long)samples[index].latency,
-                        (unsigned long long)samples[index].tet,
-                        (unsigned long long)samples[index].overrun) < 0) return failure("sample output failed");
-        }
-    }
+    if (verbose && !report_steps(steps)) return failure("sample output failed");
     if (printf("SUMMARY steps=%u period_ns=%llu operations=%u "
                 "release_latency_avg_ns=%llu release_latency_max_ns=%llu "
                 "tet_avg_ns=%llu tet_max_ns=%llu "

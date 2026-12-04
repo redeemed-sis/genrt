@@ -158,7 +158,9 @@ report as `result = steps * operations`.
 After measurement, checked sums are accumulated. By default only the final
 `SUMMARY` and any enabled phase profile are printed. Add `-v` for verbose
 output: each zero-based `STEP` row then reports `release_latency_ns`, `tet_ns`,
-and `overrun_ns` before the summary. Verbosity does not change measurement,
+and `overrun_ns` before the summary. After sampling, verbose rows are written
+in 4 KiB batches plus a final remainder, so a redirected report does not
+extend a disk file once per row. Verbosity does not change measurement,
 statistics, or profiling. `SUMMARY` reports configuration,
 `release_latency_avg_ns`,
 `release_latency_max_ns`, `tet_avg_ns`, `tet_max_ns`, `overrun_avg_ns`,
