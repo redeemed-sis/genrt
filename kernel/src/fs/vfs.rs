@@ -78,13 +78,6 @@ impl Location {
         &self.0.absolute
     }
 
-    /// Obtain archive-pinned executable data after generic path traversal.
-    /// # Returns
-    /// Executable bytes or none for unsupported nodes; no allocation or blocking.
-    pub(crate) fn executable(&self) -> Option<&'static [u8]> {
-        self.0.mount.backend.executable(self.node())
-    }
-
     pub(super) fn backend(&self) -> &dyn Backend {
         &*self.0.mount.backend
     }

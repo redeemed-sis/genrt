@@ -19,6 +19,7 @@ const EXEC_STACK_ARGC_WORDS: usize = 1;
 const EXEC_STACK_ARGV_NULL_WORDS: usize = 1;
 const EXEC_STACK_ENVP_NULL_WORDS: usize = 1;
 
+/// Kernel-owned argv/envp captured before staging or committing a process image.
 pub(crate) struct ExecArgs {
     pub(super) argv: Vec<Vec<u8>>,
     pub(super) envp: Vec<Vec<u8>>,

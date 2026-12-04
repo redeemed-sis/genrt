@@ -38,6 +38,16 @@ per syscall or copied into process-state storage.
 See the [VFS guide](../fs/README.md) and
 [ADR-0062](../../../memory/decisions/ADR-0062-mount-aware-vfs-and-shared-open-descriptions.md).
 
+Runtime exec receives complete kernel-owned ELF bytes, not a path or permanent
+backend slice. VFS owns read-only opening, metadata, buffered capture and exact
+wait restart; argv/envp are copied once before payload waits. Process code keeps
+the existing staging and atomic replacement. Precommit failures preserve the old
+image, stack, descriptors and cwd; no old-image usercopy occurs after commit.
+Captured bytes are released after eager segment loading. Initial `/init` remains
+an archive bootstrap source. See
+[ADR-0075](../../../memory/decisions/ADR-0075-vfs-backed-executable-capture.md)
+for memory cost and concurrent-writer limitations.
+
 Every live process has one immutable logical CPU owner. Before main-thread
 publication, process code assigns that same owner to the completed address
 space and the thread's `home_cpu`. Publication holds process-table ownership

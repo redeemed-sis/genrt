@@ -239,8 +239,28 @@ static int large_io(void) {
     return 0;
 }
 
+static int copy_program(const char *source, const char *target) {
+    unsigned char bytes[4096];
+    int input = open(source, O_RDONLY);
+    int output = open(target, O_CREAT | O_TRUNC | O_WRONLY);
+    CHECK(input >= 3 && output >= 3);
+    ssize_t count;
+    while ((count = read(input, bytes, sizeof(bytes))) > 0) {
+        for (ssize_t offset = 0; offset < count;) {
+            ssize_t done = write(output, bytes + offset, (size_t)(count - offset));
+            CHECK(done > 0 && done <= count - offset);
+            offset += done;
+        }
+    }
+    CHECK(count == 0 && fsync(output) == 0 && close(output) == 0 && close(input) == 0);
+    return 0;
+}
+
 static int inheritance(void) {
     char bytes[4], cwd[128];
+    /* This writable backend has no special executable-image interface.
+     * Its deferred Open also forces exec through a real SVC restart. */
+    CHECK(copy_program(SELF, A "/deferred-exec") == 0);
     CHECK(put(A "/shared", "abcdef") == 0);
     int fd = open(A "/shared", O_RDONLY), independent = open(A "/shared", O_RDONLY);
     CHECK(fd >= 3 && independent >= 3 && read(fd, bytes, 2) == 2 && memcmp(bytes, "ab", 2) == 0);
@@ -266,7 +286,7 @@ static int inheritance(void) {
     CHECK(execve("missing", NULL, NULL) == -ENOENT);
     CHECK(entry(dir, "seed", 1, DT_REG) == 0);
     char *args[] = {"vfs-case", "exec-probe", NULL};
-    execve(SELF, args, NULL);
+    execve(A "/deferred-exec", args, NULL);
     return failure(__LINE__);
 }
 
@@ -285,6 +305,13 @@ static int capacity(void) {
     int fds[29]; char byte;
     CHECK(put(A "/write", "preserved") == 0);
     for (int i = 0; i < 29; i++) { fds[i] = open(A "/dynamic", O_RDONLY); CHECK(fds[i] == i + 3); }
+    pid_t child = fork(); CHECK(child >= 0);
+    if (child == 0) {
+        char *args[] = {"sleep", "0", NULL};
+        execve("/bin/sleep", args, NULL);
+        return failure(__LINE__);
+    }
+    CHECK(wait_ok(child) == 0);
     CHECK(open(A "/capacity-no-create", O_CREAT | O_WRONLY) == -EMFILE);
     CHECK(open(A "/write", O_WRONLY | O_TRUNC) == -EMFILE);
     CHECK(close(fds[7]) == 0 && open(A "/dynamic", O_RDONLY) == fds[7]);

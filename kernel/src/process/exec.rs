@@ -1,7 +1,6 @@
 use crate::{
     arch::ActiveContext,
     errno,
-    fs::{backend::Kind, path},
     loader::elf::{self, UserElfImage},
     memory::{
         user::OwnedUserStack,
@@ -27,6 +26,16 @@ struct StagedProcessImage {
     initial_sp: usize,
 }
 
+/// Capture argv/envp into owned task-context storage before image replacement.
+/// # Arguments
+/// * `path` - Canonical path used as argv[0] when `argv_ptr` is null.
+/// * `argv_ptr` - User string-vector address, or zero for the fallback path.
+/// * `envp_ptr` - User environment-vector address, or zero for an empty vector.
+/// # Returns
+/// Owned arguments, allocating and copying outside shared owner locks.
+/// # Errors
+/// `EFAULT` for invalid user memory, `E2BIG` for the stack argument budget,
+/// or `ENOMEM` if argument storage cannot be reserved.
 pub(crate) fn copy_exec_args_from_user(
     path: &[u8],
     argv_ptr: usize,
@@ -45,7 +54,7 @@ pub(crate) fn copy_exec_args_from_user(
 ///
 /// * `context` - Exclusive live userspace syscall context to replace after
 ///   committing the new image.
-/// * `path` - Canonical resolved executable path and directory requirement.
+/// * `image` - Complete captured ELF bytes; no filesystem lookup occurs here.
 /// * `args` - Kernel-owned argv/envp strings for the new image.
 ///
 /// # Returns
@@ -54,19 +63,19 @@ pub(crate) fn copy_exec_args_from_user(
 ///
 /// # Errors
 ///
-/// Returns a POSIX errno for invalid process state, missing/invalid executable,
+/// Returns a POSIX errno for invalid process state, invalid executable,
 /// allocation failure, ELF rejection, or VM setup failure.
 ///
 /// This thread-context operation may allocate, parse ELF data, and copy process
 /// memory. Those operations occur outside scheduler and IRQ fast paths.
 pub(crate) fn execve_current(
     context: &mut ActiveContext<'_>,
-    path: path::ResolvedPath,
+    image: &[u8],
     args: ExecArgs,
 ) -> Result<(), errno::Errno> {
     let pid = current_process_id().ok_or(errno::EINVAL)?;
     let owner_cpu = process_owner_cpu(pid).ok_or(errno::EINVAL)?;
-    let staged = stage_exec_image(&path, &args, owner_cpu)?;
+    let staged = stage_exec_image(image, &args, owner_cpu)?;
     let (old, old_stack) = commit_exec_image(pid, staged, context);
     drop(old_stack);
     cleanup_process_image_resources(pid, old);
@@ -74,14 +83,10 @@ pub(crate) fn execve_current(
 }
 
 fn stage_exec_image(
-    path: &path::ResolvedPath,
+    image: &[u8],
     args: &ExecArgs,
     owner_cpu: crate::cpu::CpuId,
 ) -> Result<StagedProcessImage, errno::Errno> {
-    if path.node().kind == Kind::Directory {
-        return Err(errno::EACCES);
-    }
-    let image = path.executable().ok_or(errno::ENOEXEC)?;
     let mut staged_address_space = Some(vm::create_user_address_space().map_err(exec_vm_errno)?);
     let mut stack = None;
     let mut user_image = None;

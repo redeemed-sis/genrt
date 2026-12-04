@@ -188,14 +188,4 @@ pub(crate) trait Backend: Send + Sync {
     /// # Returns
     /// Nothing; runs with IRQs enabled, outside all shared owner locks.
     fn close(&self, node: Node, state: Option<Box<dyn Any + Send>>);
-
-    /// Borrow immutable executable bytes where this instance supports it.
-    /// # Arguments
-    /// * `_node` - Resolved executable target.
-    /// # Returns
-    /// Archive-pinned executable bytes, or none for unsupported backends.
-    /// Does not allocate or block; ordinary reads do not use this shortcut.
-    fn executable(&self, _node: Node) -> Option<&'static [u8]> {
-        None
-    }
 }

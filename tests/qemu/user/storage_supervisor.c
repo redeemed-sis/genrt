@@ -5,6 +5,7 @@
 #define PRODUCER "storage-supervisor"
 #define SUITE "storage-contract"
 #define PERSIST_BYTES 65573u
+#define ENOEXEC 8
 
 static void check(int ok, const char *subject) {
     if (!ok) gtrt_fail(PRODUCER, subject, "ASSERT");
@@ -310,6 +311,52 @@ static void concurrent_append(void) {
     gtrt_pass(PRODUCER, subject);
 }
 
+static void file_exec(int writing) {
+    const char *subject = "file-exec";
+    const char *path = "/mnt/disk/sleep-copy";
+    const char *bad = "/mnt/disk/truncated-elf";
+    gtrt_case_start(PRODUCER, subject);
+    if (writing) {
+        unsigned char bytes[4096];
+        int input = open("/bin/sleep", O_RDONLY);
+        int output = open(path, O_CREAT | O_TRUNC | O_WRONLY);
+        check(input >= 3 && output >= 3, subject);
+        ssize_t count;
+        int first = 1;
+        while ((count = read(input, bytes, sizeof(bytes))) > 0) {
+            if (first) {
+                int truncated = open(bad, O_CREAT | O_TRUNC | O_WRONLY);
+                check(count >= 64 && truncated >= 3
+                      && write(truncated, bytes, 64) == 64
+                      && fsync(truncated) == 0 && close(truncated) == 0, subject);
+                first = 0;
+            }
+            for (ssize_t offset = 0; offset < count;) {
+                ssize_t done = write(output, bytes + offset, (size_t)(count - offset));
+                check(done > 0 && done <= count - offset, subject);
+                offset += done;
+            }
+        }
+        check(count == 0 && !first && fsync(output) == 0
+              && close(output) == 0 && close(input) == 0, subject);
+    }
+    char *args[] = {"sleep-copy", "0", NULL};
+    /* A failed ELF stage must return into the existing process unchanged. */
+    check(execve(bad, args, NULL) == -ENOEXEC, subject);
+    text_file("/mnt/disk/SUB/seed.txt", "host FAT seed\n", subject);
+    check(sched_setforkaffinity(3) == 0, subject);
+    pid_t child = fork();
+    check(child >= 0, subject);
+    if (child == 0) {
+        execve(path, args, NULL);
+        _exit(126);
+    }
+    int status = -1;
+    check(waitpid(child, &status, 0) == child && WIFEXITED(status)
+          && WEXITSTATUS(status) == 0, subject);
+    gtrt_pass(PRODUCER, subject);
+}
+
 int main(void) {
     gtrt_ready(PRODUCER, SUITE);
     char phase[8] = {0};
@@ -324,6 +371,7 @@ int main(void) {
     shared_offsets();
     concurrent_append();
     shell_redirection(writing);
+    file_exec(writing);
     const char *subject = "persistence";
     gtrt_case_start(PRODUCER, subject);
     int fd = open("/mnt/disk/PERSIST.BIN", writing ? O_CREAT | O_TRUNC | O_WRONLY : O_RDONLY);

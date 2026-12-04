@@ -47,6 +47,11 @@ subject = "shell-redirection"
 [[steps]]
 action = "expect_case"
 producer = "storage-supervisor"
+subject = "file-exec"
+
+[[steps]]
+action = "expect_case"
+producer = "storage-supervisor"
 subject = "persistence"
 
 [[steps]]

@@ -141,8 +141,9 @@ fn create(fs: &Fat, name: &[u8]) -> Node {
 #[test]
 fn mountpoints_follow_fat_case_and_short_name_aliases() {
     use crate::fs::{
+        fd::{Open, Transaction},
         ramfs::{MountedRamfs, RamFile},
-        vfs::{Namespace, Resolver},
+        vfs::Namespace,
     };
 
     let (empty, bytes) = fixture();
@@ -199,14 +200,34 @@ fn mountpoints_follow_fat_case_and_short_name_aliases() {
         "/parent directory/mount directory/visible".to_string(),
         format!("/{parent_alias}/{child_alias}/visible"),
     ] {
-        let location = match Resolver::new(namespace.root(), path.as_bytes(), false)
-            .unwrap()
-            .poll(&namespace, None)
+        let description = match Open::new(
+            namespace.root(),
+            path.as_bytes(),
+            OpenFlags {
+                read: true,
+                ..OpenFlags::default()
+            },
+        )
+        .unwrap()
+        .poll(&namespace, None)
         {
-            Poll::Ready(Ok(location)) => location,
+            Poll::Ready(Ok(description)) => description,
             _ => panic!("mount alias did not reach the mounted filesystem: {path}"),
         };
-        assert_eq!(location.executable(), Some(b"mounted partition".as_slice()));
+        let mut read = Transaction::new(
+            description,
+            Operation::Read {
+                offset: 0,
+                limit: 32,
+            },
+            32,
+        )
+        .unwrap();
+        let Poll::Ready(Ok(Reply::Io { count, .. })) = read.poll(None) else {
+            panic!("mounted file read failed");
+        };
+        assert_eq!(&read.buffer()[..count], b"mounted partition");
+        read.commit();
     }
     assert_eq!(
         namespace.mount(b"/parent directory/mount directory", mounted()),

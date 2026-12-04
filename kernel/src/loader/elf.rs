@@ -91,7 +91,7 @@ pub enum ElfLoadError {
 ///
 /// # Arguments
 ///
-/// * `image` - Complete immutable ELF file bytes from the initramfs.
+/// * `image` - Complete immutable ELF file bytes, independent of their source.
 /// * `address_space` - Unpublished staged root receiving validated `PT_LOAD`
 ///   mappings.
 ///

@@ -346,7 +346,7 @@ fn resolver_retains_one_topology_snapshot_across_pending() {
 }
 
 #[test]
-fn readonly_errors_and_generic_exec_preserve_archive_bytes() {
+fn readonly_errors_and_ordinary_reads_preserve_archive_bytes() {
     let (ns, _, _) = fixture();
     let mut op = Open::new(
         ns.root(),
@@ -385,16 +385,8 @@ fn readonly_errors_and_generic_exec_preserve_archive_bytes() {
         Transaction::new(fd, Operation::Truncate { size: 0 }, 0),
         Err(errno::EBADF)
     ));
-    assert_eq!(
-        resolve(&ns, ns.root(), b"/hello").unwrap().executable(),
-        Some(b"hello".as_slice())
-    );
-    assert!(
-        resolve(&ns, ns.root(), b"/m/dynamic")
-            .unwrap()
-            .executable()
-            .is_none()
-    );
+    assert_eq!(read(open(&ns, b"/hello", flags()), 8, true), b"hello");
+    assert!(!read(open(&ns, b"/m/dynamic", flags()), 32, true).is_empty());
 }
 
 #[test]

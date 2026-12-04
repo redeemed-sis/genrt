@@ -531,13 +531,6 @@ impl super::backend::Backend for MountedRamfs {
         _state: Option<alloc::boxed::Box<dyn core::any::Any + Send>>,
     ) {
     }
-
-    fn executable(&self, node: super::backend::Node) -> Option<&'static [u8]> {
-        if node.kind != super::backend::Kind::File {
-            return None;
-        }
-        self.files.get(node_index(node)?).map(|f| f.data)
-    }
 }
 
 fn push_dir_with_parents(dirs: &mut Vec<Vec<u8>>, path: &[u8]) -> Result<(), MountError> {

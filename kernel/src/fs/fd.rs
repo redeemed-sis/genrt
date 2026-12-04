@@ -34,6 +34,15 @@ pub(crate) struct OpenDescription {
     state: SpinLock<DescriptionState>,
 }
 
+impl OpenDescription {
+    /// Borrow the pinned location's immutable node and namespace metadata.
+    /// # Returns
+    /// Location retained by this OFD; no allocation, callbacks, locks or blocking.
+    pub(crate) fn location(&self) -> &Location {
+        &self.location
+    }
+}
+
 impl Drop for OpenDescription {
     fn drop(&mut self) {
         // Final Arc cannot disappear while a transaction retains its own Arc.
@@ -306,7 +315,9 @@ impl Open {
 impl Drop for Open {
     fn drop(&mut self) {
         if let (Some(location), Some(request)) = (&self.location, &mut self.request) {
-            // Includes partial-open failure; close must tolerate absent state.
+            // Cancel retained operation state before releasing private backing,
+            // including partial-open failure with no open state yet.
+            location.backend().reset(request);
             location
                 .backend()
                 .close(location.node(), request.open.take());

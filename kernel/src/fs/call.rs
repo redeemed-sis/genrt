@@ -5,7 +5,8 @@ use super::{
     fd::Open,
     io::{Descriptor, IoTransaction},
     mounts::MountCall,
-    vfs::{Resolver, namespace},
+    read::ReadFile,
+    vfs::{Location, Namespace, Resolver, namespace},
 };
 use crate::{
     arch::{ActiveContext, SyscallRequest},
@@ -16,16 +17,74 @@ use crate::{
     sync::task::TaskWindow,
     syscall::*,
 };
-use alloc::{boxed::Box, sync::Arc};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::task::Poll;
 
 const DIRENT_BUFFER_BYTES: usize = (19 + NAME_MAX + 1).next_multiple_of(8);
+
+#[cfg(test)]
+mod tests;
 
 enum Work {
     Open(Box<Open>),
     Io(IoTransaction),
     Resolve(Box<Resolver>),
+    Exec(Box<Exec>),
     Mount(Box<MountCall>),
+}
+
+struct Exec {
+    open: Option<Open>,
+    reader: Option<ReadFile>,
+    args: Option<process::ExecArgs>,
+}
+
+impl Exec {
+    fn new(cwd: Location, path: &[u8]) -> Result<Self, Errno> {
+        Ok(Self {
+            open: Some(Open::new(
+                cwd,
+                path,
+                OpenFlags {
+                    read: true,
+                    ..OpenFlags::default()
+                },
+            )?),
+            reader: None,
+            args: None,
+        })
+    }
+
+    fn poll(
+        &mut self,
+        namespace: &Namespace,
+        wake: Option<WaitToken>,
+        argv_ptr: usize,
+        envp_ptr: usize,
+    ) -> Poll<Result<(Vec<u8>, process::ExecArgs), Errno>> {
+        if let Some(open) = &mut self.open {
+            let description = match open.poll(namespace, wake) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(result) => result?,
+            };
+            if description.location().node().kind == Kind::Directory {
+                return Poll::Ready(Err(errno::EACCES));
+            }
+            // Capture user inputs once before metadata or payload can wait.
+            self.args = Some(process::copy_exec_args_from_user(
+                description.location().path(),
+                argv_ptr,
+                envp_ptr,
+            )?);
+            self.reader = Some(ReadFile::new(description)?);
+            self.open.take();
+        }
+        let image = match self.reader.as_mut().unwrap().poll(wake) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(result) => result?,
+        };
+        Poll::Ready(Ok((image, self.args.take().unwrap())))
+    }
 }
 
 /// Process-owned syscall restart state. Buffers, stages and OFD lease are owned.
@@ -80,7 +139,9 @@ fn initialize(request: SyscallRequest) -> Result<PendingFileCall, Errno> {
             };
             let path = user::copy_path_cstr_from_user(request.arg(0)).map_err(path_copy_errno)?;
             let cwd = process::current_cwd_dir()?;
-            if let Some(flags) = open_flags {
+            if request.number() == SYS_EXECVE {
+                Work::Exec(Box::new(Exec::new(cwd, &path)?))
+            } else if let Some(flags) = open_flags {
                 Work::Open(Box::new(Open::new(cwd, &path, flags)?))
             } else {
                 Work::Resolve(Box::new(Resolver::new(cwd, &path, false)?))
@@ -153,17 +214,15 @@ fn poll(
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(result) => result?,
             };
-            let result = if request.number() == SYS_CHDIR {
-                process::set_current_cwd(location).map(|()| 0)
-            } else {
-                let args = process::copy_exec_args_from_user(
-                    location.path(),
-                    request.arg(1),
-                    request.arg(2),
-                )?;
-                process::execve_current(context, location, args).map(|()| 0)
-            };
-            Poll::Ready(result)
+            Poll::Ready(process::set_current_cwd(location).map(|()| 0))
+        }
+        Work::Exec(exec) => {
+            let (image, args) =
+                match exec.poll(namespace()?, Some(token), request.arg(1), request.arg(2)) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(result) => result?,
+                };
+            Poll::Ready(process::execve_current(context, &image, args).map(|()| 0))
         }
         Work::Io(transaction) => {
             if request.arg(2) == 0 && matches!(request.number(), SYS_READ | SYS_WRITE) {

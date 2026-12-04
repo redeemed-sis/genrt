@@ -35,13 +35,13 @@ struct State {
 
 struct Deferred {
     reply: Reply,
-    stage: usize,
+    stage: Option<usize>,
 }
 
 #[derive(Default)]
 struct OpenPrivate {
     pending_read: Option<WaitToken>,
-    write_reply: Option<Reply>,
+    io_reply: Option<Reply>,
 }
 
 // Large enough for all decimal usize counters even on a 64-bit target.
@@ -279,7 +279,9 @@ impl Backend for TestFs {
                 .unwrap()
                 .downcast::<Deferred>()
                 .unwrap();
-            self.resumed[saved.stage].fetch_add(1, Ordering::SeqCst);
+            if let Some(stage) = saved.stage {
+                self.resumed[stage].fetch_add(1, Ordering::SeqCst);
+            }
             return Poll::Ready(Ok(saved.reply));
         }
         if target.id == 8
@@ -306,8 +308,10 @@ impl Backend for TestFs {
                 .unwrap()
                 .downcast_mut::<OpenPrivate>()
                 .unwrap();
-            if let Some(reply) = private.write_reply.take() {
-                self.resumed[3].fetch_add(1, Ordering::SeqCst);
+            if let Some(reply) = private.io_reply.take() {
+                if matches!(request.operation, Operation::Write { .. }) {
+                    self.resumed[3].fetch_add(1, Ordering::SeqCst);
+                }
                 return Poll::Ready(Ok(reply));
             }
             if target.id == 4 {
@@ -349,7 +353,14 @@ impl Backend for TestFs {
         } else {
             None
         };
-        if stage.is_some() && wake.is_none() {
+        // The executable fixture suspends each capture boundary, not only Open.
+        let deferred_capture =
+            matches!(request.operation, Operation::Stat | Operation::Read { .. })
+                && id
+                    .checked_sub(16)
+                    .and_then(|i| store.files.get(i as usize))
+                    .is_some_and(|file| file.name == b"deferred-exec");
+        if (stage.is_some() || deferred_capture) && wake.is_none() {
             return Poll::Ready(Err(errno::ENOTSUP));
         }
         let result = (|| match &request.operation {
@@ -581,21 +592,23 @@ impl Backend for TestFs {
         })();
         // Preserve the completed result across the real scheduler restart. The
         // mutation and private-open allocation must never run again on resume.
-        if let Some(stage) = stage
+        if (stage.is_some() || deferred_capture)
             && let Ok(reply) = result
         {
-            if stage == 3 {
+            if stage == Some(3) || matches!(request.operation, Operation::Read { .. }) {
                 request
                     .open
                     .as_mut()
                     .unwrap()
                     .downcast_mut::<OpenPrivate>()
                     .unwrap()
-                    .write_reply = Some(reply);
+                    .io_reply = Some(reply);
             } else {
                 request.continuation = Some(Box::new(Deferred { reply, stage }));
             }
-            self.deferred[stage].fetch_add(1, Ordering::SeqCst);
+            if let Some(stage) = stage {
+                self.deferred[stage].fetch_add(1, Ordering::SeqCst);
+            }
             drop(lease);
             arm_delay(wake.unwrap());
             return Poll::Pending;
@@ -626,7 +639,7 @@ impl Backend for TestFs {
                     *waiter = None;
                 }
             }
-            private.write_reply = None;
+            private.io_reply = None;
         }
         request.continuation = None;
     }

@@ -14,6 +14,7 @@ backend is enabled only for controlled tests.
 | `fd` | Bounded descriptor table, shared open descriptions, and logical I/O leases |
 | `io` | Unified descriptor targets and reusable path-independent endpoint I/O |
 | `call` | Process-owned syscall restart state, bounded usercopy, and exact waits |
+| `read` | Owned fixed-length file capture through ordinary OFD transactions |
 | `ramfs`, `initramfs` | Readonly archive adapter and deterministic boot indexing |
 | `fat` | Leased FAT32 operations, stable nodes and sector adaptation |
 | `mounts` | Persistent disk registry, partition reservations, and mount transactions |
@@ -56,8 +57,24 @@ accepted name fits a bounded directory record. Backends and archive indexing
 enforce the same limit. Cwd reports a namespace path, not a backend-local path.
 
 Mount and node identity is filesystem-independent outside backend adapters.
-Executing ELF is still limited to archive-backed ramfs files; other backends
-need not expose permanent file-data slices.
+Runtime ELF execution uses ordinary read-only Open, Stat and Read operations;
+backends expose neither executable-image callbacks nor permanent file slices.
+Exec owns a private OFD without consuming a process FD slot. It captures argv/envp
+once and retains metadata, accumulated bytes and the active transaction across
+Pending. Positive short reads continue; EOF before the observed size is `EIO`.
+Only complete owned bytes reach the ELF loader and process commit. Failed reads
+or ELF staging leave the previous process image intact.
+
+Capture reserves the observed regular-file size fallibly and reuses 4096-byte
+OFD staging. This is an exec allocation, not a relaxation of the small read/write
+allocation policy. Peak memory includes that buffer, the old image and the staged
+replacement; there is no new fixed image-size cap or hard timing guarantee.
+Accurate Stat size is required. Generated files reporting zero size yield an
+empty image. Capture is not atomic against concurrent writers: overwrites are
+not excluded and later appends are outside the observed length. No `ETXTBSY`
+protocol is implemented. Initial `/init` remains an explicit archive bootstrap
+policy, separate from runtime exec. See
+[ADR-0075](../../../memory/decisions/ADR-0075-vfs-backed-executable-capture.md).
 
 ## Backend contract
 
@@ -74,6 +91,8 @@ Unsupported operations return explicit errors. Generated reads fill bounded
 caller-owned buffers rather than requiring an allocated whole-file image.
 Append selects EOF and writes atomically at backend scope, including concurrent
 descriptions referring to the same file.
+Abandoning an open resets its retained request before closing private state,
+just as cancellation of an ordinary I/O transaction does.
 
 `initramfs` parses the permanently reserved `newc` archive during boot. Ramfs
 retains its immutable indexes, rejects duplicate/conflicting archive paths,
@@ -191,7 +210,8 @@ completion; abandoned requests detach their exact wait registration.
 Its backend, fixtures, and protocol markers are test-only. Ordinary userspace,
 shell, SMP, and release checks continue to exercise the production ramfs root.
 
-Procfs, Pi SDHOST, dynamic unmount, links, permissions, metadata
+The Pi SDHOST backend uses these same interfaces without FAT/VFS special cases.
+Procfs, dynamic unmount, links, permissions, metadata
 syscalls, terminal integration, and a page cache remain separate work.
 
 See [ADR-0062](../../../memory/decisions/ADR-0062-mount-aware-vfs-and-shared-open-descriptions.md)

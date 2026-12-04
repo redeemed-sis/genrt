@@ -5,8 +5,8 @@ pub mod fd;
 pub mod initramfs;
 pub(crate) mod io;
 mod mounts;
-pub mod path;
 pub mod ramfs;
+pub(crate) mod read;
 #[cfg(any(test, feature = "qemu-test-vfs"))]
 pub(crate) mod testfs;
 #[cfg(test)]
