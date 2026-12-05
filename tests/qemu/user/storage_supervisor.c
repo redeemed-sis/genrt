@@ -1,6 +1,7 @@
 #include "protocol.h"
 #include <string.h>
 #include <sys/mount.h>
+#include <sys/stat.h>
 
 #define PRODUCER "storage-supervisor"
 #define SUITE "storage-contract"
@@ -357,6 +358,59 @@ static void file_exec(int writing) {
     gtrt_pass(PRODUCER, subject);
 }
 
+static void run_path_tool(const char *program, char *path, const char *subject) {
+    pid_t pid = fork();
+    check(pid >= 0, subject);
+    if (pid == 0) {
+        char *args[] = {(char *)program, path, NULL};
+        execve(program, args, NULL);
+        _exit(126);
+    }
+    int status = -1;
+    check(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0, subject);
+}
+
+static void namespace_mutations(int writing) {
+    const char *subject = "namespace-mutations";
+    gtrt_case_start(PRODUCER, subject);
+    check(rmdir("/mnt/disk") == -GENRT_EBUSY && rmdir("/mnt/disk/extra") == -GENRT_EBUSY, subject);
+    check(mkdir("/mnt/disk/extra/new", 0755) == -GENRT_EROFS, subject);
+    check(chdir("/mnt/disk") == 0, subject);
+    if (writing) {
+        pid_t children[2];
+        for (int i = 0; i < 2; ++i) {
+            check(sched_setforkaffinity(i + 1) == 0, subject);
+            children[i] = fork();
+            check(children[i] >= 0, subject);
+            if (children[i] == 0) {
+                int rc = mkdir("mutations", 0700);
+                _exit(rc == 0 ? 1 : rc == -GENRT_EEXIST ? 0 : 99);
+            }
+        }
+        int wins = 0;
+        for (int i = 0; i < 2; ++i) {
+            int status = -1;
+            check(waitpid(children[i], &status, 0) == children[i] && WIFEXITED(status), subject);
+            wins += WEXITSTATUS(status);
+        }
+        check(wins == 1 && chdir("mutations") == 0, subject);
+        check(rmdir("../mutations") == -GENRT_EBUSY, subject);
+        run_path_tool("/bin/mkdir", "nested", subject);
+        int fd = open("nested/long test name.txt", O_WRONLY | O_CREAT);
+        check(fd >= 3 && write(fd, "abc", 3) == 3, subject);
+        check(unlink("nested/long test name.txt") == -GENRT_EBUSY && close(fd) == 0, subject);
+        check(rmdir("nested") == -GENRT_ENOTEMPTY && unlink("nested") == -GENRT_EISDIR, subject);
+        run_path_tool("/bin/rm", "nested/long test name.txt", subject);
+        run_path_tool("/bin/rmdir", "nested", subject);
+    } else {
+        check(chdir("mutations") == 0, subject);
+        check(open("nested", O_DIRECTORY) == -GENRT_ENOENT, subject);
+    }
+    int dir = open(".", O_RDONLY | O_DIRECTORY);
+    check(dir >= 3 && fsync(dir) == 0 && close(dir) == 0 && chdir("/") == 0, subject);
+    gtrt_pass(PRODUCER, subject);
+}
+
 int main(void) {
     gtrt_ready(PRODUCER, SUITE);
     char phase[8] = {0};
@@ -372,6 +426,7 @@ int main(void) {
     concurrent_append();
     shell_redirection(writing);
     file_exec(writing);
+    namespace_mutations(writing);
     const char *subject = "persistence";
     gtrt_case_start(PRODUCER, subject);
     int fd = open("/mnt/disk/PERSIST.BIN", writing ? O_CREAT | O_TRUNC | O_WRONLY : O_RDONLY);

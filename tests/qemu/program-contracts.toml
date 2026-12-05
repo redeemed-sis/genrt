@@ -64,6 +64,27 @@ args = ["rtbench", "-p", "1000000", "-n", "3", "-o", "0"]
 expected_exit = 0
 
 [[invocation]]
+program = "mkdir"
+case = "production-mkdir-readonly"
+path = "/bin/mkdir"
+args = ["mkdir", "/new-directory"]
+expected_exit = 1
+
+[[invocation]]
+program = "rm"
+case = "production-rm-readonly"
+path = "/bin/rm"
+args = ["rm", "/bin/cat"]
+expected_exit = 1
+
+[[invocation]]
+program = "rmdir"
+case = "production-rmdir-readonly"
+path = "/bin/rmdir"
+args = ["rmdir", "/bin"]
+expected_exit = 1
+
+[[invocation]]
 program = "reboot"
 case = "production-reboot-terminal"
 path = "/bin/reboot"

@@ -52,6 +52,11 @@ subject = "file-exec"
 [[steps]]
 action = "expect_case"
 producer = "storage-supervisor"
+subject = "namespace-mutations"
+
+[[steps]]
+action = "expect_case"
+producer = "storage-supervisor"
 subject = "persistence"
 
 [[steps]]

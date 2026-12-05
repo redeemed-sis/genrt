@@ -121,3 +121,18 @@ subject = "production-sleep-exec-smoke"
 action = "expect_case"
 producer = "api-supervisor"
 subject = "production-rtbench-exec-smoke"
+
+[[steps]]
+action = "expect_case"
+producer = "api-supervisor"
+subject = "production-mkdir-readonly"
+
+[[steps]]
+action = "expect_case"
+producer = "api-supervisor"
+subject = "production-rm-readonly"
+
+[[steps]]
+action = "expect_case"
+producer = "api-supervisor"
+subject = "production-rmdir-readonly"

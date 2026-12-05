@@ -66,6 +66,27 @@ contract = "userspace"
 contract_case = "production-rtbench-exec-smoke"
 
 [[program]]
+name = "mkdir"
+source = "user/c/mkdir.c"
+install = "bin/mkdir"
+contract = "userspace"
+contract_case = "production-mkdir-readonly"
+
+[[program]]
+name = "rm"
+source = "user/c/rm.c"
+install = "bin/rm"
+contract = "userspace"
+contract_case = "production-rm-readonly"
+
+[[program]]
+name = "rmdir"
+source = "user/c/rmdir.c"
+install = "bin/rmdir"
+contract = "userspace"
+contract_case = "production-rmdir-readonly"
+
+[[program]]
 name = "reboot"
 source = "user/c/reboot.c"
 install = "bin/reboot"
