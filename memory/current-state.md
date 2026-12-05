@@ -461,6 +461,12 @@ accepted ADRs remain authoritative when details differ.
   poison after uncertain controller failures; it never replays writes or
   power-cycles a potentially programming card. See
   [ADR-0074](decisions/ADR-0074-raspberrypi-sdhost-and-firmware-mailbox.md).
+- Writable FAT32 supports single-component mkdir, unlink and rmdir operations
+  under mount-aware traversal. Busy objects cannot be removed; reclaimed slots
+  receive fresh identities. VFS owns shared pins and exclusive removal admission;
+  FAT owns canonical identity and on-disk mutation. See
+  [ADR-0077](decisions/ADR-0077-directory-mutations-and-node-pins.md) and
+  [ADR-0078](decisions/ADR-0078-vfs-removal-admission.md).
 - FAT uses pinned resident-fat 0.3.1 with one persistent filesystem and one
   canonical file handle per stable node under an unlocked volume lease. OFDs
   share current file metadata but keep independent positions. Small library

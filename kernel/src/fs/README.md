@@ -186,6 +186,15 @@ the full caller-specified count through retained staging; a backend can still
 return partial progress or EOF. Directory calls emit one naturally bounded
 record using the existing Linux-like layout and entry-cookie semantics.
 
+For removable nodes, the backend uses one VFS `NodeLife` for all aliases of
+an object. Lookup returns its pin; cwd, open descriptions and mountpoints
+retain it through their locations. VFS upgrades the inspecting pin directly
+to an exclusive removal reservation, or returns `EBUSY`. The reservation
+stays with the mutation across `Pending`: new pins are rejected until the
+backend finishes. Success retires the identity; failure or cancellation
+releases the reservation. FAT sees the parent and child IDs, not reference
+counts. See [ADR-0078](../../../memory/decisions/ADR-0078-vfs-removal-admission.md).
+
 FAT retains one resident filesystem and one canonical library file per stable
 node under an unlocked logical volume lease. Independent OFDs share current
 file metadata, not positions; append selects EOF in that same lease. Payload

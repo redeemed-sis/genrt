@@ -7,6 +7,23 @@ for configured mount requests but do not prevent shell startup.
 QEMU uses virtio; Pi uses an experimental SDHC-only SDHOST PIO driver. See the
 [Pi runtime storage procedure](../arch/aarch64/platform/raspberrypi-3b-plus/README.md#runtime-microsd-access).
 
+## Directory operations
+
+On the default writable DATA mount, for example:
+
+```sh
+mkdir /mnt/disk/DATA/logs
+echo hello > /mnt/disk/DATA/logs/test.txt
+rm /mnt/disk/DATA/logs/test.txt
+rmdir /mnt/disk/DATA/logs
+```
+
+The commands accept one absolute or relative path. Directories must be empty
+for removal; an open file, current directory or mountpoint cannot be removed.
+There is no recursive removal, and close is not a durability guarantee.
+Programs needing durable namespace changes can open and fsync the parent
+directory before reboot.
+
 ## Boot mount configuration
 
 The kernel publishes a root-only namespace and retains discovered disks before

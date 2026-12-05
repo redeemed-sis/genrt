@@ -78,6 +78,11 @@ bounded by `GENRT_PATH_MAX = 4096` bytes excluding NUL.
 
 ## File synchronization and transfer lengths
 
+`mkdir(path, mode)` (24), `unlink(path)` (25) and `rmdir(path)` (26)
+take the path pointer in x0. mkdir takes mode in x1 but does not enforce
+permission bits. All return zero or direct negative errno. Include
+`<sys/stat.h>` for mkdir and `<unistd.h>` for the removal calls.
+
 `mount(source, target, type, flags, data)` uses `SYS_MOUNT=23` and x0 through
 x4 in that order. `<sys/mount.h>` supports `/dev/diskNpM`, absolute existing
 directories, `vfat`/`fat32`, zero or `MS_RDONLY=1`, and NULL data. Success returns

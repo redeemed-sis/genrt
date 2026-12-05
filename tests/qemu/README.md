@@ -56,6 +56,8 @@ remain uninstrumented and reject diagnostic kernel markers.
   I/O, independent append/truncate coherence, fsync, shared fork offsets and
   cross-CPU append serialization. A synced production ELF copy executes from
   FAT on both boots, while a truncated ELF returns into the old process.
+  Production mkdir/rm/rmdir run on FAT; the second boot checks persisted
+  directories and removals. Concurrent creators must produce just one winner.
   Two separate QEMU processes reuse the same
   two-partition image. Configuration is staged as initramfs `/etc/fstab` and
   applied by the exact production initializer. It checks runtime mount errors,

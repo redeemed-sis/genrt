@@ -298,6 +298,10 @@ Changes that invalidate one require architecture review and an ADR.
   spinlock. One canonical file per node shares authoritative metadata across
   independent descriptions; their positions remain VFS-owned. Library sync
   precedes explicit device flush; close/drop never implicitly performs I/O.
+- Every alias of a removable node shares one VFS lifetime. Lookup and create
+  acquire its pin before releasing the resolved object. VFS reserves removal
+  atomically against all pins and retains that reservation across backend waits;
+  no lock spans I/O. Registry slot reuse cannot revive a retired node identity.
 - DMA uses exclusive preallocated physical backing, not borrowed caller memory.
   An uncertain completion is not cancellation: poison and retain device-owned
   storage. Block requests/transfers have finite driver-owned deadlines. FAT

@@ -216,6 +216,13 @@ the userspace supervisor proves the boot, scheduler, initramfs, ELF, EL0, and
 syscall path. A failure before that boundary is reported as protocol timeout,
 with the complete serial log retained for diagnosis.
 
+## FAT32 mutation validation
+
+The independent `storage-contract` tests writable FAT directory mutations,
+including two CPUs racing to create one directory, active references and
+mountpoint aliases, and persisted namespace state after fsync and reboot.
+The host runs `fsck.fat -n` on both partition copies.
+
 ## rtbench validation
 
 Run the host/build gate and virtual-board contracts from the repository root:

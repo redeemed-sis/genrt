@@ -94,4 +94,7 @@ growth.
 
 | [0076](ADR-0076-dtb-owned-pi-interrupt-resources.md) | DTB-owned Pi interrupt resources | Accepted | Early resource publication and shared IRQ domain | - | - |
 
+| [0077](ADR-0077-directory-mutations-and-node-pins.md) | Directory mutations and node lifetime | Accepted | Syscall ABI, FAT node pins and reclamation | - | [0078](ADR-0078-vfs-removal-admission.md) (removal admission) |
+| [0078](ADR-0078-vfs-removal-admission.md) | VFS removal admission | Accepted | Shared pins, exclusive removal and restart | [0077](ADR-0077-directory-mutations-and-node-pins.md) (removal admission) | - |
+
 Use [`TEMPLATE.md`](TEMPLATE.md) for new decisions.

@@ -14,7 +14,8 @@ coverage reporting.
 
 Current products are `/init`, `/bin/shell`, `/bin/echo`, `/bin/cat`, `/bin/ls`,
 `/bin/pwd`, `/bin/taskset`, `/bin/sleep`, `/bin/rtbench`, `/bin/reboot`, and
-`/bin/poweroff`.
+`/bin/poweroff`, plus `/bin/mkdir`, `/bin/rm` and `/bin/rmdir` for writable
+filesystems.
 Other example C files may be buildable without entering production composition.
 
 `taskset <cpu> <program> [args...]` launches one new process on a decimal
