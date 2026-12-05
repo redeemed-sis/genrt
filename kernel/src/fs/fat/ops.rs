@@ -16,51 +16,74 @@ type Mounted = resident_fat::FileSystem<io::Disk>;
 /// metadata/run vectors in IRQ-enabled task context, never under shared locks.
 /// # Errors
 /// Mapped media, name, allocation, capacity and device timeout errors.
+/// Deletion rejects stale or non-child IDs with `ENOENT` and nonempty
+/// directories with `ENOTEMPTY`. The VFS owns deletion admission.
 /// Failed library calls may have changed bytes; no failed call is replayed.
 pub(super) fn execute(
     fs: &mut Mounted,
-    nodes: &mut Vec<Entry>,
+    nodes: &mut Registry,
     target: Node,
     request: &mut Request,
 ) -> Result<Reply, Errno> {
-    let index = usize::try_from(target.id.checked_sub(1).ok_or(errno::ENOENT)?)
-        .map_err(|_| errno::ENOENT)?;
-    let entry = nodes.get(index).ok_or(errno::ENOENT)?;
+    let readonly = fs.device().is_read_only();
+    if readonly
+        && matches!(
+            request.operation,
+            Operation::Create(_) | Operation::Mkdir(_) | Operation::Remove { .. }
+        )
+    {
+        return Err(errno::EROFS);
+    }
+    if let Operation::Remove { node, directory } = &request.operation {
+        return remove(fs, nodes, target, *node, *directory);
+    }
+
+    let index = nodes.index_of(target.id).ok_or(errno::ENOENT)?;
+    let entry = nodes.entries[index].as_mut().unwrap();
     if entry.kind() != target.kind {
         return Err(errno::EINVAL);
     }
-    let readonly = fs.device().is_read_only();
-    if readonly && matches!(request.operation, Operation::Create(_)) {
-        return Err(errno::EROFS);
-    }
     match &request.operation {
-        Operation::Lookup(component) | Operation::Create(component) => {
-            let Handle::Directory(cluster) = entry.handle else {
+        Operation::Lookup(component)
+        | Operation::Create(component)
+        | Operation::Mkdir(component) => {
+            let Handle::Directory {
+                cluster,
+                path: parent_path,
+            } = &entry.handle
+            else {
                 return Err(errno::ENOTDIR);
             };
+            let cluster = *cluster;
             let component = core::str::from_utf8(component).map_err(|_| errno::EINVAL)?;
             // Validate before giving a component to the library's path API.
-            let path = child_path(&entry.path, component)?;
-            let found = fs
-                .read_dir(cluster)
-                .map_err(fat_errno)?
-                .get(component)
-                .cloned();
-            if let Some(found) = found {
-                return register_found(fs, nodes, index, &found).map(Reply::Node);
+            let path = child_path(parent_path, component)?;
+            if matches!(request.operation, Operation::Mkdir(_)) {
+                fs.create_dir(&path).map_err(fat_errno)?;
+                return Ok(Reply::Done);
+            }
+            if let Some(found) = fs.read_dir(cluster).map_err(fat_errno)?.get(component) {
+                let key = entry_key(cluster, found)?;
+                let canonical = child_path(parent_path, found.name())?;
+                let found = found.clone();
+                let entry = register_found(fs, nodes, key, canonical, &found)?;
+                // This mount cannot become writable, so these IDs never retire.
+                return if readonly {
+                    Ok(Reply::Node(entry.node()))
+                } else {
+                    entry.pinned()
+                };
             }
             if !matches!(request.operation, Operation::Create(_)) {
                 return Err(errno::ENOENT);
             }
-            if readonly {
-                return Err(errno::EROFS);
-            }
-            if nodes.len() == MAX_NODES {
-                return Err(errno::ENOMEM);
-            }
-            nodes.try_reserve(1).map_err(|_| errno::ENOMEM)?;
+            let slot = nodes.reserve()?;
             let file = fs.create(&path).map_err(fat_errno)?;
-            register(nodes, path, Handle::File(file)).map(Reply::Node)
+            let key = EntryKey {
+                parent: cluster,
+                short: *file.short_name().as_bytes(),
+            };
+            nodes.insert(slot, key, Handle::File(file)).pinned()
         }
         Operation::Open(flags) => {
             if flags.write && readonly {
@@ -78,12 +101,12 @@ pub(super) fn execute(
             Ok(Reply::Done)
         }
         Operation::Readdir { offset } => {
-            let Handle::Directory(cluster) = entry.handle else {
+            let Handle::Directory { cluster, path } = &entry.handle else {
                 return Err(errno::ENOTDIR);
             };
             let offset = usize::try_from(*offset).map_err(|_| errno::EOVERFLOW)?;
             let found = fs
-                .read_dir(cluster)
+                .read_dir(*cluster)
                 .map_err(fat_errno)?
                 .iter()
                 .filter(|entry| !matches!(entry.name(), "." | ".."))
@@ -93,32 +116,108 @@ pub(super) fn execute(
                 return Ok(Reply::Entry(None));
             };
             let name = found.name().as_bytes().to_vec();
-            let node = register_found(fs, nodes, index, &found)?;
+            let key = entry_key(*cluster, &found)?;
+            let path = child_path(path, found.name())?;
+            let node = register_found(fs, nodes, key, path, &found)?.node();
             Ok(Reply::Entry(Some(DirEntry { name, node })))
         }
-        _ => file_io(fs, target, &mut nodes[index].handle, request, readonly),
+        _ => file_io(fs, target, &mut entry.handle, request, readonly),
     }
 }
 
-fn register_found(
-    fs: &mut Mounted,
-    nodes: &mut Vec<Entry>,
-    parent: usize,
-    found: &resident_fat::DirEntry,
-) -> Result<Node, Errno> {
-    if found.long_name().is_none() && !found.short_name().as_bytes().is_ascii() {
+fn entry_key(parent: u32, found: &resident_fat::DirEntry) -> Result<EntryKey, Errno> {
+    let short = *found.short_name().as_bytes();
+    if found.long_name().is_none() && !short.is_ascii() {
         return Err(errno::ENOTSUP);
     }
-    let path = child_path(&nodes[parent].path, found.name())?;
-    if let Some(index) = nodes.iter().position(|entry| entry.path == path) {
-        return Ok(node(nodes, index));
+    Ok(EntryKey { parent, short })
+}
+
+fn register_found<'a>(
+    fs: &mut Mounted,
+    nodes: &'a mut Registry,
+    key: EntryKey,
+    path: String,
+    found: &resident_fat::DirEntry,
+) -> Result<&'a Entry, Errno> {
+    if let Some(index) = nodes.find(key) {
+        // Never replace the authoritative file with another mutable handle.
+        return Ok(nodes.entries[index].as_ref().unwrap());
     }
+    let slot = nodes.reserve()?;
     let handle = if found.is_directory() {
-        Handle::Directory(found.first_cluster())
+        Handle::Directory {
+            cluster: found.first_cluster(),
+            path,
+        }
     } else {
         Handle::File(fs.open(&path).map_err(fat_errno)?)
     };
-    register(nodes, path, handle)
+    Ok(nodes.insert(slot, key, handle))
+}
+
+fn remove(
+    fs: &mut Mounted,
+    nodes: &mut Registry,
+    parent: Node,
+    node: Node,
+    directory: bool,
+) -> Result<Reply, Errno> {
+    let parent_index = nodes.index_of(parent.id).ok_or(errno::ENOENT)?;
+    let index = nodes.index_of(node.id).ok_or(errno::ENOENT)?;
+    let parent_entry = nodes.entries[parent_index].as_ref().unwrap();
+    let entry = nodes.entries[index].as_ref().unwrap();
+    let Handle::Directory { cluster, path } = &parent_entry.handle else {
+        return Err(errno::ENOTDIR);
+    };
+    if parent_entry.node() != parent || entry.node() != node {
+        return Err(errno::EINVAL);
+    }
+    let key = entry.key.ok_or(errno::ENOENT)?;
+    if key.parent != *cluster {
+        return Err(errno::ENOENT);
+    }
+    if directory != (node.kind == Kind::Directory) {
+        return Err(if directory {
+            errno::ENOTDIR
+        } else {
+            errno::EISDIR
+        });
+    }
+    let parsed = fs.read_dir(*cluster).map_err(fat_errno)?;
+    let found = parsed
+        .iter()
+        .find(|entry| entry.short_name().as_bytes() == &key.short)
+        .ok_or(errno::ENOENT)?;
+    // The library removes by path. Check that the canonical spelling still
+    // resolves to this slot before asking it to mutate anything.
+    if parsed.get(found.name()).map(resident_fat::DirEntry::index) != Some(found.index())
+        || found.is_directory() != directory
+    {
+        return Err(errno::EIO);
+    }
+    let path = child_path(path, found.name())?;
+    let first_cluster = found.first_cluster();
+    if directory && first_cluster == fs.root_cluster() {
+        return Err(errno::EIO);
+    }
+    // resident-fat 0.3.1 removes the full name run, invalidates the affected
+    // directory cache and only bumps the deleted slots' handle generations.
+    // It frees the chain after unlinking it, and forgets a removed directory's
+    // own cache before that cluster can be used again.
+    let result = if directory {
+        fs.remove_dir(&path)
+    } else {
+        fs.remove(&path)
+    };
+    result.map_err(|error| match error {
+        // Deleting requires no free slots. This error can only come from
+        // locating an existing slot in a broken directory chain.
+        resident_fat::Error::DirectoryFull => errno::EIO,
+        error => fat_errno(error),
+    })?;
+    nodes.entries[index] = None;
+    Ok(Reply::Done)
 }
 
 fn file_io(

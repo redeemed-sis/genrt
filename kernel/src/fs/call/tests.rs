@@ -4,6 +4,7 @@ use super::*;
 use crate::fs::{
     backend::{Backend, IO_CAPACITY, Node, Request, Stat},
     fd::MAX_FDS,
+    vfs::NodeLife,
 };
 use core::any::Any;
 use std::sync::Mutex;
@@ -27,10 +28,14 @@ enum Fault {
     ReadCount,
     ReadNext,
     ReadError,
+    RemoveError,
 }
 
 #[derive(Default)]
 struct Counts {
+    lookups: usize,
+    removals: usize,
+    remove_waiter: Option<WaitToken>,
     opens: usize,
     stats: usize,
     reads: usize,
@@ -45,6 +50,7 @@ struct Progress {
 }
 
 struct Source {
+    image: NodeLife,
     data: Vec<u8>,
     size: u64,
     short: usize,
@@ -73,8 +79,29 @@ impl Backend for Source {
             return Poll::Ready(reply);
         }
         let reply = match request.operation {
-            Operation::Lookup(ref name) if name == b"image" => {
-                return Poll::Ready(Ok(Reply::Node(FILE)));
+            Operation::Lookup(ref name) if name.eq_ignore_ascii_case(b"image") => {
+                self.counts.lock().unwrap().lookups += 1;
+                return Poll::Ready(Ok(Reply::Pinned(FILE, self.image.pin()?)));
+            }
+            Operation::Remove {
+                node: FILE,
+                directory: false,
+            } => {
+                if request.continuation.take().is_some() {
+                    assert!(
+                        self.counts.lock().unwrap().remove_waiter.is_none(),
+                        "host resumed removal without delivering its wake"
+                    );
+                    if matches!(self.fault, Fault::RemoveError) {
+                        return Poll::Ready(Err(errno::EIO));
+                    }
+                    return Poll::Ready(Ok(Reply::Done));
+                }
+                let mut counts = self.counts.lock().unwrap();
+                assert!(counts.remove_waiter.replace(wake.unwrap()).is_none());
+                counts.removals += 1;
+                request.continuation = Some(Box::new(()));
+                return Poll::Pending;
             }
             Operation::Lookup(ref name) if name == b"dir" => {
                 return Poll::Ready(Ok(Reply::Node(ROOT)));
@@ -183,6 +210,7 @@ impl Backend for Source {
 
 fn fixture(length: usize, short: usize, deferred: bool, fault: Fault) -> (Namespace, Arc<Source>) {
     let source = Arc::new(Source {
+        image: NodeLife::new(),
         data: (0..length).map(|n| n as u8).collect(),
         size: length as u64,
         short,
@@ -215,6 +243,58 @@ fn open_reader(namespace: &Namespace) -> ReadFile {
         if let Poll::Ready(result) = open.poll(namespace, wake()) {
             return ReadFile::new(result.unwrap()).unwrap();
         }
+    }
+}
+
+#[test]
+fn pending_removal_resumes_the_inspected_child_without_repeating_the_effect() {
+    let (namespace, source) = fixture(0, 0, false, Fault::None);
+    let removal = || Mutation::new(namespace.root(), b"/IMAGE", MutationKind::Unlink).unwrap();
+    let fd = open_reader(&namespace);
+    assert_eq!(
+        removal().poll(&namespace, wake()),
+        Poll::Ready(Err(errno::EBUSY))
+    );
+    assert_eq!(source.counts.lock().unwrap().removals, 0);
+    drop(fd);
+
+    let lookup = || {
+        Resolver::new(namespace.root(), b"/image", false)
+            .unwrap()
+            .poll(&namespace, wake())
+    };
+    let mut op = removal();
+    assert!(op.poll(&namespace, wake()).is_pending());
+    assert!(matches!(lookup(), Poll::Ready(Err(errno::EBUSY))));
+    assert_eq!(
+        removal().poll(&namespace, wake()),
+        Poll::Ready(Err(errno::EBUSY))
+    );
+    let lookups = source.counts.lock().unwrap().lookups;
+    assert_eq!(source.counts.lock().unwrap().remove_waiter.take(), wake());
+    assert_eq!(op.poll(&namespace, wake()), Poll::Ready(Ok(())));
+    let counts = source.counts.lock().unwrap();
+    assert_eq!((counts.lookups, counts.removals), (lookups, 1));
+    drop(counts);
+    assert!(matches!(lookup(), Poll::Ready(Err(errno::ENOENT))));
+}
+
+#[test]
+fn rejected_or_abandoned_removal_releases_admission() {
+    let (namespace, source) = fixture(0, 0, false, Fault::RemoveError);
+    for abandon in [true, false] {
+        let mut op = Mutation::new(namespace.root(), b"/image", MutationKind::Unlink).unwrap();
+        assert!(op.poll(&namespace, wake()).is_pending());
+        if abandon {
+            drop(op);
+            // A late wake has no request to resume and cannot execute Remove.
+            drop(open_reader(&namespace));
+            assert_eq!(source.counts.lock().unwrap().remove_waiter.take(), wake());
+        } else {
+            assert_eq!(source.counts.lock().unwrap().remove_waiter.take(), wake());
+            assert_eq!(op.poll(&namespace, wake()), Poll::Ready(Err(errno::EIO)));
+        }
+        drop(open_reader(&namespace));
     }
 }
 

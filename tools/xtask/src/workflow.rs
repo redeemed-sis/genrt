@@ -18,8 +18,8 @@ const AARCH64_INITRAMFS_IMAGE_MAX_SIZE: u64 = 4 * 1024 * 1024;
 const AARCH64_USER_CRT0: &str = "user/c/aarch64/crt0.S";
 const AARCH64_USER_INCLUDE_DIR: &str = "user/c/aarch64/include";
 const USER_COMMON_INCLUDE_DIR: &str = "user/c/include";
-const USER_SUPPORT_SOURCES: [&str; 7] = [
-    "string", "stdio", "getopt", "parse", "unistd", "write", "time",
+const USER_SUPPORT_SOURCES: [&str; 8] = [
+    "string", "stdio", "getopt", "parse", "unistd", "write", "time", "path",
 ];
 // Host tests omit syscall-backed modules and interpose write at link time.
 const USER_SUPPORT_HOST_TEST_SOURCES: [&str; 4] = ["string", "stdio", "getopt", "parse"];

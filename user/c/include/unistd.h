@@ -22,3 +22,7 @@ unsigned int sleep(unsigned int seconds);
 
 /* Sleep for usec microseconds. Return zero or a direct negative errno. */
 int usleep(useconds_t usec);
+
+/* Remove an unused file or empty directory. Return zero or negative errno. */
+int unlink(const char *path);
+int rmdir(const char *path);

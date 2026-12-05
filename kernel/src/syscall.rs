@@ -46,6 +46,12 @@ pub const SYS_DUP: usize = 21;
 pub const SYS_DUP2: usize = 22;
 /// Attach a FAT32 partition at an existing absolute directory in the namespace.
 pub const SYS_MOUNT: usize = 23;
+/// Create a directory; permission modes are not implemented.
+pub const SYS_MKDIR: usize = 24;
+/// Remove a regular file that has no active references.
+pub const SYS_UNLINK: usize = 25;
+/// Remove an empty directory that has no active references.
+pub const SYS_RMDIR: usize = 26;
 
 const CLOCK_MONOTONIC: isize = 1;
 const TIMER_ABSTIME: usize = 1;
@@ -167,7 +173,7 @@ fn dispatch_other(
             sys_getdents64(context, request);
             Ok(())
         }
-        SYS_FSYNC | SYS_MOUNT => {
+        SYS_FSYNC | SYS_MOUNT | SYS_MKDIR | SYS_UNLINK | SYS_RMDIR => {
             fs::call::dispatch(context, request);
             Ok(())
         }

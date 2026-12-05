@@ -1,5 +1,6 @@
 //! Owned, restartable backend submissions. No backend callback may sleep.
 
+use super::vfs::NodePin;
 use crate::{errno::Errno, sched::WaitToken};
 use alloc::{boxed::Box, vec::Vec};
 use core::{any::Any, task::Poll};
@@ -13,7 +14,7 @@ pub(crate) const IO_CAPACITY: usize = 4096;
 /// Backend-owned stable node identity; meaningful only within its instance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Node {
-    /// Instance-local node number, pinned until shutdown.
+    /// Instance-local identity; never reused for a different object.
     pub(crate) id: u64,
     /// Node type, immutable for its lifetime.
     pub(crate) kind: Kind,
@@ -65,6 +66,14 @@ pub(crate) struct OpenFlags {
 pub(crate) enum Operation {
     Lookup(Vec<u8>),
     Create(Vec<u8>),
+    Mkdir(Vec<u8>),
+    /// Delete the inspected child, not whatever might later occupy its name.
+    /// VFS owns exclusive admission for the whole call, including waits.
+    /// On abandonment no deferred mutation may run after request destruction.
+    Remove {
+        node: Node,
+        directory: bool,
+    },
     Open(OpenFlags),
     Read {
         offset: u64,
@@ -92,7 +101,10 @@ pub(crate) enum Operation {
 /// Backend completion, separate from its private open and continuation state.
 #[allow(dead_code)] // Metadata completion is consumed by kernel callers/tests.
 pub(crate) enum Reply {
+    /// Permanent node (e.g. immutable ramfs). VFS never submits its removal.
     Node(Node),
+    /// Deletable node: lookup acquires this pin before releasing backend ownership.
+    Pinned(Node, NodePin),
     Done,
     /// Byte count and actual next position, including atomic append selection.
     Io {

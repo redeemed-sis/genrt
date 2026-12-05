@@ -1,5 +1,6 @@
 use super::*;
 use crate::block::{SECTOR_SIZE, validate_transfer};
+use crate::fs::vfs::{Location, Mutation, MutationKind, Namespace, Resolver};
 use alloc::{format, string::ToString, sync::Arc};
 use resident_fat::BlockDevice as _;
 use std::sync::Mutex;
@@ -126,16 +127,65 @@ fn poll(fs: &Fat, target: Node, request: &mut Request) -> Result<Reply, Errno> {
 }
 
 fn create(fs: &Fat, name: &[u8]) -> Node {
-    match poll(
-        fs,
-        ROOT,
-        &mut Request::new(Operation::Create(name.to_vec())),
-    )
-    .unwrap()
-    {
-        Reply::Node(node) => node,
+    let Reply::Pinned(node, _) = perform(fs, ROOT, Operation::Create(name.to_vec())).unwrap()
+    else {
+        panic!("create did not pin the child");
+    };
+    node
+}
+
+fn perform(fs: &Fat, target: Node, operation: Operation) -> Result<Reply, Errno> {
+    poll(fs, target, &mut Request::new(operation))
+}
+
+fn lookup(fs: &Fat, parent: Node, name: &[u8]) -> Result<Node, Errno> {
+    match perform(fs, parent, Operation::Lookup(name.to_vec()))? {
+        Reply::Node(node) | Reply::Pinned(node, _) => Ok(node),
         _ => panic!("not node"),
     }
+}
+
+fn remove(fs: &Fat, parent: Node, name: &[u8], directory: bool) -> Result<Reply, Errno> {
+    let node = lookup(fs, parent, name)?;
+    perform(fs, parent, Operation::Remove { node, directory })
+}
+
+fn resolve(namespace: &Namespace, path: &[u8], create: bool) -> Location {
+    match Resolver::new(namespace.root(), path, create)
+        .unwrap()
+        .poll(namespace, None)
+    {
+        Poll::Ready(Ok(location)) => location,
+        _ => panic!("unexpected resolution failure"),
+    }
+}
+
+fn mutate(namespace: &Namespace, path: &[u8], kind: MutationKind) -> Result<(), Errno> {
+    match Mutation::new(namespace.root(), path, kind)?.poll(namespace, None) {
+        Poll::Ready(result) => result,
+        Poll::Pending => panic!("unexpected pending mutation"),
+    }
+}
+
+fn short_alias(fs: &Fat, directory: u32, name: &str) -> Vec<u8> {
+    let mut lease = fs.acquire(None).ok().unwrap();
+    lease
+        .volume
+        .as_mut()
+        .unwrap()
+        .filesystem
+        .read_dir(directory)
+        .unwrap()
+        .get(name)
+        .unwrap()
+        .short_name()
+        .to_display_string()
+        .into_bytes()
+}
+
+fn root_cluster(fs: &Fat) -> u32 {
+    let lease = fs.acquire(None).ok().unwrap();
+    lease.volume.as_ref().unwrap().filesystem.root_cluster()
 }
 
 #[test]
@@ -143,7 +193,6 @@ fn mountpoints_follow_fat_case_and_short_name_aliases() {
     use crate::fs::{
         fd::{Open, Transaction},
         ramfs::{MountedRamfs, RamFile},
-        vfs::Namespace,
     };
 
     let (empty, bytes) = fixture();
@@ -237,6 +286,14 @@ fn mountpoints_follow_fat_case_and_short_name_aliases() {
         namespace.mount(b"/parent directory", mounted()),
         Err(errno::EBUSY)
     );
+    assert_eq!(
+        mutate(
+            &namespace,
+            format!("/{parent_alias}/{child_alias}").as_bytes(),
+            MutationKind::Rmdir,
+        ),
+        Err(errno::EBUSY)
+    );
 }
 
 #[test]
@@ -290,7 +347,7 @@ fn multicluster_reopen_append_truncate_and_small_library_allocations() {
     drop(fs);
     let reopened = Fat::new(Box::new(Memory { bytes })).unwrap();
     let mut lookup = Request::new(Operation::Lookup(b"LONG TEST FILENAME.BIN".to_vec()));
-    let Reply::Node(node) = poll(&reopened, ROOT, &mut lookup).unwrap() else {
+    let Reply::Pinned(node, _pin) = poll(&reopened, ROOT, &mut lookup).unwrap() else {
         panic!("node");
     };
     let Reply::Stat(stat) = poll(&reopened, node, &mut Request::new(Operation::Stat)).unwrap()
@@ -325,7 +382,7 @@ fn partial_write_reports_committed_prefix_and_failed_volume_cannot_claim_sync() 
         faults: faults.clone(),
     }))
     .unwrap();
-    let Reply::Node(node) = poll(
+    let Reply::Pinned(node, _pin) = poll(
         &fs,
         ROOT,
         &mut Request::new(Operation::Lookup(b"DATA.BIN".to_vec())),
@@ -369,6 +426,7 @@ fn partial_write_reports_committed_prefix_and_failed_volume_cannot_claim_sync() 
 fn readonly_mount_errors_sync_failure_and_geometry_are_explicit() {
     let (fs, bytes) = fixture();
     create(&fs, b"READ.BIN");
+    perform(&fs, ROOT, Operation::Mkdir(b"EMPTY".to_vec())).unwrap();
     drop(fs);
     let faults = Arc::new(Mutex::new(Faults {
         readonly: true,
@@ -382,7 +440,7 @@ fn readonly_mount_errors_sync_failure_and_geometry_are_explicit() {
             faults: faults.clone(),
         }) as Box<dyn BlockDevice>
     };
-    let fs = Fat::new(device()).unwrap();
+    let fs = Arc::new(Fat::new(device()).unwrap());
     assert!(matches!(
         poll(
             &fs,
@@ -391,6 +449,18 @@ fn readonly_mount_errors_sync_failure_and_geometry_are_explicit() {
         ),
         Err(errno::EROFS)
     ));
+    {
+        let namespace = Namespace::new(fs.clone()).unwrap();
+        let _file = resolve(&namespace, b"READ.BIN", false);
+        let _directory = resolve(&namespace, b"EMPTY", false);
+        for (name, kind) in [
+            (&b"NEW"[..], MutationKind::Mkdir),
+            (b"READ.BIN", MutationKind::Unlink),
+            (b"EMPTY", MutationKind::Rmdir),
+        ] {
+            assert_eq!(mutate(&namespace, name, kind), Err(errno::EROFS));
+        }
+    }
     let Reply::Node(node) = poll(
         &fs,
         ROOT,
@@ -428,7 +498,7 @@ fn readonly_mount_errors_sync_failure_and_geometry_are_explicit() {
     drop(fs);
     faults.lock().unwrap().readonly = false;
     let fs = Fat::new(device()).unwrap();
-    let Reply::Node(node) = poll(
+    let Reply::Pinned(node, _pin) = poll(
         &fs,
         ROOT,
         &mut Request::new(Operation::Lookup(b"READ.BIN".to_vec())),
@@ -506,11 +576,11 @@ fn partition_volumes_wait_for_physical_owner_and_restore_both_leases() {
     drop(lease);
     assert!(matches!(
         poll(&second, ROOT, &mut request),
-        Ok(Reply::Node(_))
+        Ok(Reply::Pinned(_, _))
     ));
     assert!(matches!(
         poll(&first, ROOT, &mut request),
-        Ok(Reply::Node(_))
+        Ok(Reply::Pinned(_, _))
     ));
     // Cached, non-I/O operations also reserve the physical owner. A different
     // disk remains independently usable while this disk is leased.
@@ -654,40 +724,22 @@ fn canonical_files_share_metadata_not_positions_and_io_never_remounts() {
     let (initial, bytes) = fixture();
     drop(initial);
     let faults = Arc::new(Mutex::new(Faults::default()));
-    let fs = Fat::new(Box::new(FaultDevice {
-        inner: Memory {
-            bytes: bytes.clone(),
-        },
-        faults: faults.clone(),
-    }))
-    .unwrap();
-    let node = create(&fs, b"Shared long filename.bin");
-    let mut lookup = Request::new(Operation::Lookup(b"SHARED LONG FILENAME.BIN".to_vec()));
-    let Reply::Node(alias) = poll(&fs, ROOT, &mut lookup).unwrap() else {
-        panic!("node");
-    };
+    let fs = Arc::new(
+        Fat::new(Box::new(FaultDevice {
+            inner: Memory {
+                bytes: bytes.clone(),
+            },
+            faults: faults.clone(),
+        }))
+        .unwrap(),
+    );
+    let namespace = Namespace::new(fs.clone()).unwrap();
+    let created = resolve(&namespace, b"Shared long filename.bin", true);
+    let node = created.node();
+    let alias = resolve(&namespace, b"SHARED LONG FILENAME.BIN", false).node();
     assert_eq!(alias, node);
-    let mut lease = fs.acquire(None).ok().unwrap();
-    let volume = lease.volume.as_mut().unwrap();
-    let root = volume.filesystem.root_cluster();
-    let short_name = volume
-        .filesystem
-        .read_dir(root)
-        .unwrap()
-        .get("Shared long filename.bin")
-        .unwrap()
-        .short_name()
-        .to_display_string();
-    drop(lease);
-    let Reply::Node(short_alias) = poll(
-        &fs,
-        ROOT,
-        &mut Request::new(Operation::Lookup(short_name.into_bytes())),
-    )
-    .unwrap() else {
-        panic!("node");
-    };
-    assert_eq!(short_alias, node);
+    let short = short_alias(&fs, root_cluster(&fs), "Shared long filename.bin");
+    assert_eq!(resolve(&namespace, &short, false).node(), node);
     let mut first = Request::new(Operation::Open(OpenFlags::default()));
     let mut second = Request::new(Operation::Open(OpenFlags::default()));
     poll(&fs, node, &mut first).unwrap();
@@ -714,8 +766,33 @@ fn canonical_files_share_metadata_not_positions_and_io_never_remounts() {
         panic!("stat");
     };
     assert_eq!(stat.size, 2048);
-    // Creating a sibling invalidates the directory cache, not the canonical file.
-    create(&fs, b"OTHER.BIN");
+    // Drop a sibling with a long-name run while the original file stays live.
+    let sibling = create(&fs, b"Other long filename.bin");
+    let mut sibling_write = Request::new(Operation::Write {
+        offset: 0,
+        append: false,
+    });
+    sibling_write.buffer = vec![b'X'; 512];
+    poll(&fs, sibling, &mut sibling_write).unwrap();
+    assert!(matches!(
+        mutate(&namespace, b"Other long filename.bin", MutationKind::Unlink),
+        Ok(())
+    ));
+    first.operation = Operation::Write {
+        offset: 0,
+        append: true,
+    };
+    assert!(matches!(
+        poll(&fs, node, &mut first),
+        Ok(Reply::Io {
+            count: 1,
+            next: 2049
+        })
+    ));
+    assert!(matches!(
+        perform(&fs, alias, Operation::Truncate { size: 2048 }),
+        Ok(Reply::Done)
+    ));
     first.operation = Operation::Sync;
     poll(&fs, node, &mut first).unwrap();
     let boot_reads = faults.lock().unwrap().boot_reads;
@@ -751,6 +828,280 @@ fn canonical_files_share_metadata_not_positions_and_io_never_remounts() {
         u32::from_le_bytes(info[488..492].try_into().unwrap()),
         expected_free
     );
+}
+
+#[test]
+fn create_and_lookup_pins_block_unlink_through_both_names() {
+    let (fs, _) = fixture();
+    let fs = Arc::new(fs);
+    let namespace = Namespace::new(fs.clone()).unwrap();
+    let name = b"Discard this file.bin";
+    let created = resolve(&namespace, name, true);
+    let old = created.node();
+    let short = short_alias(&fs, root_cluster(&fs), core::str::from_utf8(name).unwrap());
+    assert_eq!(
+        mutate(&namespace, &short, MutationKind::Unlink),
+        Err(errno::EBUSY)
+    );
+    let looked_up = resolve(&namespace, &short, false);
+    assert_eq!(looked_up.node(), old);
+    drop(created);
+    assert_eq!(
+        mutate(&namespace, &name.to_ascii_uppercase(), MutationKind::Unlink),
+        Err(errno::EBUSY)
+    );
+    drop(looked_up);
+    assert_eq!(mutate(&namespace, &short, MutationKind::Unlink), Ok(()));
+    for gone in [name.to_vec(), short] {
+        assert!(matches!(
+            perform(&fs, ROOT, Operation::Lookup(gone)),
+            Err(errno::ENOENT)
+        ));
+    }
+    let new = create(&fs, name);
+    assert_ne!(old, new);
+    assert!(matches!(
+        perform(&fs, old, Operation::Open(OpenFlags::default())),
+        Err(errno::ENOENT)
+    ));
+    assert_eq!(lookup(&fs, ROOT, name), Ok(new));
+}
+
+#[test]
+fn create_pins_use_the_stored_short_name_even_when_spelling_changes() {
+    let (fs, _) = fixture();
+    let fs = Arc::new(fs);
+    let namespace = Namespace::new(fs.clone()).unwrap();
+    for (input, stored, alias) in [
+        ("abc.txt", "abc.txt", "ABC.TXT"),
+        // The library uppercases long s to S in the short entry, then the
+        // lowercase flag displays it as ASCII s, not the input spelling.
+        ("\u{017f}.txt", "s.txt", "S.TXT"),
+    ] {
+        let created = resolve(&namespace, input.as_bytes(), true);
+        let Reply::Entry(Some(entry)) =
+            perform(&fs, ROOT, Operation::Readdir { offset: 0 }).unwrap()
+        else {
+            panic!("missing directory entry");
+        };
+        assert_eq!(entry.name, stored.as_bytes());
+        assert_eq!(entry.node, created.node());
+        for spelling in [input, stored, alias] {
+            assert_eq!(
+                resolve(&namespace, spelling.as_bytes(), false).node(),
+                created.node()
+            );
+            assert_eq!(
+                mutate(&namespace, spelling.as_bytes(), MutationKind::Unlink),
+                Err(errno::EBUSY)
+            );
+        }
+        drop(created);
+        assert_eq!(
+            mutate(&namespace, alias.as_bytes(), MutationKind::Unlink),
+            Ok(())
+        );
+    }
+}
+
+#[test]
+fn removal_rejects_the_wrong_parent_and_replaced_node_id() {
+    let (fs, _) = fixture();
+    let name = b"CHILD.TXT";
+    let node = create(&fs, name);
+    let mut request = Request::new(Operation::Remove {
+        node,
+        directory: false,
+    });
+    perform(&fs, ROOT, Operation::Mkdir(b"OTHER".to_vec())).unwrap();
+    let wrong_parent = lookup(&fs, ROOT, b"OTHER").unwrap();
+    assert!(matches!(
+        poll(&fs, wrong_parent, &mut request),
+        Err(errno::ENOENT)
+    ));
+    assert_eq!(lookup(&fs, ROOT, name), Ok(node));
+    assert!(matches!(poll(&fs, ROOT, &mut request), Ok(Reply::Done)));
+    assert_eq!(lookup(&fs, ROOT, name), Err(errno::ENOENT));
+    let new = create(&fs, name);
+    assert_ne!(new, node);
+    assert!(matches!(poll(&fs, ROOT, &mut request), Err(errno::ENOENT)));
+    assert_eq!(lookup(&fs, ROOT, name), Ok(new));
+}
+
+#[test]
+fn repeated_create_unlink_reuses_registry_slots_without_reusing_ids() {
+    let (fs, _) = fixture();
+    let name = b"CYCLE.BIN";
+    let mut previous: Option<Node> = None;
+    for _ in 0..=MAX_NODES {
+        let current = create(&fs, name);
+        if let Some(previous) = previous {
+            assert!(current.id > previous.id);
+            assert!(matches!(
+                perform(&fs, previous, Operation::Stat),
+                Err(errno::ENOENT)
+            ));
+        }
+        assert!(matches!(remove(&fs, ROOT, name, false), Ok(Reply::Done)));
+        previous = Some(current);
+    }
+    let lease = fs.acquire(None).ok().unwrap();
+    assert_eq!(lease.volume.as_ref().unwrap().nodes.entries.len(), 2);
+}
+
+#[test]
+fn nested_mutations_reclaim_clusters_and_survive_sync() {
+    fn free_clusters(fs: &Fat) -> u32 {
+        let lease = fs.acquire(None).ok().unwrap();
+        lease
+            .volume
+            .as_ref()
+            .unwrap()
+            .filesystem
+            .fat()
+            .free_clusters()
+    }
+
+    let (fs, bytes) = fixture();
+    let initial_free = free_clusters(&fs);
+    let parent_name = b"Parent directory";
+    let child_name = b"Working directory";
+    assert!(matches!(
+        perform(&fs, ROOT, Operation::Mkdir(parent_name.to_vec())),
+        Ok(Reply::Done)
+    ));
+    let parent_short = short_alias(&fs, root_cluster(&fs), "Parent directory");
+    let parent = lookup(&fs, ROOT, &parent_short).unwrap();
+    assert!(matches!(
+        perform(&fs, ROOT, Operation::Mkdir(parent_short.clone())),
+        Err(errno::EEXIST)
+    ));
+    assert!(matches!(
+        perform(&fs, parent, Operation::Mkdir(child_name.to_vec())),
+        Ok(Reply::Done)
+    ));
+    let child = lookup(&fs, parent, child_name).unwrap();
+    let Reply::Pinned(file, _) =
+        perform(&fs, child, Operation::Create(b"PAYLOAD.BIN".to_vec())).unwrap()
+    else {
+        panic!("create did not pin the child");
+    };
+    let mut write = Request::new(Operation::Write {
+        offset: 0,
+        append: false,
+    });
+    write.buffer = vec![0x67; 3 * SECTOR_SIZE];
+    assert!(matches!(
+        poll(&fs, file, &mut write),
+        Ok(Reply::Io { count: 1536, .. })
+    ));
+    assert_eq!(free_clusters(&fs), initial_free - 5);
+    assert!(matches!(
+        remove(&fs, child, b"PAYLOAD.BIN", true),
+        Err(errno::ENOTDIR)
+    ));
+    assert!(matches!(
+        perform(&fs, file, Operation::Mkdir(b"NAME".to_vec())),
+        Err(errno::ENOTDIR)
+    ));
+    assert!(matches!(
+        remove(&fs, ROOT, &parent_short, false),
+        Err(errno::EISDIR)
+    ));
+    assert!(matches!(
+        remove(&fs, parent, child_name, true),
+        Err(errno::ENOTEMPTY)
+    ));
+    assert!(matches!(
+        remove(&fs, child, b"PAYLOAD.BIN", false),
+        Ok(Reply::Done)
+    ));
+    assert_eq!(free_clusters(&fs), initial_free - 2);
+    assert!(matches!(
+        perform(&fs, child, Operation::Readdir { offset: 0 }),
+        Ok(Reply::Entry(None))
+    ));
+    assert!(matches!(
+        remove(&fs, parent, child_name, true),
+        Ok(Reply::Done)
+    ));
+    assert!(matches!(
+        perform(&fs, child, Operation::Open(OpenFlags::default())),
+        Err(errno::ENOENT)
+    ));
+    assert_eq!(free_clusters(&fs), initial_free - 1);
+    assert!(matches!(
+        perform(&fs, ROOT, Operation::Sync),
+        Ok(Reply::Done)
+    ));
+    drop(fs);
+
+    let mut media = bytes.lock().unwrap();
+    let bpb = resident_fat::BootSector::parse(&media[..SECTOR_SIZE]).unwrap();
+    let fs_info = usize::from(bpb.fs_info_sector.unwrap()) * SECTOR_SIZE;
+    assert_eq!(
+        u32::from_le_bytes(media[fs_info + 488..fs_info + 492].try_into().unwrap()),
+        initial_free - 1
+    );
+    let volume = fatfs::FileSystem::new(
+        fatfs::StdIoWrapper::new(std::io::Cursor::new(&mut *media)),
+        fatfs::FsOptions::new(),
+    )
+    .unwrap();
+    let root = volume.root_dir();
+    let surviving_parent = root.open_dir("Parent directory").unwrap();
+    assert!(surviving_parent.open_dir("Working directory").is_err());
+    let entries: Vec<_> = surviving_parent.iter().map(Result::unwrap).collect();
+    assert_eq!(entries.len(), 2);
+    assert!(entries[0].is_dir() && entries[0].eq_name("."));
+    assert!(entries[1].is_dir() && entries[1].eq_name(".."));
+    drop(surviving_parent);
+    drop(root);
+    volume.unmount().unwrap();
+    drop(media);
+
+    let reopened = Fat::new(Box::new(Memory { bytes })).unwrap();
+    assert!(matches!(
+        remove(&reopened, ROOT, &parent_short, true),
+        Ok(Reply::Done)
+    ));
+    assert_eq!(free_clusters(&reopened), initial_free);
+}
+
+#[test]
+fn namespace_mutations_reject_invalid_components_and_missing_entries() {
+    let (fs, _) = fixture();
+    let long = vec![b'x'; NAME_MAX + 1];
+    for invalid in [
+        &b""[..],
+        b".",
+        b"..",
+        b"/",
+        b"parent/child",
+        b"parent\\child",
+        b"bad\0name",
+        b"bad\x1fname",
+        b"bad?",
+        b" bad",
+        b"bad ",
+        b"bad.",
+        b"\xff",
+        &long,
+    ] {
+        for result in [
+            perform(&fs, ROOT, Operation::Mkdir(invalid.to_vec())),
+            remove(&fs, ROOT, invalid, false),
+            remove(&fs, ROOT, invalid, true),
+        ] {
+            assert!(matches!(result, Err(errno::EINVAL)));
+        }
+    }
+    for directory in [false, true] {
+        assert!(matches!(
+            remove(&fs, ROOT, b"missing", directory),
+            Err(errno::ENOENT)
+        ));
+    }
 }
 
 #[test]
@@ -827,7 +1178,7 @@ fn partial_read_returns_only_confirmed_fragments_and_latches_failure() {
         faults: faults.clone(),
     }))
     .unwrap();
-    let Reply::Node(node) = poll(
+    let Reply::Pinned(node, _pin) = poll(
         &fs,
         ROOT,
         &mut Request::new(Operation::Lookup(b"READ.BIN".to_vec())),

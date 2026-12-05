@@ -364,6 +364,7 @@ impl Backend for TestFs {
             return Poll::Ready(Err(errno::ENOTSUP));
         }
         let result = (|| match &request.operation {
+            Operation::Mkdir(_) | Operation::Remove { .. } => Err(errno::ENOTSUP),
             Operation::Lookup(name) | Operation::Create(name) => {
                 if target.kind != Kind::Directory {
                     return Err(errno::ENOTDIR);

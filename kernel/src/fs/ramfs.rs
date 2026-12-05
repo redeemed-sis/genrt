@@ -499,9 +499,11 @@ impl super::backend::Backend for MountedRamfs {
                     });
                     Ok(Reply::Entry(entry))
                 }
-                Operation::Create(_) | Operation::Truncate { .. } | Operation::Write { .. } => {
-                    Err(errno::EROFS)
-                }
+                Operation::Mkdir(_)
+                | Operation::Remove { .. }
+                | Operation::Create(_)
+                | Operation::Truncate { .. }
+                | Operation::Write { .. } => Err(errno::EROFS),
                 Operation::Seek {
                     current,
                     displacement,

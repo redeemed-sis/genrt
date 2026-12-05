@@ -1,5 +1,8 @@
 //! Bounded runtime namespace with pinned mounts and parent-aware locations.
 
+mod lifetime;
+pub(crate) use lifetime::{NodeLife, NodePin};
+
 use super::backend::{Backend, Kind, NAME_MAX, Node, Operation, Reply, Request};
 use crate::{
     config::GENRT_PATH_MAX,
@@ -24,6 +27,7 @@ pub(crate) struct Location(Arc<LocationInner>);
 
 struct LocationInner {
     mount: Arc<Mount>,
+    _pin: Option<NodePin>,
     node: Node,
     absolute: Vec<u8>,
     parent: Option<Location>,
@@ -113,6 +117,12 @@ struct Mountpoint {
 }
 
 impl MountTable {
+    fn covering(&self, parent: &Location, node: Node) -> Option<&Arc<Mountpoint>> {
+        self.points.iter().flatten().find(|pt| {
+            Arc::ptr_eq(&pt.covered.0.mount, &parent.0.mount) && pt.covered.node() == node
+        })
+    }
+
     // The caller holds the table lock. Only bounded identity checks and an
     // ownership transfer occur here; prepared storage stays caller-owned on error.
     fn attach(&mut self, prepared: &mut Option<Arc<Mountpoint>>) -> Result<bool, Errno> {
@@ -168,6 +178,7 @@ impl Namespace {
         });
         let root = Location(Arc::new(LocationInner {
             mount,
+            _pin: None,
             node,
             absolute: b"/".to_vec(),
             parent: None,
@@ -291,6 +302,7 @@ impl Namespace {
         parent: &Location,
         name: &[u8],
         node: Node,
+        pin: Option<NodePin>,
     ) -> Result<Location, Errno> {
         let separator = usize::from(parent.path() != b"/");
         let length = parent.path().len() + separator + name.len();
@@ -307,12 +319,7 @@ impl Namespace {
         }
         absolute.extend_from_slice(name);
         let mount = snapshot
-            .points
-            .iter()
-            .flatten()
-            .find(|point| {
-                Arc::ptr_eq(&point.covered.0.mount, &parent.0.mount) && point.covered.node() == node
-            })
+            .covering(parent, node)
             .map(|point| point.mounted.clone())
             .unwrap_or_else(|| parent.0.mount.clone());
         let node = if Arc::ptr_eq(&mount, &parent.0.mount) {
@@ -322,6 +329,7 @@ impl Namespace {
         };
         Ok(Location(Arc::new(LocationInner {
             mount,
+            _pin: pin,
             node,
             absolute,
             parent: Some(parent.clone()),
@@ -348,6 +356,143 @@ pub(crate) struct Resolver {
     component: Vec<u8>,
     create: bool,
     require_directory: bool,
+}
+
+/// Final-component operation requested by userspace.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum MutationKind {
+    Mkdir,
+    Unlink,
+    Rmdir,
+}
+
+/// Retained parent traversal and final component operation for a modifying syscall.
+pub(super) struct Mutation {
+    request: Request,
+    // Drop the continuation before readmission, and keep the parent alive for both.
+    removal: Option<lifetime::Removal>,
+    parent: Resolver,
+    kind: MutationKind,
+    trailing_slash: bool,
+}
+
+impl Mutation {
+    /// Prepare a single-component mutation relative to a pinned cwd.
+    /// # Arguments
+    /// * `cwd` - Starting directory for relative paths.
+    /// * `path` - Complete path copied from userspace.
+    /// * `kind` - Directory creation, file removal or empty directory removal.
+    /// # Returns
+    /// Owned request with no filesystem side effects. Allocates in task context.
+    /// # Errors
+    /// Path validation errors; removing a namespace root returns EBUSY.
+    pub(super) fn new(cwd: Location, path: &[u8], kind: MutationKind) -> Result<Self, Errno> {
+        if path.is_empty() {
+            return Err(errno::ENOENT);
+        }
+        if path.len() > GENRT_PATH_MAX {
+            return Err(errno::ENAMETOOLONG);
+        }
+        let Some(end) = path.iter().rposition(|b| *b != b'/') else {
+            return Err(if kind == MutationKind::Mkdir {
+                errno::EEXIST
+            } else {
+                errno::EBUSY
+            });
+        };
+        let trimmed = &path[..=end];
+        let split = trimmed
+            .iter()
+            .rposition(|b| *b == b'/')
+            .map_or(0, |n| n + 1);
+        let name = &trimmed[split..];
+        if matches!(name, b"." | b"..") || name.contains(&0) {
+            return Err(errno::EINVAL);
+        }
+        if name.len() > NAME_MAX {
+            return Err(errno::ENAMETOOLONG);
+        }
+        let parent = Resolver::new(cwd, if split == 0 { b"." } else { &path[..split] }, false)?;
+        let request = Request::new(match kind {
+            MutationKind::Mkdir => Operation::Mkdir(name.to_vec()),
+            MutationKind::Unlink | MutationKind::Rmdir => Operation::Lookup(name.to_vec()),
+        });
+        Ok(Self {
+            parent,
+            request,
+            kind,
+            trailing_slash: path.ends_with(b"/"),
+            removal: None,
+        })
+    }
+
+    /// Resolve the parent and submit or resume the same owned backend request.
+    /// # Arguments
+    /// * `namespace` - Published namespace whose mountpoints must be preserved.
+    /// * `wake` - Exact token for a backend that needs to suspend.
+    /// # Returns
+    /// Completion or Pending. Backend I/O runs outside the namespace lock.
+    /// # Errors
+    /// Path, type, mountpoint, active-use and backend mutation errors.
+    pub(super) fn poll(
+        &mut self,
+        namespace: &Namespace,
+        wake: Option<WaitToken>,
+    ) -> Poll<Result<(), Errno>> {
+        let parent = match self.parent.poll(namespace, wake) {
+            Poll::Ready(r) => r?,
+            Poll::Pending => return Poll::Pending,
+        };
+        if let Operation::Mkdir(n) | Operation::Lookup(n) = &self.request.operation
+            && parent.path().len() + usize::from(parent.path() != b"/") + n.len() > GENRT_PATH_MAX
+        {
+            return Poll::Ready(Err(errno::ENAMETOOLONG));
+        }
+        if matches!(self.request.operation, Operation::Lookup(_)) {
+            let reply = match parent.poll(&mut self.request, wake) {
+                Poll::Ready(r) => r?,
+                Poll::Pending => return Poll::Pending,
+            };
+            let (node, pin) = match reply {
+                Reply::Node(n) => (n, None),
+                Reply::Pinned(n, pin) => (n, Some(pin)),
+                _ => return Poll::Ready(Err(errno::EIO)),
+            };
+            if namespace.mounts.lock().covering(&parent, node).is_some() {
+                return Poll::Ready(Err(errno::EBUSY));
+            }
+            if self.trailing_slash && node.kind != Kind::Directory {
+                return Poll::Ready(Err(errno::ENOTDIR));
+            }
+            let directory = self.kind == MutationKind::Rmdir;
+            let Some(pin) = pin else {
+                return Poll::Ready(Err(errno::EROFS)); // Permanent namespace entry.
+            };
+            if directory != (node.kind == Kind::Directory) {
+                return Poll::Ready(Err(if directory {
+                    errno::ENOTDIR
+                } else {
+                    errno::EISDIR
+                }));
+            }
+            self.removal = Some(pin.reserve()?);
+            self.request = Request::new(Operation::Remove { node, directory });
+        }
+        let result = match parent.poll(&mut self.request, wake) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(result) => result,
+        };
+        let reservation = self.removal.take();
+        Poll::Ready(match result? {
+            Reply::Done => {
+                if let Some(reservation) = reservation {
+                    reservation.commit();
+                }
+                Ok(())
+            }
+            _ => Err(errno::EIO),
+        })
+    }
 }
 
 impl Resolver {
@@ -426,8 +571,9 @@ impl Resolver {
                     self.request = Some(Request::new(Operation::Create(self.component.clone())));
                     continue;
                 }
-                let node = match result {
-                    Ok(Reply::Node(node)) => node,
+                let (node, pin) = match result {
+                    Ok(Reply::Node(node)) => (node, None),
+                    Ok(Reply::Pinned(node, pin)) => (node, Some(pin)),
                     Ok(_) => return Poll::Ready(Err(errno::EIO)),
                     Err(e) => return Poll::Ready(Err(e)),
                 };
@@ -437,6 +583,7 @@ impl Resolver {
                     &self.current,
                     &self.component,
                     node,
+                    pin,
                 ) {
                     Ok(c) => c,
                     Err(e) => return Poll::Ready(Err(e)),

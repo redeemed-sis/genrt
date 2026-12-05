@@ -7,7 +7,7 @@ pub(super) use shared::SharedDisk;
 #[cfg(test)]
 mod tests;
 
-use super::backend::*;
+use super::{backend::*, vfs::NodeLife};
 #[cfg(test)]
 use crate::block::BlockDevice;
 use crate::{
@@ -28,27 +28,105 @@ const ROOT: Node = Node {
 };
 
 enum Handle {
-    Directory(u32),
+    Directory { cluster: u32, path: String },
     File(resident_fat::File),
 }
 
+// On valid FAT, a short name is unique within its parent directory. Use the
+// bytes on disk rather than any spelling the caller or decoder produces.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct EntryKey {
+    parent: u32,
+    short: [u8; 11],
+}
+
 struct Entry {
-    path: String,
+    id: u64,
+    key: Option<EntryKey>,
     handle: Handle,
+    life: NodeLife,
 }
 
 impl Entry {
     fn kind(&self) -> Kind {
         match self.handle {
-            Handle::Directory(_) => Kind::Directory,
+            Handle::Directory { .. } => Kind::Directory,
             Handle::File(_) => Kind::File,
         }
+    }
+
+    fn node(&self) -> Node {
+        Node {
+            id: self.id,
+            kind: self.kind(),
+        }
+    }
+
+    fn pinned(&self) -> Result<Reply, Errno> {
+        Ok(Reply::Pinned(self.node(), self.life.pin()?))
+    }
+}
+
+struct Registry {
+    entries: Vec<Option<Entry>>,
+    // The low slot number is reused, but the high part never wraps or repeats.
+    next_base: u64,
+}
+
+impl Registry {
+    fn index_of(&self, id: u64) -> Option<usize> {
+        let index = (id.checked_sub(1)? % MAX_NODES as u64) as usize;
+        self.entries
+            .get(index)
+            .and_then(Option::as_ref)
+            .filter(|entry| entry.id == id)
+            .map(|_| index)
+    }
+
+    fn find(&self, key: EntryKey) -> Option<usize> {
+        self.entries
+            .iter()
+            .position(|slot| slot.as_ref().is_some_and(|entry| entry.key == Some(key)))
+    }
+
+    fn reserve(&mut self) -> Result<(usize, u64), Errno> {
+        let index = if let Some(index) = self.entries.iter().position(Option::is_none) {
+            index
+        } else {
+            if self.entries.len() == MAX_NODES {
+                return Err(errno::ENOMEM);
+            }
+            self.entries.try_reserve(1).map_err(|_| errno::ENOMEM)?;
+            self.entries.len()
+        };
+        let next_base = self
+            .next_base
+            .checked_add(MAX_NODES as u64)
+            .ok_or(errno::EOVERFLOW)?;
+        let id = self.next_base + index as u64 + 1;
+        self.next_base = next_base;
+        Ok((index, id))
+    }
+
+    fn insert(&mut self, (index, id): (usize, u64), key: EntryKey, handle: Handle) -> &Entry {
+        let entry = Some(Entry {
+            id,
+            key: Some(key),
+            handle,
+            life: NodeLife::new(),
+        });
+        if index == self.entries.len() {
+            self.entries.push(entry);
+        } else {
+            self.entries[index] = entry;
+        }
+        self.entries[index].as_ref().unwrap()
     }
 }
 
 struct Volume {
     filesystem: resident_fat::FileSystem<io::Disk>,
-    nodes: Vec<Entry>,
+    nodes: Registry,
     failed: Option<Errno>,
 }
 
@@ -150,10 +228,18 @@ impl Fat {
             state: SpinLock::new(State {
                 volume: Some(Box::new(Volume {
                     filesystem,
-                    nodes: vec![Entry {
-                        path: String::new(),
-                        handle: Handle::Directory(root),
-                    }],
+                    nodes: Registry {
+                        entries: vec![Some(Entry {
+                            id: ROOT.id,
+                            key: None,
+                            handle: Handle::Directory {
+                                cluster: root,
+                                path: String::new(),
+                            },
+                            life: NodeLife::new(),
+                        })],
+                        next_base: MAX_NODES as u64,
+                    },
                     failed: None,
                 })),
                 waiters: [None; crate::config::KERNEL_THREAD_CAPACITY],
@@ -299,33 +385,14 @@ fn validate_geometry(boot: &[u8; 512]) -> Result<(), Errno> {
     Ok(())
 }
 
-fn node(nodes: &[Entry], index: usize) -> Node {
-    Node {
-        id: index as u64 + 1,
-        kind: nodes[index].kind(),
-    }
-}
-
-fn register(nodes: &mut Vec<Entry>, path: String, handle: Handle) -> Result<Node, Errno> {
-    if let Some(index) = nodes.iter().position(|entry| entry.path == path) {
-        // Never replace the authoritative file with a fresh, possibly stale copy.
-        return Ok(node(nodes, index));
-    }
-    if nodes.len() == MAX_NODES {
-        return Err(errno::ENOMEM);
-    }
-    nodes.try_reserve(1).map_err(|_| errno::ENOMEM)?;
-    let index = nodes.len();
-    nodes.push(Entry { path, handle });
-    Ok(node(nodes, index))
-}
-
 fn child_path(parent: &str, name: &str) -> Result<String, Errno> {
     let length = parent.len() + usize::from(!parent.is_empty()) + name.len();
     if name.is_empty()
         || name.len() > NAME_MAX
-        || name.contains(['/', '\0', '\\'])
-        || matches!(name, "." | "..")
+        || name.starts_with(' ')
+        || name.ends_with([' ', '.'])
+        || name.contains(['"', '*', '/', ':', '<', '>', '?', '\\', '|'])
+        || name.bytes().any(|byte| byte < 0x20)
     {
         return Err(errno::EINVAL);
     }
@@ -350,7 +417,10 @@ fn fat_errno(error: resident_fat::Error<BlockError>) -> Errno {
         Error::NotADirectory { .. } => errno::ENOTDIR,
         Error::IsADirectory { .. } => errno::EISDIR,
         Error::AlreadyExists { .. } => errno::EEXIST,
-        Error::Fat(FatError::DiskFull { .. }) | Error::DirectoryFull => errno::ENOSPC,
+        Error::DirectoryNotEmpty { .. } => errno::ENOTEMPTY,
+        Error::Fat(FatError::DiskFull { .. })
+        | Error::DirectoryFull
+        | Error::NoAliasAvailable { .. } => errno::ENOSPC,
         Error::OutOfMemory { .. } => errno::ENOMEM,
         Error::Boot(BootError::UnsupportedFormat(_))
         | Error::Boot(BootError::BadGeometry(Geometry::SectorSize(_))) => errno::ENOTSUP,

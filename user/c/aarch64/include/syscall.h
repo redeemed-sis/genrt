@@ -29,6 +29,9 @@
 #define SYS_DUP 21
 #define SYS_DUP2 22
 #define SYS_MOUNT 23
+#define SYS_MKDIR 24
+#define SYS_UNLINK 25
+#define SYS_RMDIR 26
 
 #define GENRT_PATH_MAX 4096
 #define PATH_MAX GENRT_PATH_MAX

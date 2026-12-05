@@ -6,7 +6,7 @@ use super::{
     io::{Descriptor, IoTransaction},
     mounts::MountCall,
     read::ReadFile,
-    vfs::{Location, Namespace, Resolver, namespace},
+    vfs::{Location, Mutation, MutationKind, Namespace, Resolver, namespace},
 };
 use crate::{
     arch::{ActiveContext, SyscallRequest},
@@ -31,6 +31,7 @@ enum Work {
     Resolve(Box<Resolver>),
     Exec(Box<Exec>),
     Mount(Box<MountCall>),
+    Mutation(Box<Mutation>),
 }
 
 struct Exec {
@@ -112,6 +113,19 @@ fn flags(raw: usize) -> Result<OpenFlags, Errno> {
 
 fn initialize(request: SyscallRequest) -> Result<PendingFileCall, Errno> {
     let work = match request.number() {
+        SYS_MKDIR | SYS_UNLINK | SYS_RMDIR => {
+            let path = user::copy_path_cstr_from_user(request.arg(0)).map_err(path_copy_errno)?;
+            let operation = match request.number() {
+                SYS_MKDIR => MutationKind::Mkdir,
+                SYS_UNLINK => MutationKind::Unlink,
+                _ => MutationKind::Rmdir,
+            };
+            Work::Mutation(Box::new(Mutation::new(
+                process::current_cwd_dir()?,
+                &path,
+                operation,
+            )?))
+        }
         SYS_MOUNT => {
             if request.arg(3) > 1 || request.arg(4) != 0 {
                 return Err(errno::EINVAL);
@@ -200,6 +214,7 @@ fn poll(
 ) -> Poll<Result<usize, Errno>> {
     let request = call.request;
     match &mut call.work {
+        Work::Mutation(m) => m.poll(namespace()?, Some(token)).map_ok(|()| 0),
         Work::Mount(mount) => mount.poll(namespace()?, Some(token)).map_ok(|()| 0),
         Work::Open(open) => {
             let description = match open.poll(namespace()?, Some(token)) {

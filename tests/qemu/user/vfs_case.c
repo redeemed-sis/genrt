@@ -2,6 +2,7 @@
 #include "syscall.h"
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <time.h>
 
@@ -12,6 +13,7 @@
 #define EBADF 9
 #define ENOENT 2
 #define EFAULT 14
+#define EBUSY 16
 #define ENOTDIR 20
 #define EISDIR 21
 #define EINVAL 22
@@ -102,6 +104,9 @@ static int entry(int fd, const char *name, long cookie, int type) {
 
 static int paths(void) {
     char cwd[128], tiny[2] = {'x', 'y'};
+    CHECK(rmdir(A) == -EBUSY && rmdir("/") == -EBUSY);
+    CHECK(mkdir(A "/.", 0) == -EINVAL && unlink("..") == -EINVAL);
+    CHECK(unlink("/init") == -EROFS);
     CHECK(chdir(A "/sub") == 0);
     CHECK(getcwd(cwd, sizeof(cwd)) == cwd && strcmp(cwd, A "/sub") == 0);
     CHECK(contents("seed", "seed:a\n") == 0);
