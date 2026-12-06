@@ -18,15 +18,16 @@ switches save a borrowed `ActiveContext` into the current thread's owned
 scheduler code never uses raw MPIDR. Every context owns its current thread,
 idle thread, ready queue, and initialized/online state. Preemption bookkeeping
 uses separate fixed CPU-local storage available before heap initialization and
-retained after scheduler publication. CPU0 and every DTB-described secondary
-are registered before scheduler bootstrap; CPU0 reserves idle capacity for the
-full topology, and each CPU initializes one local context. `ThreadAttrs` chooses an immutable home
+retained after scheduler publication. CPU0 registers first and reserves idle
+capacity for the full topology. Each secondary registers and initializes its
+own local context when started. `ThreadAttrs` chooses an immutable home
 CPU before publication. Scheduler storage and all per-CPU time queues are
 published by CPU0 before secondary startup. Architecture entry code owns each
 CPU's local interrupt readiness.
 Local wakeups enter that CPU's ready queue. Remote
 wakeups publish into a bounded per-target ingress that only the target CPU
-drains into its local ready queue after a targeted scheduler SGI. One protected
+drains into its local ready queue after a targeted IPI (GIC SGI on QEMU,
+local mailbox on Pi). One protected
 per-target bit coalesces notifications without replacing ingress as the source
 of truth. A sole current or idle thread has no polling quantum; RR deadlines are
 armed only while a local runnable peer exists. Independent single-threaded
@@ -117,8 +118,8 @@ scheduler handoff and the VM facade reject activation from another CPU.
 ## Preemption and time
 
 Each logical CPU owns one preallocated deadline queue and its architected
-physical timer. For secondaries, CPU-local queue publication precedes PSCI
-startup, timer PPI enable, and IRQ unmasking. CPU0 initializes its local timer
+physical timer. For secondaries, CPU-local queue publication precedes CPU
+release, local timer interrupt setup, and IRQ unmasking. CPU0 initializes its local timer
 hardware earlier with IRQ masked and does not unmask until generic queue and
 scheduler publication are complete. Timed events retain that CPU identity, and
 only the owner CPU inserts events or programs its one-shot nearest deadline.
@@ -245,7 +246,7 @@ publish the stack for reuse. This prevents another CPU from reusing a live
 handoff stack. Exit requests a coalesced local scheduler SGI so that this next
 entry occurs on the replacement stack even when no timer deadline is pending.
 
-Production bootstrap publishes the permanent idle thread and one static init
+Production bootstrap reserves one permanent idle thread per CPU and one static init
 thread, which launches userspace `/init`. Dedicated QEMU features select their
 own finite static-thread arrays without changing round-robin behavior.
 

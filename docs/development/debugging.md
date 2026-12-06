@@ -2,24 +2,22 @@
 
 ## Build and inspect commands
 
-Use `xtask` as the source of QEMU and GDB command semantics:
+Start a paused VM with a GDB stub in the first terminal:
 
 ```bash
-just doctor
-just qemu-cmd-aarch64
-just gdb-cmd-aarch64
+cargo xtask debug-aarch64
 ```
 
-`qemu-cmd-aarch64` prints the paused QEMU command with its GDB stub. The normal
-interactive recipes are:
+In a second terminal, print the matching ELF path and GDB commands:
 
 ```bash
-just debug-aarch64
-just gdb-aarch64
+cargo xtask gdb-cmd --arch aarch64
 ```
 
-Run QEMU in one terminal and GDB in another. The kernel ELF is under
-`target/aarch64-unknown-none-softfloat/<profile>/genrt-aarch64.elf`.
+Run the printed debugger command and enter `target remote :1234`. On Ubuntu
+with `gdb-multiarch`, substitute that executable for `aarch64-linux-gnu-gdb`
+and keep the same ELF argument. With `just` and `aarch64-linux-gnu-gdb`
+installed, `just debug-aarch64` and `just gdb-aarch64` are shortcuts.
 
 ## QEMU contract failures
 
@@ -32,7 +30,8 @@ cargo xtask test-aarch64 --case shell-contract
 
 Each case writes `serial.log`, `qemu-stderr.log`, and `result.json` below
 `target/test-results/<case>/`. Inspect the complete serial log: human lines help
-diagnosis, while `GTRT/1` records alone determine machine status.
+diagnosis, while guest assertions use `GTRT/1`. Terminal cases also check the
+QEMU lifecycle; the storage contract inspects the disk after each boot.
 
 Distinguish setup/link failures, protocol failures, guest assertions, and suite
 timeouts. The runner terminates and reaps QEMU on every bounded failure path.

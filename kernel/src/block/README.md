@@ -6,7 +6,8 @@ in range and at most 128 sectors. Empty in-range I/O is a no-op. Driver errors
 can follow a changed prefix: multi-sector operations are not atomic.
 
 `Mbr` validates the signature, flags, all four primary extents and overlap.
-It selects the first FAT32 type 0x0b/0x0c in table order. `PartitionDevice`
+Runtime mount uses the requested primary slot and checks for FAT32 type 0x0b
+or 0x0c; it does not automatically mount the first FAT partition. `PartitionDevice`
 revalidates even manually constructed extents and translates each request
 without exposing sectors outside the partition. GPT/extended traversal is not
 implemented.

@@ -16,8 +16,8 @@ explicit acceptance criteria.
    - preserve the current ownership transfer into `Thread`, plus atomic
      consume/reclaim and rollback invariants.
 3. **Interrupt API boundaries**
-   - replace ad hoc architecture dispatch wiring with explicit IRQ ownership
-     interfaces while keeping GIC/ESR details in AArch64 code;
+   - keep future device IRQ sources behind the shared AArch64 dispatch path
+     and platform controller interface;
    - add exception-context-aware per-CPU lock-rank tracking before enabling
      runtime lockdep, so an interrupting context does not inherit the
      interrupted context's logical lock stack;
@@ -30,11 +30,9 @@ explicit acceptance criteria.
    - define ASID and TLB-shootdown ownership before migration, shared userspace
      address spaces, or multiple user threads can span CPUs.
 5. **Userspace real-time measurement**
-   - build latency, jitter, and deadline-miss tooling from `CLOCK_MONOTONIC` and
-     absolute `clock_nanosleep` without adding test-only timing syscalls;
    - pursue the user-requested Raspberry Pi 3B+ sleep/wakeup round-trip target
-     below 5000 ns, retaining the
-     [latest reported reference](../wake-profiling.md#recorded-pi-reference-user-reported);
+     below 5000 ns using `rtbench` and the existing
+     [hardware comparisons](../wake-profiling.md#hardware-comparison);
      use submission plus IRQ-to-EL0, excluding intentional timer waiting, and
      require an observed maximum below the target on an agreed hardware run.
      Retain instrumentation mode and exact run conditions with that result.
@@ -62,8 +60,8 @@ explicit acceptance criteria.
 
 ## Storage bootstrap
 
-- Complete dedicated-DATA-partition physical write, fsync, reboot persistence
-  and host-checksum verification for the experimental Pi SDHOST PIO driver.
+- Extend the [Pi DATA reboot readback](../../arch/aarch64/platform/raspberrypi-3b-plus/README.md#physical-data-write-and-reboot-readback)
+  with explicit fsync and independent host-side checksum verification.
 - If boot-medium-relative selectors are added, define an explicit loader/platform
   identity and match it to a probed disk. Do not infer disk identity from RAM
   addresses or silently substitute discovery order. Mount policy now belongs

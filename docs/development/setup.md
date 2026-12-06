@@ -158,4 +158,5 @@ check that the selected package repository/component is enabled.
 Debuggers are optional and are not installed by the setup command. Install
 `gdb` plus an AArch64-capable debugger appropriate to the distribution (for
 example, `gdb-multiarch` on Ubuntu or `aarch64-linux-gnu-gdb` where packaged).
-See [AArch64 debugging](debugging.md) for the debug workflow.
+The `just` command shortcuts are optional and are not installed by setup.
+See [AArch64 debugging](debugging.md) for commands with either debugger.

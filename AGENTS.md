@@ -6,9 +6,9 @@ genrt is an experimental hard real-time operating system. Repository changes
 must preserve determinism, explicit ownership, architecture boundaries, and
 reproducible workflows.
 
-The active target is AArch64 `aarch64-unknown-none-softfloat` on single-core
-QEMU `virt` with GICv2. Other architecture directories are structural only
-unless a task explicitly activates them.
+Both active platforms use AArch64 `aarch64-unknown-none-softfloat`. QEMU
+`virt` with GICv2 (1-4 CPUs) is the automated target; Raspberry Pi 3B+ is the
+experimental four-core hardware target. Other architectures are structural only.
 
 ## Context order
 

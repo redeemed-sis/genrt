@@ -1,6 +1,7 @@
 # Test instructions
 
-- Machine assertions use versioned `GTRT/1` records only. Never match prompts,
+- Guest assertions use versioned `GTRT/1` records only. Host checks can also
+  inspect artifacts, such as a FAT volume after QEMU exits. Never match prompts,
   greetings, boot prose, or arbitrary production filesystem listings.
 - Keep test kernels, supervisors, helpers, markers, fixtures, and provenance
   isolated from production artifacts.

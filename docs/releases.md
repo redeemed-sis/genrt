@@ -4,10 +4,15 @@
 
 Release labels use v-prefixed SemVer, for example `v0.2.0` or
 `v0.3.0-rc.1`. A real tag must point to `HEAD`, be reachable from `main`, and
-be built from a clean worktree. A nonexistent label may still be used locally:
+be built from a clean worktree. The ancestry check uses the local
+`origin/main` ref (or local `main` if absent); it does not fetch. To rehearse
+without creating a tag or publishing anything, use a nonexistent label and a
+fresh output directory:
 
 ```bash
-cargo xtask dist --tag v0.0.0-test.1 --output-dir /tmp/genrt-dist
+out=$(mktemp -d)
+cargo xtask dist --tag v0.0.0-test.1 --output-dir "$out"
+(cd "$out" && sha256sum --check SHA256SUMS)
 ```
 
 `dist` runs the canonical checks and QEMU suites, then builds the production
@@ -16,7 +21,8 @@ with userspace, shell, reboot, and power-off contract initramfs images. Those
 images reuse the same production ELF files later staged into the release image.
 The userspace contract executes the exact `/init` initializer, which reads
 initramfs `/etc/fstab` and execs `/bin/shell`. The default production fstab
-requests the first two disk0 partitions at `/mnt/disk` and `/mnt/disk/DATA`.
+requests disk0 partition 1 read-only at `/mnt/disk` and partition 2 read-write
+at `/mnt/disk/DATA`.
 Mount failures warn on stderr and shell startup continues, including diskless
 QEMU and Pi configurations without a supported storage driver.
 The Raspberry Pi kernel is then built separately, with the exact verified
@@ -36,7 +42,11 @@ and symlink escapes are rejected.
 its protocol case, exact contract install path, argv, and either an expected
 exit code or a terminal restart/power-off outcome. xtask generates supervisor C
 tables from this plan, so contract reporting is not inferred merely from an ELF
-being present in the test image.
+being present in the test image. The exact release binaries for `mkdir`, `rm`,
+and `rmdir` exercise readonly failure cases. Successful FAT directory changes
+and reboot readback are covered by the separate
+[storage contract](storage.md#reproducible-verification), not by a physical
+test of the packaged Pi FIT.
 
 The production initramfs is not driven through a content-specific shell smoke.
 Instead, xtask reopens the newc archive and compares every canonical path,
@@ -84,8 +94,9 @@ target/profile/features, and SHA-256 hashes of every payload file, including
 the launcher, guide, license, and all DTBs. It excludes its own hash;
 `SHA256SUMS` covers the complete archive, including `manifest.json`, plus the
 standalone Pi FIT and its sidecar manifest. All three assets are listed in
-sorted order. The output directory must contain only these release assets
-and `SHA256SUMS`; unrelated entries are rejected, not removed.
+sorted order. Use the output directory exclusively for this build: packaging
+writes the named assets and removes its entire `.staging/` subtree before
+checking the final inventory. Do not point it at a directory with other work.
 One sorted inventory controls manifest coverage and archive membership.
 `run.sh` is archived with mode 0755. Archive ordering and metadata are fixed,
 and serialization of the same staging tree is repeated and compared.
@@ -121,7 +132,9 @@ toolchain and device-tree tools; the dependency installer provides them.
 
 The read-only verification job invokes `cargo xtask dist`; only the dependent
 publication job has contents write permission. Prerelease status comes from the
-SemVer-derived bundle manifest. Runs for the same tag are serialized. A rerun
+SemVer-derived bundle manifest. Runs for the same tag are serialized. On the
+first publication the publisher checks the downloaded CI payload locally,
+uploads it as a new draft and publishes it. A rerun
 repairs a partial draft by uploading only missing assets after verifying every
 existing asset byte-for-byte, then checks the complete inventory and
 `SHA256SUMS` before publishing. Existing conflicting or unexpected assets are

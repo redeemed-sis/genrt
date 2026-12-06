@@ -12,7 +12,7 @@ window, so the mapping base cannot silently substitute for the UART base.
 CPU barriers are not modeled on hosts.
 
 The same command host-compiles the concrete SDHOST protocol with a card/FIFO
-model. Four grouped tests cover initialization and clock division, native
+model. Tests cover initialization, clock division, High Speed negotiation, native
 single/multiblock read/write and sync, bounds/read-only rejection, and bounded
 error cleanup without replay or power cycling. The error group includes late
 read CRC arrival across the pre-command W1C window. Board-DTB checks also

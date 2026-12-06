@@ -414,11 +414,10 @@ these reports; no controlled speedup ratio or worst-case bound is claimed.
 
 ### Earlier measurements
 
-The current narrow follow-up removes trace-only counter reads from timer queue
-maintenance, samples RR time only when a new quantum is needed, removes unused
-architecture timer snapshots, and reuses the current SVC's staged profiler
-owner. It preserves locks, wait identity, and probe layout. No hardware result
-is inferred from its host or QEMU checks. The user subsequently reported
+The build measured here removed trace-only counter reads from timer queue
+maintenance and unused architecture timer snapshots. It sampled RR time only
+when a new quantum was needed and reused the current SVC's staged profiler
+owner without changing locks, wait identity or probe layout. The user reported
 10000 complete idle cycles, no early/lost/incomplete cycles, no overruns,
 and `result=3000000` for the same CPU3 command below. Release latency averaged
 6075 ns with a 12344 ns maximum; TET averaged 1134 ns with a 1198 ns maximum.

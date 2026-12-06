@@ -21,7 +21,8 @@ Supported host platforms, package lists, and manual setup are documented in
 initramfs verification, AArch64 linking, and the `.boot.text` post-link
 invariant. It applies the production marker policy to both the kernel ELF and
 the production initramfs; test image builders use a separate test-only entry
-point. `ci` is the canonical local and hosted merge gate.
+point. `ci` adds the default QEMU suite; the kernel's Rust host tests are a
+separate command (`cargo test -p kernel --lib --locked`), not part of `check`.
 
 Cases can be listed or selected explicitly:
 
@@ -31,6 +32,9 @@ cargo xtask test-aarch64 --case kernel-contract
 cargo xtask test-aarch64 --case shell-contract --timeout-secs 30
 cargo xtask test-aarch64 --case smp-boot
 ```
+
+`--list` also shows `wake-profile-contract`. That diagnostic case is opt-in;
+listing it does not mean an ordinary CI or release run used instrumentation.
 
 ## Test layers
 
@@ -74,8 +78,9 @@ It also runs the exact production shell with an FD-backed command file,
 checks stdout truncate/append and readback through production utilities, and
 checks redirected printf output. Literal Tabs also complete a mounted FAT path
 for redirection and a file argument; their exact output files are verified.
-The supervisor syncs the resulting files;
-the verify-only second boot and host extraction check their retained contents.
+The supervisor syncs the resulting files and the second boot reads them
+without reissuing the shell script. The guest checks the redirected printf
+prefix and suffix; the host checks the full bytes of four other text files.
 The runner powers off and reaps QEMU, extracts/checks the persistent payload
 with mtools, checks both FAT partitions, then boots the same disk with a
 verify-only phase. Both configurations reside in initramfs `/etc/fstab`, not
@@ -213,8 +218,9 @@ specific executable invocation that produced it.
 
 Production boot logs and release initramfs contents are not test APIs. Reaching
 the userspace supervisor proves the boot, scheduler, initramfs, ELF, EL0, and
-syscall path. A failure before that boundary is reported as protocol timeout,
-with the complete serial log retained for diagnosis.
+syscall path. A guest that remains silent until the deadline times out; early
+QEMU exit or serial closure fails without waiting for that deadline. Inspect
+the case log to distinguish these outcomes.
 
 ## FAT32 mutation validation
 
@@ -315,11 +321,12 @@ comparison with U-Boot, and unchanged boot-partition/MBR CRCs after reset.
 The final kernel also completed a 10000-step CPU3 rtbench control at 15000 ns
 without overruns. This is not a latency bound under concurrent SD traffic.
 
-Host tests cover native single/multiblock I/O, sync, bounds and bounded failures,
-including a delayed read-CRC race. Physical DATA-partition writes, fsync, fault
-recovery, persistence and host-side DATA checksum comparison remain unverified;
-the available card had no dedicated DATA partition. QEMU tests do not certify
-the Pi controller or card durability.
+The [DATA write run](../arch/aarch64/platform/raspberrypi-3b-plus/README.md#physical-data-write-and-reboot-readback)
+also verified a redirected file in the guest after reboot. It did not test
+explicit fsync, host-side DATA checksums, write faults or power loss.
+Host tests cover native single/multiblock I/O, sync and bounded failures,
+including delayed read CRC errors. QEMU persistence tests exercise virtio,
+not the Pi controller.
 
 ## Sleep/wakeup phase profiling
 
@@ -346,10 +353,9 @@ and `ABORT`. Sequence numbers are validated independently per producer. Only
 the configured supervisor may emit `READY`, `TERMINAL`, and the single terminal
 `DONE PASS`.
 Malformed records, sequence gaps, unknown versions, `FAIL`, and `ABORT` fail a
-case immediately. Case records follow `unseen -> CASE_START -> PASS`; duplicate
-or reordered records fail unless a future DSL action explicitly declares an
-unordered concurrent group. All ordinary UART lines are ignored by protocol
-evaluation.
+case immediately. A case must start before its `PASS` or `TERMINAL` record;
+duplicate or out-of-order transitions fail. Ordinary UART lines are ignored
+by protocol evaluation.
 
 TOML steps send input, expect structured records, or issue a nonce challenge.
 Every case automatically waits for supervisor `READY` before its steps.

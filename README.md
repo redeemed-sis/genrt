@@ -30,10 +30,11 @@ a production-ready or latency-certified operating system.
   threads, sleep, mailbox IPC, and targeted cross-CPU wakeup notifications.
 - Process-owned TTBR0 address spaces, static AArch64 ELF loading, lower-EL fault
   isolation, and eager-copy `fork`/`execve`/`waitpid`.
-- Mount-aware VFS with a readonly CPIO root, bounded per-process FD tables,
-  shared open descriptions, userspace-configured [FAT32 mounts](docs/storage.md), and UART stdin.
-- Freestanding C shell with stdout redirection and product programs declared by
-  `user/c/programs.toml`.
+- Readonly CPIO root and optional [FAT32 storage](docs/storage.md) on QEMU
+  virtio or Pi microSD. Programs can run from either filesystem; writable
+  mounts support file creation, `mkdir`, `rm`, and `rmdir`.
+- Freestanding C shell with UART input, line editing, tab completion and stdout
+  redirection. The [program manifest](user/c/programs.toml) lists the shipped tools.
 - POSIX-like monotonic clock observation and relative/absolute sleep APIs,
   including `/bin/sleep`.
 - Linux-shaped system restart and power off through architecture-owned backends.
@@ -57,15 +58,13 @@ cargo xtask run-aarch64
 
 The default image boots the production kernel and initramfs shell. QEMU uses
 the terminal as PL011 UART input; enter `ls`, `pwd`, `cat /etc/banner`,
-`echo hello`, `sleep 1`, `taskset 0 echo hello`, or `exit`. The terminal commands
-`reboot` resets the virtual machine and boots genrt again; `poweroff` exits
-QEMU through PSCI system control. Use `Ctrl-c` to stop QEMU.
+`echo hello`, `sleep 1`, or `taskset 0 echo hello`. With no disk attached,
+`/init` warns about the two configured mounts and still starts the shell.
+`reboot` restarts the virtual machine; `poweroff` exits QEMU.
 
 ![Representative genrt shell session](docs/assets/genrt-shell.svg)
 
-The image shows the current production shell after boot; the preceding kernel
-diagnostic log is cropped. Commands and output are derived from the production
-userspace and initramfs shipped by this repository.
+Illustrative session; run `ls /bin` for the full program list in your image.
 
 For the full local verification gate, run separately:
 
@@ -76,15 +75,8 @@ cargo xtask ci
 See [host dependency setup](docs/development/setup.md) for supported platforms,
 manual installation, non-interactive use, and Rust migration guidance.
 
-Useful debugging commands:
-
-```bash
-just debug-aarch64
-just gdb-aarch64
-```
-
 See [AArch64 debugging](docs/development/debugging.md) for the two-terminal GDB
-workflow and artifact locations.
+workflow and optional `just` shortcuts.
 
 ## Hardware bootstrap
 
@@ -121,7 +113,8 @@ artifacts, and case authoring live in [docs/testing.md](docs/testing.md).
 ## Releases
 
 ```bash
-cargo xtask dist --tag v0.0.0-local.1 --output-dir /tmp/genrt-dist
+out=$(mktemp -d)
+cargo xtask dist --tag v0.0.0-local.1 --output-dir "$out"
 ```
 
 The release gate tests exact production executables in controlled contract
@@ -133,7 +126,7 @@ and [docs/releases.md](docs/releases.md).
 
 | Path | Responsibility |
 | --- | --- |
-| `arch/aarch64/` | AArch64 boot, MMU, exceptions, IRQ, timer, GIC, and UART |
+| `arch/aarch64/` | Boot, MMU, exceptions, timers, and QEMU/Pi platform drivers |
 | `kernel/` | Architecture-neutral kernel policy and mechanisms |
 | `crates/bootinfo/` | Early boot handoff types |
 | `user/` | Freestanding programs, shared support library, and initramfs data |
@@ -169,7 +162,8 @@ and [docs/releases.md](docs/releases.md).
 - No ASIDs, copy-on-write, demand paging, signals, or recoverable usercopy
   faults.
 - One main user thread per process and a deliberately small process-control ABI.
-- Production root remains readonly; FAT32 uses QEMU virtio or experimental Pi SDHOST. Partition 1 defaults to read-only.
+- The default initramfs requests disk0 partition 1 read-only at `/mnt/disk`
+  and partition 2 read-write at `/mnt/disk/DATA`. No dynamic unmount or devfs.
 - Raw UART stdin rather than a terminal/TTY subsystem.
 - Fixed bootstrap heap and limited kernel VM mapping granularity.
 - x86_64 and RISC-V ports are structural placeholders, not active targets.
@@ -189,11 +183,5 @@ in [AGENTS.md](AGENTS.md) and the nearest nested instructions. Commits follow
 [Conventional Commits](.agents/standards/commits.md); new or changed public and
 crate-visible Rust APIs follow the [rustdoc standard](.agents/standards/rustdoc.md).
 
-Looking for a first task? The repository has several scoped issues suitable for
-new contributors:
-
-- [Validate the Quick Start on your Linux distribution](https://github.com/redeemed-sis/genrt/issues/11)
-- [Add the `wc` userspace utility](https://github.com/redeemed-sis/genrt/issues/12)
-- [Add the `uname` syscall and userspace utility](https://github.com/redeemed-sis/genrt/issues/13)
-
+Looking for a first task? Browse the [open issues](https://github.com/redeemed-sis/genrt/issues).
 Questions and draft pull requests are welcome.

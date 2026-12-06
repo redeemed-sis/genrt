@@ -48,8 +48,8 @@ The supported six-field format is:
 
 ```fstab
 # source          mountpoint       type   options   dump pass
-/dev/disk0p1      /mnt/disk        vfat   defaults  0    0
-/dev/disk0p2      /mnt/disk/DATA   fat32  ro        0    0
+/dev/disk0p1      /mnt/disk        vfat   ro        0    0
+/dev/disk0p2      /mnt/disk/DATA   vfat   rw        0    0
 ```
 
 `disk0` is the first successfully probed block device in firmware discovery
@@ -126,9 +126,10 @@ Normal failures remove the unpublished work; abrupt termination can leave a
 limited to 60 seconds with a further two-second forced-termination grace period.
 
 Without `--layout`, the filesystem is empty: no kernel, initramfs, bootloader,
-fstab, or test files are installed. QEMU loads the kernel separately; without
-an explicit initramfs fstab genrt leaves it unmounted. This is a data image,
-not bootable Pi media.
+fstab, or test files are installed. QEMU loads the kernel separately. The
+stock initramfs mounts this single partition read-only and warns about the
+missing second partition; the custom fstab above mounts it read-write instead.
+This is a data image, not bootable Pi media.
 Large FAT volumes retain larger caches in genrt; successful formatting alone
 does not establish that an arbitrary size fits the configured kernel heap.
 
@@ -153,9 +154,9 @@ The repository includes a ready-to-run [disk.toml](../examples/storage/disk.toml
 under `examples/storage/`. From the repository root:
 
 ```bash
-cargo xtask disk-create --output target/data.raw --size-mib 256 \
+cargo xtask disk-create --output target/storage-example.raw --size-mib 256 \
   --layout examples/storage/disk.toml
-cargo xtask run-aarch64 --cpus 4 --disk target/data.raw \
+cargo xtask run-aarch64 --cpus 4 --disk target/storage-example.raw \
   --initramfs-root examples/storage/initramfs
 ```
 
@@ -164,7 +165,7 @@ The example initramfs supplies `/etc/fstab`; its first partition mounts at
 read-write at `/mnt/disk/DATA`. In the guest, `cat /mnt/disk/DATA/hello.txt` reads
 the sample file. A `.gitkeep` retains the first partition's mountpoint directory
 in Git; that directory is covered by the second mount. Use a new output path
-if `target/data.raw` already exists.
+if `target/storage-example.raw` already exists.
 
 Use `--layout <disk.toml>` to declare up to four primary FAT32 partitions and
 optional source directories. The supplied example has this structure:
@@ -237,6 +238,8 @@ that file before attaching it read-write:
 
 ```bash
 cargo xtask run-aarch64 --cpus 4 --disk /absolute/path/disk.raw
+# For a standalone command preview, prepare both the initramfs and kernel/DTB:
+cargo xtask build-initramfs
 cargo xtask build-aarch64 --cpus 4 --disk /absolute/path/disk.raw
 cargo xtask qemu-cmd --arch aarch64 --cpus 4 --disk /absolute/path/disk.raw
 ```
@@ -251,12 +254,12 @@ run/debug/release composition remains diskless. The standalone release launcher
 does not attach disks.
 
 The shell can inspect mounted files with `ls` and `cat`, and redirect external
-commands' stdout:
+commands' stdout. This example assumes the default DATA mount succeeded:
 
 ```text
-echo first > /mnt/disk/output.txt
-echo second >> /mnt/disk/output.txt
-cat /mnt/disk/output.txt
+echo first > /mnt/disk/DATA/output.txt
+echo second >> /mnt/disk/DATA/output.txt
+cat /mnt/disk/DATA/output.txt
 ```
 
 The child opens with create/truncate or create/append and duplicates the file
@@ -305,13 +308,15 @@ truncate/append coherence, fork-shared offsets and concurrent append. A
 controlled command file is installed as the production shell's stdin through
 dup2. The shell redirects production echo/cat writes and rtbench printf output;
 guest assertions inspect file bytes rather than UART prompts. The supervisor
-explicitly fsyncs these files before poweroff. A verify-only restart reads them
-without rerunning the script, and host extraction checks the exact text output
-after both boots.
+explicitly fsyncs these files before poweroff. The second boot reads them
+without rerunning the script, but still exercises other writable operations.
+The guest checks the start and end of `PRINTF.TXT`; the host compares the
+complete contents of four other redirected files after each boot.
 
 The first QEMU process uses an explicit initramfs `/etc/fstab`, writes
 65573 deterministic bytes to `PERSIST.BIN`, fsyncs and powers off. After reaping
-it, xtask extracts the file with `mcopy`, compares all bytes and SHA-256, and runs
+it, xtask extracts the file with `mcopy`, compares its bytes with the expected
+sequence, records its SHA-256, and runs
 `fsck.fat -n` on copies of both partitions. A second QEMU process boots the same
 raw image with a distinct verify-only initramfs configuration; it must read
 the existing payload and mount the

@@ -3,11 +3,12 @@
 This document is a concise factual snapshot of genrt. Source code, tests, and
 accepted ADRs remain authoritative when details differ.
 
-## Active target
+## Active platforms
 
 - Architecture: AArch64.
 - Rust target: `aarch64-unknown-none-softfloat`.
-- Machine: QEMU `virt` with GICv2.
+- Automated: QEMU `virt` with GICv2, one CPU by default and up to four.
+- Hardware: experimental Raspberry Pi 3B+ (four cores, BCM2837 interrupts).
 - Execution model: CPU0-owned global initialization and device IRQs plus
   bounded high-half bring-up of every registered CPU into an active scheduler
   context. Independent userspace processes may have any online CPU as owner.
@@ -15,11 +16,9 @@ accepted ADRs remain authoritative when details differ.
 
 ## Hardware bring-up
 
-- Hardware bring-up also targets Raspberry Pi 3B+ through installed 64-bit
-  U-Boot. The operator reports rebuilding U-Boot with FIT support after the
-  previous loader rejected an intact FIT. The primary documented procedure
-  now uploads `target/raspberrypi-3b-plus/genrt-raspberrypi-3b-plus.itb` at
-  `0x01000000` and uses `bootm`; the linked kernel base is `0x02000000`.
+- A 64-bit FIT-capable U-Boot loads the Pi image from UART or the microSD
+  boot partition at `0x01000000` and uses `bootm`; the linked kernel base
+  is `0x02000000`.
   `cargo xtask build-raspberrypi-3b-plus` includes production initramfs in
   the FIT. Reported RAM ends at 0x3b400000, with upper U-Boot reservations
   starting at 0x39f39000.
@@ -48,7 +47,7 @@ accepted ADRs remain authoritative when details differ.
   Mock-MMIO tests cover both UARTs, per-CPU IRQ/mailbox routing and PM writes.
   BCM2837 emulation reached /init, ran taskset on CPU2/3, slept and powered off.
   The operator also supplied physical CPU1/CPU3 userspace benchmark results;
-  repeated cold boots and firmware reset/halt still require operator checks.
+  physical cold boot, reset and halt are not automated release checks.
   See [Pi procedure](../arch/aarch64/platform/raspberrypi-3b-plus/README.md) and
   [ADR-0051](decisions/ADR-0051-raspberrypi-runtime-spin-table-and-power.md).
 
@@ -56,8 +55,8 @@ accepted ADRs remain authoritative when details differ.
 
 - A low-linked `.boot.*` trampoline parses the QEMU-provided DTB, constructs
   bootstrap translation tables, enables the MMU, and enters high-linked Rust.
-- The runtime DTB supplies the enabled CPU count, hardware affinity targets,
-  and PSCI HVC CPU_ON metadata. CPU0 starts secondaries sequentially only after
+- On QEMU the runtime DTB supplies the enabled CPU count, hardware affinity
+  targets, and PSCI HVC CPU_ON metadata. CPU0 starts secondaries sequentially only after
   runtime TTBR1 is active and publishes that root with Release ordering.
 - Four fixed linker-owned 32 KiB bootstrap-stack slots bound the current QEMU
   topology. Every secondary enters low `secondary_start` through PSCI, enables
@@ -226,8 +225,8 @@ accepted ADRs remain authoritative when details differ.
   saved-frame entry. Runtime scheduler entry points resolve the
   executing CPU once and bind a `CpuScheduler` view for the complete local operation; affinity,
   home-CPU wakeup, bootstrap, and validation retain explicit target selection.
-- Production bootstrap starts only the permanent idle thread and one kernel init
-  thread; the latter launches and joins userspace `/init`.
+- Production bootstrap provides one idle thread per online CPU and one kernel
+  init thread on CPU0; the latter launches and joins userspace `/init`.
 - Context switching replaces the saved trap frame selected for IRQ or syscall
   return rather than using a normal function-call switch.
 - Architecture entry owns each live exception frame through one non-null,
@@ -381,12 +380,12 @@ accepted ADRs remain authoritative when details differ.
 - Lower-EL faults terminate the attributed user process and remain joinable;
   current-EL kernel faults stay fatal.
 - The syscall ABI supports `open`, `read`, `write`, `close`, `dup`, `dup2`,
-  `fsync`, `getdents64`,
+  `fsync`, `getdents64`, `mount`, `mkdir`, `unlink`, `rmdir`,
   `chdir`, `getcwd`, `fork`, `execve`, `waitpid`, `sched_setforkaffinity`,
   `sched_getaffinity`, `clock_gettime`, `clock_getres`, `clock_nanosleep`,
   Linux-shaped `reboot`, and `exit` with negative errno returns. Restart and
-  power off cross an allocation-free generic power
-  boundary into AArch64 PSCI and are terminal on success; all processes may
+  power off use PSCI on QEMU and the watchdog/firmware backend on Pi. Both
+  are terminal on success and allocate nothing; all processes may
   currently request them because credentials are not implemented.
 
 ## Filesystem and console
@@ -418,9 +417,9 @@ accepted ADRs remain authoritative when details differ.
   unanswered submissions. The common FAT/VFS has no Pi-specific branches.
   Physical read-only tests on SE16G SDHC detected 30244864 sectors and matched
   U-Boot's CRC32 for the complete 3023104-byte start.elf. Boot-partition and MBR
-  CRCs remained unchanged after reset. DATA writes/fsync/persistence and physical
-  fault recovery remain unverified because that card has only a boot partition.
-  See the [hardware record](../arch/aarch64/platform/raspberrypi-3b-plus/README.md#physical-read-only-verification).
+  CRCs remained unchanged after reset. A [separate DATA test](../arch/aarch64/platform/raspberrypi-3b-plus/README.md#physical-data-write-and-reboot-readback)
+  verified a 5000-row file in the guest after reboot, not explicit fsync,
+  host-side checksum agreement or physical fault recovery.
   Loader-provided boot-medium selection is not implemented. See the
   [storage bootstrap backlog](../docs/roadmap/hardening.md#storage-bootstrap).
   `--disk` shares attachments with DTB generation;
@@ -534,8 +533,9 @@ accepted ADRs remain authoritative when details differ.
 - `cargo xtask check` is the host/build gate.
 - `cargo xtask test-aarch64` runs declarative QEMU contracts.
 - `cargo xtask ci` is the canonical merge gate.
-- Machine assertions use the test-only `GTRT/1` protocol; human UART logs are
-  diagnostic only.
+- Guest assertions use the test-only `GTRT/1` protocol; terminal cases also
+  check the QEMU lifecycle and the storage case inspects the disk on the host.
+  Human UART logs are diagnostic only.
 - Test markers, protocol code, and test provenance are rejected from production
   kernel and initramfs artifacts.
 - Release packaging dynamically tests exact production executables in
@@ -556,8 +556,8 @@ accepted ADRs remain authoritative when details differ.
 ## Current boundaries
 
 - Secondary CPUs execute permanent idle, explicitly pinned kernel threads, and
-  independently owned user processes. They acknowledge/EOI local timer and
-  targeted scheduler SGI interrupts; device SPIs remain CPU0-owned.
+  independently owned user processes. They handle their local timer and
+  targeted scheduler notifications; device IRQs remain CPU0-owned.
 - There is no migration, CPU hotplug, remote timer insertion, shared userspace
   address space, ASID support, or userspace TLB shootdown. Shared runtime owners
   are cross-CPU locked and remote-ready publication uses targeted scheduler

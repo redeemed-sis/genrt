@@ -73,7 +73,7 @@ the C wrapper translates success to `buf` and any negative errno to `NULL`.
 
 The initial process cwd is `/`. Forked children inherit the parent's stable cwd
 directory identity, and successful `execve` preserves it. Relative `open`,
-`chdir`, and `execve` paths are canonicalized against cwd. The pathname ABI is
+`chdir`, and `execve` paths are resolved component by component from cwd. The pathname ABI is
 bounded by `GENRT_PATH_MAX = 4096` bytes excluding NUL.
 
 ## File synchronization and transfer lengths

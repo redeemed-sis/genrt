@@ -43,12 +43,12 @@ warning to stderr and does not skip later entries or shell startup, even if all
 mounts fail. Malformed or unreadable configuration still stops initialization;
 no fallback disk is selected. See [storage](../docs/storage.md#boot-mount-configuration).
 
-External commands support stdout redirection:
+External commands support stdout redirection. With the default DATA mount:
 
 ```text
-echo first > /mnt/disk/output.txt
-echo second >> /mnt/disk/output.txt
-cat /mnt/disk/output.txt
+echo first > /mnt/disk/DATA/output.txt
+echo second >> /mnt/disk/DATA/output.txt
+cat /mnt/disk/DATA/output.txt
 ```
 
 `>` creates or truncates; `>>` creates or appends. The child opens the target
@@ -209,8 +209,8 @@ per-program library configuration.
 `user/initramfs/` contains product data files. `xtask` stages registered ELF
 programs and this data into a deterministic readonly `newc` archive. `/init` is
 the system initializer by default; the shell resides at `/bin/shell`.
-`user/initramfs/etc/fstab` requests read-write vfat mounts of `/dev/disk0p1`
-at `/mnt/disk` and `/dev/disk0p2` at `/mnt/disk/DATA`. Diskless boot continues
+`user/initramfs/etc/fstab` requests `/dev/disk0p1` read-only at `/mnt/disk`
+and `/dev/disk0p2` read-write at `/mnt/disk/DATA`. Diskless boot continues
 with warnings; use an empty or comments-only fstab to omit these attempts.
 The kernel parses the archive and loads ELF segments; QEMU
 does not set the userspace PC.
@@ -223,11 +223,12 @@ does not set the userspace PC.
   0, 1, and 2, can be closed, reused, and replaced. Open/dup use the lowest free
   number; duplication shares the underlying VFS position or I/O endpoint.
 - Pathnames, argv/envp, I/O, and directory buffers are bounded.
-- `fork` eagerly copies process memory; `execve` replaces it from ramfs.
+- `fork` eagerly copies process memory. `execve` captures a static AArch64 ELF
+  from a regular VFS file (including FAT32) before replacing the process image.
 - Forked descriptors share open file descriptions and positions; independent
   opens have independent positions. Exec preserves descriptors and mount-aware
   cwd. The production VFS root remains readonly.
-- An optional QEMU FAT32 mount supports ordinary writable file I/O and
+- Writable FAT32 mounts on QEMU and Pi support ordinary file I/O and
   `fsync(fd)` through `syscall.h`. File requests are not capped at 1024 bytes;
   short results still require the usual retry loop. See [storage](../docs/storage.md).
 - `<sys/mount.h>` exposes the Linux-shaped genrt subset: partition selectors,

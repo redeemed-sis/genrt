@@ -2,7 +2,8 @@
 
 Experimental BCM2837B0 runtime through an installed **64-bit U-Boot with FIT
 support**. The same kernel entry, scheduler, filesystem and userspace used on
-QEMU are linked here, with Pi-specific IRQ, UART, CPU-release and power backends.
+QEMU are linked here, with Pi-specific IRQ, UART, CPU-release, power and
+microSD backends.
 
 The runtime has reached the shell on QEMU's BCM2837 model, including
 secondary CPU commands. The user also supplied physical-Pi rtbench results
@@ -101,7 +102,9 @@ Some distributions name the sender `sz`.
 4. Run `bootm 01000000`.
 
 The default FIT configuration supplies kernel, DTB and ramdisk in one upload.
-This path leaves the microSD contents and saved U-Boot environment untouched.
+The UART transfer itself writes only RAM; it does not change the microSD or
+saved U-Boot environment. Once genrt starts, the initramfs mount policy
+applies regardless of how the FIT was loaded.
 
 ## Boot from microSD
 
@@ -113,7 +116,9 @@ The FIT is not a raw disk image and must not be written over the card with `dd`.
 ### Prepare the boot partition
 
 For a blank card, create an MBR partition table and a first FAT32 partition
-using a partitioning tool. This erases existing data: identify the card by size
+using a partitioning tool. A FAT32 MBR type alone does not format the volume;
+the filesystem itself must be FAT32 for genrt to mount it. Partitioning or
+formatting can erase existing data: identify the card by size
 and device name before formatting. An existing working FAT boot partition can
 be reused; back up its contents before replacing firmware or configuration.
 
@@ -298,7 +303,9 @@ data partition at `/mnt/disk`, leaving the boot partition unmounted:
 ```
 
 Back up the card and prepare DATA explicitly on a host before write testing.
-Regular FAT files can also supply static ELF images through ordinary VFS I/O:
+With the default two-partition layout, a regular file on DATA can supply a
+static ELF image through ordinary VFS I/O (use `/mnt/disk/sleep-copy` instead
+with the DATA-only fstab above):
 
 ```text
 cat /bin/sleep > /mnt/disk/DATA/sleep-copy
@@ -347,9 +354,20 @@ non-profiled functional control had no simultaneous SD traffic; it is not a
 worst-case or under-I/O latency bound.
 
 Full UART/build evidence is retained locally under `target/hardware/issue25/`.
-This card had no DATA partition: physical writes, fsync, write-error recovery,
-reboot persistence and checksum comparison with host-side DATA reads remain
-**unverified**. Host model tests and QEMU contracts do not replace those checks.
+This run covered reads from the boot partition only.
+
+### Physical DATA write and reboot readback
+
+On a physical Pi 3B+, `taskset 3 rtbench -p 7000 -n 5000 -o 300 -v`
+redirected to a fresh DATA file took 61.216 s with one write per STEP
+and 6.040 s with 4 KiB batches at Default Speed. With the same batching and
+confirmed High Speed (`bus_clock_max=50000000 Hz`, CORE fixed at 400 MHz),
+one run took 5.943 s. Guest readback verified all 5000 numbered rows and the
+summary result of 1500000 before and after a reboot into the RAM-loaded FIT.
+Without `-v` or redirection, the command returned in 0.074 s in all three
+runs. These times are from UART command submission to the shell prompt, not
+SD bandwidth or scheduler latency. This verifies that file across a controlled
+reboot, not explicit fsync, host checksum agreement, or power-loss recovery.
 
 ### Configure automatic boot
 
@@ -421,15 +439,8 @@ taskset 3 rtbench -p 15000 -n 1000 -o 30 -v
 ```
 
 The `-v` flag enables per-STEP output; omit it for summary-only runs.
-On a physical Pi 3B+, `taskset 3 rtbench -p 7000 -n 5000 -o 300 -v`
-redirected to a fresh DATA file took 61.216 s with one write per STEP
-and 6.040 s with 4 KiB batches at Default Speed. With the same batching and
-confirmed High Speed (`bus_clock_max=50000000 Hz`, CORE fixed at 400 MHz),
-one run took 5.943 s. Readback verified all 5000 numbered rows and the summary
-result of 1500000, both before and after a reboot into the final RAM-loaded
-FIT. Without `-v` or redirection, the command returned in 0.074 s in all three
-runs. These are host wall times from UART command submission to shell prompt,
-not SD bandwidth, release latency, or fsync latency.
+For timings that include writing verbose output to microSD, see the separate
+[DATA write and readback measurement](#physical-data-write-and-reboot-readback).
 Retain the full STEP output and SUMMARY with the FIT identity and firmware
 setup. See the [latest hardware results](../../../../docs/testing.md#raspberry-pi-hardware-result-user-reported).
 QEMU checks functionality; it does not establish physical-board timing bounds.

@@ -110,8 +110,8 @@ Changes that invalidate one require architecture review and an ADR.
 
 ## Scheduling and lifecycle
 
-- CPU0 is the sole global-init and device-SPI owner. Registered secondary CPUs
-  execute bounded boot, local timer/SGI IRQ, permanent idle, pinned kernel
+- CPU0 owns global initialization and device IRQ routing. Registered secondary CPUs
+  execute bounded boot, local timer and scheduler IPIs, permanent idle, pinned kernel
   threads, and independently owned userspace processes; local IRQ exclusion is
   never an SMP lock.
 - Logical `CpuId` is the only generic-kernel CPU identity. AArch64-normalized
@@ -131,9 +131,9 @@ Changes that invalidate one require architecture review and an ADR.
   bootstrap stack. CPU0 waits for each exact registered context to become
   scheduler-online. A failed, duplicate, unexpected, or unready secondary
   terminates boot rather than being omitted.
-- CPU0 alone owns shared GIC distributor initialization and device SPI routing.
-  Every CPU owns its VBAR, banked GICC/SGI/PPI state, physical timer registers,
-  and generic deadline queue. Local IRQ cannot be unmasked until logical
+- On QEMU, CPU0 alone initializes the shared GIC distributor and routes device
+  SPIs; on Pi it routes the peripheral cascade. Every CPU owns its VBAR, local
+  interrupt interface, physical timer and generic deadline queue. Local IRQ cannot be unmasked until logical
   identity and every CPU-local IRQ dependency are published.
 - Generic `CpuId` values are never interpreted as GIC target bits. AArch64
   derives one unique target bit from each executing CPU interface's banked
@@ -144,7 +144,8 @@ Changes that invalidate one require architecture review and an ADR.
   owners. Local interrupt setup and DAIF policy remain architecture-owned;
   the single generic secondary entry requires completed local setup. A
   secondary timer IRQ resolves the executing logical CPU, touches only that
-  CPU's GICC/timer/queue state, completes EOI, and may perform a local handoff.
+  CPU's local interrupt/timer/queue state, completes the platform interrupt,
+  and may perform a local handoff.
 - Every CPU scheduler context owns its current thread, idle thread, ready queue,
   and initialized/online state. CPU-local preemption state is separate fixed
   storage so acquiring a shared `SpinLock` never needs the scheduler lock. A thread's
@@ -351,9 +352,10 @@ Changes that invalidate one require architecture review and an ADR.
   verification rejects diagnostic kernels as well as test kernels.
 - `GTRT/1`, test artifact markers, supervisors, and fixture provenance are
   test-only and must not appear in production artifacts.
-- QEMU pass/fail comes only from bounded machine protocol records, never prompt
-  text, boot prose, or a hard-coded production directory listing.
-- QEMU children are bounded by deadlines and are always terminated and reaped.
+- QEMU guest assertions use bounded machine protocol records, never prompt
+  text, boot prose, or production directory listings. Terminal contracts also
+  verify the QEMU lifecycle; storage contracts verify host-visible disk state.
+- Contract QEMU processes are bounded by deadlines and reaped on exit or failure.
 - The QEMU release kernel and all released userspace executables are the exact
   artifacts exercised by their contracts; packaging does not rebuild them.
   Pi uses a separately built, structurally verified platform kernel and the

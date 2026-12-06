@@ -1,16 +1,19 @@
 # AArch64 architecture
 
-This is the active genrt architecture: `aarch64-unknown-none-softfloat` on QEMU
-`virt,gic-version=2`. CPU0 owns global initialization; DTB-described secondary
+Both platforms use `aarch64-unknown-none-softfloat`. On the automated QEMU
+`virt,gic-version=2` target, CPU0 owns global initialization; DTB-described secondary
 CPUs start through PSCI and enter generic scheduler-owned idle contexts after
 high-half registration.
 
 The [Raspberry Pi 3B+ bootstrap](platform/raspberrypi-3b-plus/README.md)
-now enters an experimental runtime through 64-bit U-Boot at `0x02000000`.
+enters the shared runtime through 64-bit U-Boot at `0x02000000`.
 One CRC32 FIT contains kernel, board DTB and production initramfs. The shared
 entry handles EL2-to-EL1 and four spin-table CPUs. BCM2837 local timers and
 mailboxes support scheduling/IPIs; CPU0 owns UART RX. Reset/halt uses the Pi
-watchdog/firmware convention, not PSCI. Physical runtime validation is pending.
+watchdog/firmware convention, not PSCI. Physical-board evidence covers
+[periodic workloads](../../docs/testing.md#raspberry-pi-hardware-result-user-reported)
+and [microSD I/O](platform/raspberrypi-3b-plus/README.md#runtime-microsd-access);
+neither is a per-release hardware gate.
 
 UART implementations live in `src/platform/uart/`: shared PL011 register
 operations are in `pl011.rs`; QEMU initializes the device, while `bcm2837.rs`
@@ -37,7 +40,7 @@ Concrete block controllers live in `src/platform/block/`; `virtio_block`
 owns modern virtio identification, transport, fixed split queue and DMA backing,
 without parsing firmware or installing mappings. Bootstrap's ordinary-thread
 initialization hook stages discovered block owners in firmware order for the
-generic MBR/FAT and boot mount-policy layers.
+generic disk registry. Userspace `/init`, not the probe, selects mounts.
 It never installs a storage IRQ handler; completion polling is deadline-bounded
 with IRQs enabled. Pi binds a separate SDHOST PIO owner after validating DTB
 resources, firmware clock bounds and GPIO48-53 ALT0. See
@@ -220,7 +223,7 @@ Timer arm, disarm, and IRQ paths do not maintain shadow register snapshots.
 Initialization readback, past-deadline clamping, programming barriers, and
 optional wake-profile probes remain in place.
 
-Cross-CPU runnable publication uses SGI 1 as a scheduler-only notification.
+On QEMU, cross-CPU runnable publication uses SGI 1 as a scheduler-only notification.
 The architecture translates the logical destination through its immutable GIC
 target binding, orders published scheduler state before `GICD_SGIR`, and sends
 to exactly one interface. IRQ entry acknowledges the full IAR, lets the generic

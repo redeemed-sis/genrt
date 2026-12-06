@@ -63,9 +63,9 @@ model and checks initialization, native multiblock directions, synchronization,
 range rejection and bounded failure without replay. DTB resource checks use the
 same board description packaged in the FIT. These do not establish physical
 electrical behavior or durability. See the
-[Pi procedure](../../../../platform/raspberrypi-3b-plus/README.md) and
-[storage guide](../../../../../../docs/storage.md) for hardware evidence and
-the dedicated-DATA-partition write gate.
+[physical DATA write and reboot readback](../../../../platform/raspberrypi-3b-plus/README.md#physical-data-write-and-reboot-readback)
+for the measured result and its limits, and the
+[storage guide](../../../../../../docs/storage.md) for mount and fsync semantics.
 
 Register/protocol references: [upstream SDHOST driver](https://github.com/torvalds/linux/blob/master/drivers/mmc/host/bcm2835.c),
 [firmware property interface](https://github.com/raspberrypi/firmware/wiki/Mailbox-property-interface),

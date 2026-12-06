@@ -142,8 +142,9 @@ pass `--initramfs-root examples/storage/initramfs` to run with the example
 `/etc/fstab`. It is not generated implicitly. `--label` and `--layout` are mutually exclusive.
 See the [multi-partition example](../../docs/storage.md#multiple-partitions-and-initial-files).
 
-Child ownership includes bounded deadlines, concurrent UART/stderr draining,
-termination, wait, and complete-log validation. See
+Contract runs enforce deadlines, drain UART/stderr concurrently and reap the
+child before validating its logs. Interactive run/debug instead attach to the
+terminal and wait for QEMU to exit. See
 [`tests/qemu/README.md`](../../tests/qemu/README.md).
 
 ## Determinism and trust boundaries

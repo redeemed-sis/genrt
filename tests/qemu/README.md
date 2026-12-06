@@ -61,12 +61,12 @@ remain uninstrumented and reject diagnostic kernel markers.
   Two separate QEMU processes reuse the same
   two-partition image. Configuration is staged as initramfs `/etc/fstab` and
   applied by the exact production initializer. It checks runtime mount errors,
-  concurrent publication and retained cwd/FDs. The host
-  also verifies production-shell stdout redirection to files through write and
-  printf, with explicit guest fsync and verify-only readback after restart. It
-  uses distinct initramfs configuration for the verify-only restart, which checks a readonly nested
-  mount and cross-volume CPU access. Host mtools extraction/SHA-256 and fsck
-  checks of both partitions run after both boots. No user-supplied image is formatted; see
+  concurrent publication and retained cwd/FDs. The guest syncs redirected
+  output and checks it after restart, including the ends of the printf file.
+  The second boot uses a different fstab to check a readonly nested mount and
+  cross-volume CPU access. After each boot the host compares four text files
+  and the binary payload byte-for-byte, records the payload hash and runs
+  fsck on both partitions. No user-supplied image is formatted; see
   [storage](../../docs/storage.md). Its dependencies are included by host setup.
 - `smp-boot`: four-CPU test kernel that validates PSCI secondary high-half
   entry, unique logical/hardware/stack ownership, architecture-owned per-CPU

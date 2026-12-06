@@ -4,9 +4,10 @@ Thanks for helping improve genrt. Contributions are welcome across kernel and
 userspace code, QEMU contracts, documentation, developer tooling, and issue
 triage.
 
-genrt is intentionally experimental. The active target is single-core AArch64
-QEMU `virt`, and changes are expected to preserve deterministic behavior,
-explicit ownership, bounded runtime structures, and architecture boundaries.
+genrt is intentionally experimental. AArch64 QEMU `virt` (1-4 CPUs) is the
+automated target. The [Raspberry Pi 3B+](arch/aarch64/platform/raspberrypi-3b-plus/README.md)
+shares the kernel but uses different platform drivers. Report physical-board
+checks separately from QEMU results.
 
 ## Before starting
 

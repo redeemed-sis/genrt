@@ -14,7 +14,7 @@ hooks.
 | `cpu` | Typed logical CPU identity and bounded boot hardware registry |
 | `sched` | Per-CPU thread states, controlled scheduler calls, preemption, typed waits, and lifecycle |
 | `time` | Monotonic counter conversion and one-shot timed events |
-| `profile` (optional) | [Bounded diagnostic sleep/wakeup sessions](src/profile/README.md) and frozen binary export |
+| `profile` (optional) | [Bounded sleep/wakeup sessions](src/profile/README.md); rtbench reads frozen records and prints a console report |
 | `ipc` | Bounded mailbox buffers, wait queues, and timeout integration |
 | `process` | [Bounded process table and lifecycle](src/process/README.md), address-space/image ownership, fork/exec/wait, cwd/FD access |
 | `block` | Exclusive bounded sector devices and validated MBR partitions |
@@ -36,8 +36,8 @@ pointer reconstruction or duplicate header parsing is needed. The independent
 pre-MMU parser remains architecture-local. Late driver matching/probing stays
 in the architecture bootstrap, not in the generic DTB reader.
 
-Before `kernel_main`, AArch64 initializes CPU0's shared GIC policy and local
-vectors/GICC/PPI/physical-timer state. Generic boot then registers CPU0,
+Before `kernel_main`, AArch64 initializes the platform interrupt controller,
+CPU0's vectors, local interrupt interface and physical timer. Generic boot then registers CPU0,
 validates the DTB-derived CPU count, initializes physical memory, switches to
 runtime TTBR1 tables, mounts initramfs, publishes bounded scheduler storage,
 and preallocates every topology CPU's time queue. CPU0 then asks AArch64 to
@@ -55,8 +55,8 @@ parser or automatic `/mnt/disk` fallback remains. Discovery and mount I/O run
 in ordinary IRQ-enabled task context, not early bootstrap.
 See [storage](../docs/storage.md).
 
-The production scheduler starts with exactly two kernel threads: the permanent
-idle thread and one non-idle `kernel_init_thread`. QEMU scenario features replace
+Production has one permanent idle thread per online CPU and one non-idle
+`kernel_init_thread` on CPU0 at bootstrap. QEMU scenario features replace
 the non-idle static-thread set with their bounded test coordinators; production
 does not carry unrelated background workloads.
 

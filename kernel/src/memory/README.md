@@ -48,8 +48,9 @@ User ELF segments and stacks use 4 KiB mappings with descriptor-derived user,
 write, and execute permissions. ELF frames remain process-owned. Each user
 thread owns one non-copyable `OwnedUserStack` containing its virtual range and
 physical frames. Generic thread join/reap releases that stack before process
-cleanup frees ELF frames and destroys the address-space owner. QEMU/initramfs
-source bytes are not process-owned frames.
+cleanup frees ELF frames and destroys the address-space owner. Neither the
+boot archive nor the temporary VFS capture used by runtime exec supplies
+those frames; the ELF loader copies the segments into the new address space.
 
 The current one-thread-per-process lifetime is:
 

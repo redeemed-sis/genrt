@@ -2,7 +2,7 @@
 
 The mount-aware VFS separates pathname, descriptor, and process policy from
 filesystem backends. The production root is readonly initramfs-backed ramfs;
-optional FAT32 backends mount QEMU partitions on explicit userspace requests.
+userspace can mount FAT32 partitions from QEMU virtio or Pi microSD.
 `/init` reads `/etc/fstab` from initramfs; there is no implicit disk mount.
 A separate writable/generated test
 backend is enabled only for controlled tests.
