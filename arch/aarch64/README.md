@@ -9,11 +9,17 @@ The [Raspberry Pi 3B+ bootstrap](platform/raspberrypi-3b-plus/README.md)
 enters the shared runtime through 64-bit U-Boot at `0x02000000`.
 One CRC32 FIT contains kernel, board DTB and production initramfs. The shared
 entry handles EL2-to-EL1 and four spin-table CPUs. BCM2837 local timers and
-mailboxes support scheduling/IPIs; CPU0 owns UART RX. Reset/halt uses the Pi
+mailboxes support scheduling/IPIs; CPU0 services UART RX and TX IRQs. Reset/halt uses the Pi
 watchdog/firmware convention, not PSCI. Physical-board evidence covers
 [periodic workloads](../../docs/testing.md#raspberry-pi-hardware-result-user-reported)
 and [microSD I/O](platform/raspberrypi-3b-plus/README.md#runtime-microsd-access);
 neither is a per-release hardware gate.
+
+CPU0 drains one RX batch and services pending TX on the same UART IRQ.
+The TX mask follows the software backlog independently of RX. Initial FIFO
+fill can run on the submitting CPU; boot and emergency output use bounded
+polling. The generic [console](../../kernel/src/console.rs) owns byte queues
+and session policy, not UART registers.
 
 UART implementations live in `src/platform/uart/`: shared PL011 register
 operations are in `pl011.rs`; QEMU initializes the device, while `bcm2837.rs`

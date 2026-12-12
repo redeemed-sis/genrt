@@ -15,7 +15,7 @@ coverage reporting.
 Current products are `/init`, `/bin/shell`, `/bin/echo`, `/bin/cat`, `/bin/ls`,
 `/bin/pwd`, `/bin/taskset`, `/bin/sleep`, `/bin/rtbench`, `/bin/reboot`, and
 `/bin/poweroff`, plus `/bin/mkdir`, `/bin/rm` and `/bin/rmdir` for writable
-filesystems.
+filesystems, and `/bin/send` and `/bin/recv` for UART file transfer.
 Other example C files may be buildable without entering production composition.
 
 `taskset <cpu> <program> [args...]` launches one new process on a decimal
@@ -225,8 +225,10 @@ does not set the userspace PC.
 - Pathnames, argv/envp, I/O, and directory buffers are bounded.
 - `fork` eagerly copies process memory. `execve` captures a static AArch64 ELF
   from a regular VFS file (including FAT32) before replacing the process image.
-- Forked descriptors share open file descriptions and positions; independent
-  opens have independent positions. Exec preserves descriptors and mount-aware
+- [Runtime UART file transfer](../docs/uart-transfer.md) uses `send FILE` and
+  `recv NEW_FILE`. The raw UART endpoint is not inherited across fork or exec.
+- Ordinary forked descriptors share open file descriptions and positions; independent
+  opens have independent positions. Exec preserves ordinary descriptors and mount-aware
   cwd. The production VFS root remains readonly.
 - Writable FAT32 mounts on QEMU and Pi support ordinary file I/O and
   `fsync(fd)` through `syscall.h`. File requests are not capped at 1024 bytes;

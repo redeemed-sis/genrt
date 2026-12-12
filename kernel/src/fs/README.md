@@ -164,10 +164,23 @@ Non-filesystem endpoints use the same exact-wait/restart lifecycle. UART input
 registers its empty-ring wait before returning Pending; user buffers are
 validated before consuming received bytes. Endpoint dispatch is based on the
 FD entry, never on whether its number happens to be 0, 1, or 2.
-UART reads return at most the natural 256-byte RX capacity. Writes use retained
-staging and enqueue at most 256 bytes per IRQ-masked TX section, returning a
-confirmed prefix only on queue pressure. Large writes do not become silently
-truncated by a new fixed syscall byte limit.
+Text UART reads return at most 256 bytes. A text write stages up to one TX
+ring (32 KiB) and returns the input byte count as soon as the ring accepts it.
+Larger writes return a short count; callers must retry the remainder. When
+space is insufficient, the descriptor waits before enqueueing any bytes.
+The FIFO pump expands LF to CRLF outside the lock. See
+[ADR-0082](../../../memory/decisions/ADR-0082-text-uart-admission.md).
+
+The private raw endpoint shares the transport, not the text transformations.
+It limits each read or write to 2 KiB. Duplicates share the session and its
+[caller-selected timeouts](../../../user/c/aarch64/README.md#exclusive-uart).
+Syscall restarts preserve the original operation deadline. A raw write
+completes at queue admission; timeout accepts nothing and permits retry.
+Queued binary bytes remain untranslated across normal last close, ahead
+of later shell output. See [ADR-0083](../../../memory/decisions/ADR-0083-raw-uart-admission.md). After
+detaching private entries on exec or process teardown, the owner explicitly
+abandons them outside the table lock. Normal last close releases the session
+without delaying the next command. See [UART ownership](../../../docs/uart-transfer.md#what-switches-on-the-board).
 
 Finite allocation, submission, and destruction may use an IRQ-enabled task
 window while protecting the borrowed live exception frame from preemption.
@@ -176,6 +189,13 @@ through the pending-operation contract rather than block under a spinlock or
 retain an `ActiveContext`.
 
 ## Syscalls and verification
+
+`lseek` (27) acts on the shared regular-file description. `O_CREAT | O_EXCL`
+is a single create-new backend operation, not a lookup followed by open.
+See [ADR-0079](../../../memory/decisions/ADR-0079-exclusive-uart-file-transfer.md).
+Seeking beyond EOF does not allocate or extend the file. FAT writes that
+would need to zero-fill a gap larger than 4 KiB return `ENOTSUP` without
+changing the file or offset; extend explicitly by writing sequential data.
 
 `read` and `write` dispatch through the resolved FD entry; filesystem operations
 continue through VFS. `SYS_DUP=21` and `SYS_DUP2=22` provide descriptor

@@ -8,6 +8,9 @@ Superseded for stdin-specific syscall dispatch and wait registration by
 [ADR-0071](ADR-0071-unified-descriptors-and-shell-redirection.md). UART RX and
 userspace line-editing ownership remain unchanged.
 
+Partially superseded by [ADR-0080](ADR-0080-shared-uart-transport.md)
+for RX backing only.
+
 ## Context
 
 The first EL0 userspace path already supports ELF loading, process lifecycle,

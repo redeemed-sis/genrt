@@ -380,7 +380,7 @@ accepted ADRs remain authoritative when details differ.
 - Lower-EL faults terminate the attributed user process and remain joinable;
   current-EL kernel faults stay fatal.
 - The syscall ABI supports `open`, `read`, `write`, `close`, `dup`, `dup2`,
-  `fsync`, `getdents64`, `mount`, `mkdir`, `unlink`, `rmdir`,
+  `fsync`, `lseek`, `genrt_uart_open`, `getdents64`, `mount`, `mkdir`, `unlink`, `rmdir`,
   `chdir`, `getcwd`, `fork`, `execve`, `waitpid`, `sched_setforkaffinity`,
   `sched_getaffinity`, `clock_gettime`, `clock_getres`, `clock_nanosleep`,
   Linux-shaped `reboot`, and `exit` with negative errno returns. Restart and
@@ -486,7 +486,12 @@ accepted ADRs remain authoritative when details differ.
   are ordinary references to VFS descriptions or non-filesystem I/O objects,
   including initial UART stdio. Open and dup select the lowest free slot;
   dup2 atomically replaces a validated destination. Fork shares descriptions,
-  file/directory positions, and endpoint state; exec preserves them.
+  file/directory positions, and ordinary endpoint state; exec preserves them.
+  The exclusive raw UART descriptor stays private to the acquiring process
+  and is closed on successful exec. Syscall 28 takes positive read, write
+  and open timeouts in milliseconds ([ADR-0081](decisions/ADR-0081-raw-uart-timeouts.md)).
+  Single-file
+  [YMODEM utilities](../docs/uart-transfer.md) use it with ordinary VFS I/O.
   Backend work and final resource destruction run outside process/scheduler
   critical sections. Pending I/O uses exact waits and syscall restart rather
   than blocking beneath a borrowed live frame.
@@ -519,14 +524,18 @@ accepted ADRs remain authoritative when details differ.
   open/dup2 before exec. Builtin redirection and malformed syntax are rejected.
   The parent retains its original UART descriptors. See
   [ADR-0071](decisions/ADR-0071-unified-descriptors-and-shell-redirection.md).
-- PL011 RX interrupts feed a bounded kernel input ring. A read from its I/O
-  object blocks through the common pending-call lifecycle and restarts after
-  input, regardless of descriptor number; editing and command policy remain
-  userspace-owned.
+- Text and raw UART share one 2 KiB RX ring (256-byte text limit) and a
+  32 KiB TX ring. After boot, producers prime the FIFO and CPU0 services
+  RX and pending TX refills. [Text writes](decisions/ADR-0082-text-uart-admission.md)
+  and [raw writes](decisions/ADR-0083-raw-uart-admission.md) complete at queue
+  admission. The pump expands only text LF to CRLF, outside the lock. A raw
+  write timeout accepts no bytes and permits retry on the same descriptor.
+  Raw open waits for all prior TX to drain. Normal last close retains queued
+  binary bytes ahead of later text without waiting for physical completion;
+  clean release has no post-prompt delay. Emergency output bypasses the queue.
+  See [ADR-0080](decisions/ADR-0080-shared-uart-transport.md).
   Stdin, mailbox, and process owner state use IRQ-safe SMP locks; completion
-  occurs after the owner is released. Logging enqueues complete records into a
-  bounded allocation-free TX ring and one drainer performs UART polling outside
-  the lock. Panic and test-abort output use a non-waiting emergency path.
+  occurs after the owner is released. Editing and command policy remain in EL0.
 
 ## Verification and releases
 

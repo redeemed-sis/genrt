@@ -4,6 +4,9 @@
 
 Accepted
 
+Partially superseded by [ADR-0080](ADR-0080-shared-uart-transport.md)
+for runtime TX drain only.
+
 ## Context
 
 ADR-0035 made CPU identity, ready queues, and preemption ownership explicit,

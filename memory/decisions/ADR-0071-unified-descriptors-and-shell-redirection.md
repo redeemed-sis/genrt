@@ -4,6 +4,9 @@
 
 Accepted
 
+[ADR-0082](ADR-0082-text-uart-admission.md) supersedes only the text UART
+write chunking and admission policy.
+
 Supersedes the reserved stdio slots in
 [ADR-0019](ADR-0019-readonly-ramfs-and-fd-table.md) and the stdin-specific
 syscall restart/registration path in

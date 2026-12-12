@@ -83,6 +83,9 @@ Do not replace U-Boot's control DTB with this minimal runtime tree.
 
 ## Boot over UART
 
+For file transfers **after** the genrt shell starts, use the
+[runtime UART transfer guide](../../../../docs/uart-transfer.md).
+
 Open exactly one UART session:
 
 ```bash
@@ -479,7 +482,9 @@ instruction costs.
   through shared `kernel::dtb` bus translation. Disabled serial nodes remain
   available for firmware UART adoption. `bcm2837.rs` adopts ALT0 PL011
   or ALT5 mini UART, preserving clocks, divisors and pins. Shared PL011 register
-  operations live in `pl011.rs`; TX polling and RX draining stay bounded.
+  operations live in `pl011.rs`. CPU0 handles RX and TX refill interrupts.
+  Boot and emergency output retain bounded polling. See the
+  [runtime UART handoff](../../../../docs/uart-transfer.md#what-switches-on-the-board).
 - platform/pi_power.rs owns password-protected watchdog registers and firmware
   halt flags. Pi never executes PSCI. Other platforms retain DTB-selected
   HVC/SMC. The syscall ABI does not change.

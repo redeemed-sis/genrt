@@ -2,7 +2,8 @@
 
 `cargo test -p xtask --locked` compiles the real Pi UART (including shared
 PL011 register operations), interrupt and power backends with host MMIO mocks.
-Tests check bounded UART RX/TX and firmware adoption,
+Tests check bounded UART RX/TX, independent TX masking with RX left enabled
+on both PL011 and mini UART, firmware adoption,
 CPU-local register offsets, simultaneous IRQ arbitration, mailbox clear ordering,
 and watchdog password/reset/halt fields. Interrupt mocks use relocated bases
 to detect fixed-address regressions, including bank-aware mask reads. Board
@@ -69,3 +70,36 @@ Missing-disk mount warnings are expected in this diskless smoke.
 For a separate reboot run, use `reboot`, observe a fresh boot, then `poweroff`.
 The timeout bounds failed tests and returns 124, which is not successful guest
 poweroff. On real hardware reset returns to U-Boot, not directly to genrt.
+
+## Physical Pi: CPU3 latency during a UART upload
+
+The [manual fixture](uart_transfer_load.c) uses the normal genrt userspace ABI.
+It is uploaded to DATA, not included in the FIT. After building the release
+initramfs, link it with the same startup object and support library:
+
+```bash
+cargo xtask build-initramfs --profile release
+u=target/aarch64-unknown-none-softfloat/release/user
+clang --target=aarch64-none-elf -O2 -ffreestanding -fno-builtin \
+  -fno-stack-protector -fno-pic -mgeneral-regs-only -nostdlib \
+  -Iuser/c/aarch64/include -Iuser/c/include -Wall -Wextra -Werror \
+  -c tests/arch/uart_transfer_load.c -o target/uart-transfer-load.o
+ld.lld -T user/c/linker.ld --build-id=none -z max-page-size=0x1000 \
+  -z common-page-size=0x1000 -o target/uart-transfer-load.elf \
+  "$u/echo.crt0.o" target/uart-transfer-load.o "$u/support/libgenrt.a"
+```
+
+Follow the [runtime transfer guide](../../docs/uart-transfer.md) to upload
+the fixture to DATA as `load.elf`. On the Pi run the idle control, then:
+
+```text
+taskset 3 rtbench -p 15000 -n 10000 -o 300
+/mnt/disk/DATA/load.elf /mnt/disk/DATA/new.bin /mnt/disk/DATA/new.log
+```
+
+Use fresh destination and log names. Start the host sender immediately with
+at least 64 KiB of payload at 115200 baud. The receiver runs on the parent's
+CPU; its sibling sleeps for 5 s then runs the same rtbench on CPU3. Confirm
+that payload transmission spans that interval. Both children are reaped before
+the prompt returns. Download the file for a hash check, read the log, and run
+the idle control again. See the [physical results](../../docs/testing.md#binary-uart-transfer).

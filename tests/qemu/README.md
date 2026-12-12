@@ -85,6 +85,8 @@ remain uninstrumented and reject diagnostic kernel markers.
   controlled diskless image and must still exec the shell and exit successfully.
   Descriptor cases exercise dup/dup2, replacement/reuse of stdio, shared offsets,
   exhaustion, invalid descriptors, and inheritance across fork/exec.
+  `raw-descriptors` rejects invalid UART timeout arguments, then verifies
+  that a silent read times out without revoking the session or its alias.
   The registered rtbench invocation uses three 1 ms steps with zero payload
   operations and POSIX absolute sleep. CLI scenarios reject the withdrawn
   `-C` option. Large sample-capacity tests stay on host.
@@ -198,3 +200,20 @@ rtbench report text is retained only for diagnosis. GTRT supervisor records
 and validated child exits decide QEMU pass/fail; no jitter threshold or UART
 report parsing establishes performance. Controlled host tests execute the
 actual measurement loop to verify exact rows, sums, releases, and sleep targets.
+
+## Binary UART interoperability
+
+The opt-in [YMODEM harness](ymodem.py) exercises production utilities against
+real lrzsz peers through QEMU UART. It checks hashes on download and directly
+on the offline FAT volume after guest poweroff. It also checks no-clobber,
+readonly refusal, timeout, cancellation, retransmission and execution of a
+transferred ELF. This is separate from the GTRT contract for descriptor
+ownership. Install Python 3.11+, cpio, lrzsz and the normal storage tools.
+From the repository root, using fresh paths:
+
+```sh
+cargo xtask disk-create --output target/uart-dtb.raw --size-mib 128
+cargo xtask build-initramfs --profile release
+cargo xtask build-aarch64 --profile release --cpus 4 --disk target/uart-dtb.raw
+python3 tests/qemu/ymodem.py --profile release --output-dir target/uart-evidence
+```

@@ -66,6 +66,12 @@ terminates the process with `SYS_EXIT`.
 
 ## Path and cwd syscall ABI
 
+The regular-file seek syscall (27) takes `fd`, signed LP64 byte displacement
+and `SEEK_SET`, `SEEK_CUR` or `SEEK_END`; it returns the signed-representable
+new position or direct negative errno. Endpoints return `-ESPIPE`, directories
+`-EISDIR`. A failed seek leaves the shared position unchanged.
+`O_EXCL` (0200) requires `O_CREAT` and never truncates an existing name.
+
 The AArch64 syscall wrappers use `x8` for the syscall number and `x0..x5` for
 arguments. `chdir(path)` changes the current process cwd. `getcwd(buf, size)`
 invokes a kernel ABI that returns the byte count including the terminating NUL;
@@ -75,6 +81,31 @@ The initial process cwd is `/`. Forked children inherit the parent's stable cwd
 directory identity, and successful `execve` preserves it. Relative `open`,
 `chdir`, and `execve` paths are resolved component by component from cwd. The pathname ABI is
 bounded by `GENRT_PATH_MAX = 4096` bytes excluding NUL.
+
+## Exclusive UART
+
+```c
+int genrt_uart_open(int read_ms, int write_ms, int open_ms);
+```
+
+Syscall 28 returns the lowest free read/write FD. A full table returns
+`-EMFILE` before argument validation. Each argument must be a
+positive millisecond count in `1..=2147483647`; invalid values return
+`-EINVAL`. There is no implicit default or infinite wait.
+
+| Register | Timeout | On expiry (`-ETIMEDOUT`) |
+| --- | --- | --- |
+| `x0` | `read_ms`: wait for input on each read | Retry on the same FD. |
+| `x1` | `write_ms`: wait for TX queue space | No bytes accepted by this call. Retry on the same FD. |
+| `x2` | `open_ms`: drain all prior output after reservation | Reservation released, no FD installed. |
+
+Raw writes return the number of bytes queued (at most 2 KiB per call), not
+confirmation of physical transmission. Normal last close preserves those bytes
+ahead of subsequent text. A new raw open waits for hardware idle.
+
+Conflicting ownership or recovery returns `-EBUSY` immediately. Duplicates
+share the session settings. Rebuild callers of the earlier no-argument
+prototype. See the [runtime transfer guide](../../../docs/uart-transfer.md).
 
 ## File synchronization and transfer lengths
 

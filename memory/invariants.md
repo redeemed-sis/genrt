@@ -5,6 +5,17 @@ Changes that invalidate one require architecture review and an ADR.
 
 ## Architecture boundary
 
+- Binary UART ownership excludes ordinary console traffic. Exact waits, finite
+  buffers and error reporting belong to the endpoint; packet retries and file
+  policy belong to EL0. Text and raw share one transport. FIFO capture and
+  RX routing are serialized with ownership changes. One TX producer or
+  refill IRQ feeds the UART outside the line lock; waiter notification also
+  occurs after unlocking. Normal close preserves queued raw bytes in order
+  and untranslated. A new raw owner must wait for physical idle.
+  See [ADR-0079](decisions/ADR-0079-exclusive-uart-file-transfer.md),
+  [ADR-0080](decisions/ADR-0080-shared-uart-transport.md) and
+  [ADR-0083](decisions/ADR-0083-raw-uart-admission.md).
+
 - `kernel/` remains architecture-neutral. Register encodings, exception mode
   details, MMIO addresses, and instruction-width assumptions stay in `arch/`.
 - Hardware configuration comes from documented architecture behavior, the

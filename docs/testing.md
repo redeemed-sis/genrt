@@ -229,6 +229,72 @@ including two CPUs racing to create one directory, active references and
 mountpoint aliases, and persisted namespace state after fsync and reboot.
 The host runs `fsck.fat -n` on both partition copies.
 
+## Binary UART transfer
+
+For binary UART verification (including length and SHA-256), see the
+[transfer guide](uart-transfer.md). `cargo xtask check` compiles the production
+C packet handlers with short-I/O adapters, pairs them with real lrzsz peers,
+and exercises corruption, retransmission, cancellation and storage errors.
+The userspace QEMU contract checks raw descriptor ownership and lifecycle.
+
+On a physical Pi 3B+ (115200 8N1, no flow control, SDHOST and writable DATA),
+a RAM-loaded production FIT received 65,537 bytes containing every byte value
+and a trailing 0x1a. Download returned the same length and SHA-256:
+`2d0ea42fe497358b023e77d858261d2b65631352c8915988824fa9c7b0add832`.
+The observed rates were 8,991 B/s to the board and 9,392 B/s from it,
+including the host helper handshake but not interactive setup. The read-only
+`/etc/banner` also matched the host source (16 bytes).
+
+A 9,168-byte static genrt ELF uploaded through the running shell subsequently
+executed from DATA. Both the binary payload and ELF were downloaded again
+after reboot and matched the original hashes. CAN cancellation and a silent
+peer (36.02 s, `ETIMEDOUT`) returned control to the shell. These observations
+were made on development FITs before the final ACK-linger and RX-error changes;
+the boot partition was not rewritten. Throughput is not a timing guarantee.
+
+The pre-TX-IRQ release-profile FIT was also booted from RAM (SHA-256
+`501f42e222fb50b80ab99c6cd4de40020b2f8bdebb93ce8f0b07df0fc69e849d`).
+The shell executed the newly uploaded [latency fixture](../tests/arch/README.md#physical-pi-cpu3-latency-during-a-uart-upload)
+from DATA. It ran `rtbench -p 15000 -n 10000 -o 300` on CPU3 during
+the payload of a 65,537-byte upload, with its output redirected to DATA.
+Download matched the SHA-256 above; the initramfs banner matched separately.
+Host helper wall times were 10.20 s upload (6,426 B/s, including a 3 s
+handshake retry) and 6.98 s download (9,390 B/s). These exclude the
+receiver's final ACK retry window after the host sender exits.
+
+On that FIT the receiver rejected a bad CRC, accepted the corrected packet
+twice and ACKed the repeated final block 3.2 s after its first ACK. Readback
+contained exactly one 128-byte payload. A separate raw endpoint check sent
+4,096 bytes while its owner slept: the next read returned `EIO`, the owner
+could still transmit two CAN bytes, and the descriptor closed successfully.
+This tests RX loss reporting, not which hardware or software buffer filled
+first. A file from an earlier boot was also read back with its original hash.
+
+| CPU3 run (10,000 steps) | Release avg / max (ns) | TET avg / max (ns) | Overruns |
+| --- | ---: | ---: | ---: |
+| Previous image, idle | 1161 / 4479 | 506 / 521 | 0 |
+| Pre-TX-IRQ, before upload | 1302 / 5209 | 566 / 625 | 0 |
+| Pre-TX-IRQ, during upload | 1287 / 2656 | 563 / 625 | 0 |
+| Pre-TX-IRQ, after upload | 1291 / 4583 | 563 / 625 | 0 |
+| Shared IRQ transport, before upload | 1361 / 4583 | 567 / 625 | 0 |
+| Shared IRQ transport, during upload | 1362 / 2500 | 567 / 625 | 0 |
+| Shared IRQ transport, after upload | 1367 / 5677 | 567 / 625 | 0 |
+
+With the [shared UART transport](uart-transfer.md#what-switches-on-the-board),
+the RAM-loaded FIT (SHA-256
+`6898fb3ef00beff142505c59c2ea69c8257651bedf83c5aaf3957a6e8091a312`)
+ran the same CPU3 workload. The uploaded fixture started immediately at
+the next prompt. The 65,537-byte payload and banner matched byte for byte.
+Helper times were 10.84 s up (6,045 B/s including the handshake retry)
+and 6.84 s down (9,584 B/s). The 4,096-byte overflow check again returned
+`EIO`, sent both CAN bytes and closed. After the one-second fixture sleep
+and 12-second recovery, the shell accepted a command without further delay.
+The after-upload control was repeated to synchronize on the complete summary.
+No second reboot was used to test persistence on this FIT.
+
+These are individual observations, not latency bounds or evidence of an
+improvement in throughput or scheduler latency across images.
+
 ## rtbench validation
 
 Run the host/build gate and virtual-board contracts from the repository root:

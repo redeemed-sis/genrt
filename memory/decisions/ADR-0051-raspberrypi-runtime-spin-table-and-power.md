@@ -11,6 +11,9 @@ checkpoint was later removed by
 [ADR-0052](ADR-0052-retire-hardware-uart-checkpoint.md). QEMU retains its
 existing contract target.
 
+Partially superseded by [ADR-0080](ADR-0080-shared-uart-transport.md)
+for runtime TX polling only.
+
 ## Context
 
 The operator's Pi 3B+ reached the shared UART checkpoint from 64-bit U-Boot at

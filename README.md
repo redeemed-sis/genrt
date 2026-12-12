@@ -34,7 +34,8 @@ a production-ready or latency-certified operating system.
   virtio or Pi microSD. Programs can run from either filesystem; writable
   mounts support file creation, `mkdir`, `rm`, and `rmdir`.
 - Freestanding C shell with UART input, line editing, tab completion and stdout
-  redirection. The [program manifest](user/c/programs.toml) lists the shipped tools.
+  redirection. [Send and receive binary files](docs/uart-transfer.md) over the
+  same UART using YMODEM. The [program manifest](user/c/programs.toml) lists the shipped tools.
 - POSIX-like monotonic clock observation and relative/absolute sleep APIs,
   including `/bin/sleep`.
 - Linux-shaped system restart and power off through architecture-owned backends.

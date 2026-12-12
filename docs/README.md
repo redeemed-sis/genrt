@@ -4,6 +4,7 @@ Use the narrowest document that owns the question:
 
 | Topic | Owner |
 | --- | --- |
+| Upload/download files over the running UART | [Host workflow](uart-transfer.md) |
 | Project landing page and quick start | [`README.md`](../README.md) |
 | Current implementation snapshot | [`memory/current-state.md`](../memory/current-state.md) |
 | Durable cross-cutting constraints | [`memory/invariants.md`](../memory/invariants.md) |

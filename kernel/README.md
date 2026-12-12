@@ -22,7 +22,7 @@ hooks.
 | `loader` | Static userspace ELF validation and segment loading |
 | `syscall` | Architecture-neutral syscall behavior and errno mapping |
 | `power` | Linux reboot validation and architecture-neutral terminal power policy |
-| `console`, `log` | Allocation-free output and bounded stdin buffering |
+| `console`, `log` | Shared IRQ-driven byte queues, text diagnostics and [exclusive raw UART](../docs/uart-transfer.md#what-switches-on-the-board) |
 | `arch` | Opaque live/saved context ownership and decoded syscall request facade |
 
 Detailed ownership lives in the [memory](src/memory/README.md),
