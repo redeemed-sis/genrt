@@ -46,6 +46,7 @@ pub(super) fn execute(
     match &request.operation {
         Operation::Lookup(component)
         | Operation::Create(component)
+        | Operation::CreateExclusive(component)
         | Operation::Mkdir(component) => {
             let Handle::Directory {
                 cluster,
@@ -63,6 +64,9 @@ pub(super) fn execute(
                 return Ok(Reply::Done);
             }
             if let Some(found) = fs.read_dir(cluster).map_err(fat_errno)?.get(component) {
+                if matches!(request.operation, Operation::CreateExclusive(_)) {
+                    return Err(errno::EEXIST);
+                }
                 let key = entry_key(cluster, found)?;
                 let canonical = child_path(parent_path, found.name())?;
                 let found = found.clone();
@@ -74,9 +78,13 @@ pub(super) fn execute(
                     entry.pinned()
                 };
             }
-            if !matches!(request.operation, Operation::Create(_)) {
+            if matches!(request.operation, Operation::Lookup(_)) {
                 return Err(errno::ENOENT);
             }
+            if readonly {
+                return Err(errno::EROFS);
+            }
+            // The alias-aware check and creation share this volume lease.
             let slot = nodes.reserve()?;
             let file = fs.create(&path).map_err(fat_errno)?;
             let key = EntryKey {
@@ -272,6 +280,13 @@ fn file_io(
             {
                 return Err(errno::EOVERFLOW);
             }
+            // FAT has no sparse extents: write_at zero-fills every byte of a
+            // gap synchronously. Bound the work hidden behind a small write.
+            if !request.buffer.is_empty()
+                && offset.saturating_sub(size) > crate::fs::backend::IO_CAPACITY as u64
+            {
+                return Err(errno::ENOTSUP);
+            }
             // The library has no partial-progress error. Submit one sector
             // fragment at a time and report only fully successful calls.
             // A failed fragment (including metadata publication) is uncertain;
@@ -315,18 +330,7 @@ fn file_io(
             current,
             displacement,
             whence,
-        } => {
-            let base = match whence {
-                0 => 0,
-                1 => *current,
-                2 => size,
-                _ => return Err(errno::EINVAL),
-            };
-            Ok(Reply::Position(
-                base.checked_add_signed(*displacement)
-                    .ok_or(errno::EINVAL)?,
-            ))
-        }
+        } => super::super::backend::seek_position(*current, size, *displacement, *whence),
         _ => Err(errno::ENOTSUP),
     }
 }

@@ -3,7 +3,7 @@
 mod lifetime;
 pub(crate) use lifetime::{NodeLife, NodePin};
 
-use super::backend::{Backend, Kind, NAME_MAX, Node, Operation, Reply, Request};
+use super::backend::{Backend, Kind, NAME_MAX, Node, OpenFlags, Operation, Reply, Request};
 use crate::{
     config::GENRT_PATH_MAX,
     errno::{self, Errno},
@@ -355,6 +355,7 @@ pub(crate) struct Resolver {
     request: Option<Request>,
     component: Vec<u8>,
     create: bool,
+    exclusive: bool,
     require_directory: bool,
 }
 
@@ -535,8 +536,24 @@ impl Resolver {
             request: None,
             component: Vec::new(),
             create,
+            exclusive: false,
             require_directory,
         })
+    }
+
+    /// Start open-path traversal with the validated final-component policy.
+    /// # Arguments
+    /// * `cwd` - Pinned directory for relative traversal.
+    /// * `input` - Original path.
+    /// * `flags` - Validated open policy, including create/exclusive.
+    /// # Returns
+    /// Owned traversal; may allocate in task context, does not block.
+    /// # Errors
+    /// The same path and cwd validation errors as [Self::new].
+    pub(super) fn for_open(cwd: Location, input: &[u8], flags: OpenFlags) -> Result<Self, Errno> {
+        let mut resolver = Self::new(cwd, input, flags.create && !flags.exclusive)?;
+        resolver.exclusive = flags.exclusive;
+        Ok(resolver)
     }
 
     /// Advance traversal or resume its exact backend submission, without sleeping.
@@ -547,7 +564,8 @@ impl Resolver {
     /// # Returns
     /// Pinned target, or `Pending` after exact backend wait publication.
     /// # Errors
-    /// Lookup/create errors and bounded path/directory validation errors.
+    /// Lookup/create and path validation errors, including `EEXIST` for an
+    /// exclusive create naming an existing object.
     pub(crate) fn poll(
         &mut self,
         namespace: &Namespace,
@@ -596,6 +614,10 @@ impl Resolver {
                 return Poll::Ready(
                     if self.require_directory && self.current.node().kind != Kind::Directory {
                         Err(errno::ENOTDIR)
+                    } else if self.exclusive && self.require_directory {
+                        // Paths ending in a slash, dot, dot-dot, or root name
+                        // cannot create a regular file, even if they resolve.
+                        Err(errno::EEXIST)
                     } else {
                         Ok(self.current.clone())
                     },
@@ -626,7 +648,13 @@ impl Resolver {
             if self.current.path().len() + separator + component.len() > GENRT_PATH_MAX {
                 return Poll::Ready(Err(errno::ENAMETOOLONG));
             }
-            self.request = Some(Request::new(Operation::Lookup(self.component.clone())));
+            let operation =
+                if self.exclusive && !self.require_directory && self.cursor == self.input.len() {
+                    Operation::CreateExclusive(self.component.clone())
+                } else {
+                    Operation::Lookup(self.component.clone())
+                };
+            self.request = Some(Request::new(operation));
         }
     }
 }

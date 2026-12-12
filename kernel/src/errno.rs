@@ -23,6 +23,8 @@ pub const EINVAL: Errno = 22;
 pub const EMFILE: Errno = 24;
 /// The filesystem has no free data or directory space.
 pub const ENOSPC: Errno = 28;
+/// A descriptor does not support seeking.
+pub const ESPIPE: Errno = 29;
 pub const EROFS: Errno = 30;
 pub const ERANGE: Errno = 34;
 pub const ENAMETOOLONG: Errno = 36;

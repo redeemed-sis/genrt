@@ -46,9 +46,8 @@ pub(crate) fn copy_exec_args_from_user(
 
 /// Replace the current process image while preserving process-owned state.
 ///
-/// File descriptors, PID relationships, and cwd remain unchanged. Only the
-/// address space, loaded ELF segments, user stack, and active user context are
-/// replaced.
+/// PID relationships, cwd, and inheritable descriptors remain unchanged.
+/// Image-private descriptors are detached only on successful image commit.
 ///
 /// # Arguments
 ///
@@ -76,7 +75,9 @@ pub(crate) fn execve_current(
     let pid = current_process_id().ok_or(errno::EINVAL)?;
     let owner_cpu = process_owner_cpu(pid).ok_or(errno::EINVAL)?;
     let staged = stage_exec_image(image, &args, owner_cpu)?;
-    let (old, old_stack) = commit_exec_image(pid, staged, context);
+    let (old, old_stack, private_fds) = commit_exec_image(pid, staged, context);
+    private_fds.abandon_private();
+    drop(private_fds);
     drop(old_stack);
     cleanup_process_image_resources(pid, old);
     Ok(())
@@ -126,7 +127,11 @@ fn commit_exec_image(
     pid: ProcessId,
     staged: StagedProcessImage,
     context: &mut ActiveContext<'_>,
-) -> (ProcessImageResources, crate::sched::UserThreadResources) {
+) -> (
+    ProcessImageResources,
+    crate::sched::UserThreadResources,
+    crate::fs::fd::FdTable,
+) {
     let entry = staged.entry;
     let initial_sp = staged.initial_sp;
     let _irq_guard = LocalIrqGuard::save_and_disable();
@@ -156,6 +161,7 @@ fn commit_exec_image(
     };
     slot.process.state = super::state::ProcessState::Running;
     slot.process.exit_status = None;
+    let private_fds = slot.process.resources.files.fds.detach_image_private();
     context.replace_user_context_after_exec(entry, initial_sp);
-    (old, old_stack)
+    (old, old_stack, private_fds)
 }

@@ -52,6 +52,11 @@ pub const SYS_MKDIR: usize = 24;
 pub const SYS_UNLINK: usize = 25;
 /// Remove an empty directory that has no active references.
 pub const SYS_RMDIR: usize = 26;
+/// Set/query a regular file description's signed 64-bit byte offset.
+pub const SYS_LSEEK: usize = 27;
+/// Acquire exclusive binary UART ownership and return a read/write FD.
+/// Arguments: read, write and acquisition timeouts in positive milliseconds.
+pub const SYS_UART_RAW_OPEN: usize = 28;
 
 const CLOCK_MONOTONIC: isize = 1;
 const TIMER_ABSTIME: usize = 1;
@@ -173,7 +178,8 @@ fn dispatch_other(
             sys_getdents64(context, request);
             Ok(())
         }
-        SYS_FSYNC | SYS_MOUNT | SYS_MKDIR | SYS_UNLINK | SYS_RMDIR => {
+        SYS_FSYNC | SYS_MOUNT | SYS_MKDIR | SYS_UNLINK | SYS_RMDIR | SYS_LSEEK
+        | SYS_UART_RAW_OPEN => {
             fs::call::dispatch(context, request);
             Ok(())
         }

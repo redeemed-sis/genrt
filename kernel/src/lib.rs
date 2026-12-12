@@ -134,6 +134,7 @@ pub extern "C" fn kernel_main(boot: &'static BootInfo) -> ! {
 
     log_bootstrap_stack_usage("before first thread");
     crate::info!("sched: irq-return preemptive switching initialized");
+    console::enable_tx_irqs();
     // Enters the running thread through architecture trap-frame restore and never returns.
     sched::enter_running_thread()
 }

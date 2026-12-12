@@ -10,10 +10,11 @@ use super::{
 };
 use crate::{
     arch::{ActiveContext, SyscallRequest},
+    console::OpenRaw,
     errno::{self, Errno},
     memory::user,
     process,
-    sched::{self, CommitResult, WaitToken},
+    sched::{self, CommitResult, WaitCause, WaitToken},
     sync::task::TaskWindow,
     syscall::*,
 };
@@ -27,6 +28,7 @@ mod tests;
 
 enum Work {
     Open(Box<Open>),
+    RawOpen(OpenRaw),
     Io(IoTransaction),
     Resolve(Box<Resolver>),
     Exec(Box<Exec>),
@@ -92,19 +94,24 @@ impl Exec {
 pub(crate) struct PendingFileCall {
     request: SyscallRequest,
     work: Work,
-    /// Exact blocked token; early commit clears it because scheduler consumed it.
+    /// Exact wait token, retained even if commit consumed it early.
     pub(crate) waited: Option<WaitToken>,
+    /// First-wins cause when commit consumed the exact completion early.
+    pub(crate) early: Option<WaitCause>,
 }
 
 fn flags(raw: usize) -> Result<OpenFlags, Errno> {
-    const ALLOWED: usize = 3 | 0o100 | 0o1000 | 0o2000 | 0o200000;
-    if raw & !ALLOWED != 0 || raw & 3 == 3 {
+    const O_CREAT: usize = 0o100;
+    const O_EXCL: usize = 0o200;
+    const ALLOWED: usize = 3 | O_CREAT | O_EXCL | 0o1000 | 0o2000 | 0o200000;
+    if raw & !ALLOWED != 0 || raw & 3 == 3 || raw & O_EXCL != 0 && raw & O_CREAT == 0 {
         return Err(errno::EINVAL);
     }
     Ok(OpenFlags {
         read: raw & 3 != 1,
         write: raw & 3 != 0,
-        create: raw & 0o100 != 0,
+        create: raw & O_CREAT != 0,
+        exclusive: raw & O_EXCL != 0,
         truncate: raw & 0o1000 != 0,
         append: raw & 0o2000 != 0,
         directory: raw & 0o200000 != 0,
@@ -113,6 +120,14 @@ fn flags(raw: usize) -> Result<OpenFlags, Errno> {
 
 fn initialize(request: SyscallRequest) -> Result<PendingFileCall, Errno> {
     let work = match request.number() {
+        SYS_UART_RAW_OPEN => {
+            process::current_next_fd()?;
+            Work::RawOpen(OpenRaw::begin(
+                request.arg(0),
+                request.arg(1),
+                request.arg(2),
+            )?)
+        }
         SYS_MKDIR | SYS_UNLINK | SYS_RMDIR => {
             let path = user::copy_path_cstr_from_user(request.arg(0)).map_err(path_copy_errno)?;
             let operation = match request.number() {
@@ -161,6 +176,22 @@ fn initialize(request: SyscallRequest) -> Result<PendingFileCall, Errno> {
                 Work::Resolve(Box::new(Resolver::new(cwd, &path, false)?))
             }
         }
+        SYS_LSEEK => {
+            let description = process::current_fd(request.arg(0))?;
+            let whence = request.arg(2);
+            if whence > 2 {
+                return Err(errno::EINVAL);
+            }
+            Work::Io(IoTransaction::new(
+                description,
+                Operation::Seek {
+                    current: 0,
+                    displacement: request.arg(1) as i64,
+                    whence: whence as u8,
+                },
+                0,
+            )?)
+        }
         SYS_READ | SYS_WRITE | SYS_GETDENTS64 | SYS_FSYNC => {
             let count = if request.number() == SYS_FSYNC {
                 0
@@ -204,6 +235,7 @@ fn initialize(request: SyscallRequest) -> Result<PendingFileCall, Errno> {
         request,
         work,
         waited: None,
+        early: None,
     })
 }
 
@@ -214,6 +246,10 @@ fn poll(
 ) -> Poll<Result<usize, Errno>> {
     let request = call.request;
     match &mut call.work {
+        Work::RawOpen(open) => match open.poll(token) {
+            Poll::Ready(result) => Poll::Ready(process::install_current_fd(&mut Some(result?))),
+            Poll::Pending => Poll::Pending,
+        },
         Work::Mutation(m) => m.poll(namespace()?, Some(token)).map_ok(|()| 0),
         Work::Mount(mount) => mount.poll(namespace()?, Some(token)).map_ok(|()| 0),
         Work::Open(open) => {
@@ -260,6 +296,11 @@ fn poll(
             };
             let count = match reply {
                 Reply::Done if request.number() == SYS_FSYNC => 0,
+                Reply::Position(position) if request.number() == SYS_LSEEK => {
+                    // Negative syscall results encode errno, not offsets.
+                    isize::try_from(position).map_err(|_| errno::EOVERFLOW)? as usize
+                }
+                _ if request.number() == SYS_LSEEK => return Poll::Ready(Err(errno::EIO)),
                 Reply::Io { count, .. } => {
                     if request.number() == SYS_READ {
                         user::copy_to_user(request.arg(1), &transaction.buffer()[..count])
@@ -314,10 +355,14 @@ fn poll(
 /// Finite callbacks/allocation/usercopy run in TaskWindow; commit runs outside it.
 pub(crate) fn dispatch(context: &mut ActiveContext<'_>, request: SyscallRequest) {
     let pending = process::take_file_call();
+    let mut completed = None;
     let mut call = if let Some(mut call) = pending {
         assert_eq!(call.request, request, "vfs: restarted request changed");
         if let Some(token) = call.waited.take() {
-            sched::finish_wait(token).expect("vfs: resumed without exact completion");
+            let cause = call.early.take().unwrap_or_else(|| {
+                sched::finish_wait(token).expect("vfs: resumed without exact completion")
+            });
+            completed = Some((token, cause));
         }
         call
     } else {
@@ -333,6 +378,9 @@ pub(crate) fn dispatch(context: &mut ActiveContext<'_>, request: SyscallRequest)
     let prepared = sched::prepare_wait();
     let (result, pending) = {
         let _window = TaskWindow::enter();
+        if let (Work::Io(transaction), Some((token, cause))) = (&mut call.work, completed) {
+            transaction.resume(token, cause);
+        }
         let result = poll(&mut call, context, prepared.token());
         if result.is_ready() {
             drop(call);
@@ -355,7 +403,7 @@ pub(crate) fn dispatch(context: &mut ActiveContext<'_>, request: SyscallRequest)
             context.restart_current_syscall();
             match sched::commit_wait(context, prepared) {
                 CommitResult::Blocked(_) => {}
-                CommitResult::Early(_) => process::early_file_call(),
+                CommitResult::Early(cause) => process::early_file_call(cause),
                 CommitResult::Stale => panic!("vfs: pending wait became stale"),
             }
         }

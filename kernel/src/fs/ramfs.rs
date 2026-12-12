@@ -409,7 +409,7 @@ impl super::backend::Backend for MountedRamfs {
         request: &mut super::backend::Request,
         _wake: Option<crate::sched::WaitToken>,
     ) -> core::task::Poll<Result<super::backend::Reply, crate::errno::Errno>> {
-        use super::backend::{DirEntry, Kind, Node, Operation, Reply, Stat};
+        use super::backend::{DirEntry, Kind, Node, Operation, Reply, Stat, seek_position};
         use crate::errno;
         let node = target;
         let Some(index) = node_index(node) else {
@@ -423,7 +423,7 @@ impl super::backend::Backend for MountedRamfs {
         let result = (|| {
             let size = size.ok_or(errno::ENOENT)?;
             match &request.operation {
-                Operation::Lookup(name) => {
+                Operation::Lookup(name) | Operation::CreateExclusive(name) => {
                     if node.kind != Kind::Directory {
                         return Err(errno::ENOTDIR);
                     }
@@ -433,18 +433,25 @@ impl super::backend::Backend for MountedRamfs {
                         path.push(b'/');
                     }
                     path.extend_from_slice(name);
-                    if let Some(i) = self.lookup_dir(&path) {
-                        Ok(Reply::Node(Node {
+                    let found = if let Some(i) = self.lookup_dir(&path) {
+                        Some(Node {
                             id: dir_ino(i),
                             kind: Kind::Directory,
-                        }))
-                    } else if let Some(i) = self.lookup_file(&path) {
-                        Ok(Reply::Node(Node {
+                        })
+                    } else {
+                        self.lookup_file(&path).map(|i| Node {
                             id: file_ino(i),
                             kind: Kind::File,
-                        }))
+                        })
+                    };
+                    if matches!(request.operation, Operation::CreateExclusive(_)) {
+                        Err(if found.is_some() {
+                            errno::EEXIST
+                        } else {
+                            errno::EROFS
+                        })
                     } else {
-                        Err(errno::ENOENT)
+                        found.map(Reply::Node).ok_or(errno::ENOENT)
                     }
                 }
                 Operation::Open(flags) => {
@@ -508,18 +515,7 @@ impl super::backend::Backend for MountedRamfs {
                     current,
                     displacement,
                     whence,
-                } => {
-                    let base = match whence {
-                        0 => 0,
-                        1 => *current,
-                        2 => size,
-                        _ => return Err(errno::EINVAL),
-                    };
-                    let next = base
-                        .checked_add_signed(*displacement)
-                        .ok_or(errno::EINVAL)?;
-                    Ok(Reply::Position(next))
-                }
+                } => seek_position(*current, size, *displacement, *whence),
                 Operation::Stat => Ok(Reply::Stat(Stat { node, size })),
                 Operation::Sync => Ok(Reply::Done),
             }

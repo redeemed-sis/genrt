@@ -156,6 +156,8 @@ pub(crate) fn register_profile_test_cpu() {
 
 std::thread_local! {
     static IRQ_MASK_STATE: Cell<usize> = const { Cell::new(0) };
+    /// Synthetic 1 MHz counter. Only the current host test advances its clock.
+    pub(crate) static COUNTER_NOW: Cell<u64> = const { Cell::new(0) };
     static TIMER_PROGRAM_COUNTS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
     #[cfg(feature = "wake-profile")]
     static PROFILE_COUNTER_READS: Cell<u64> = const { Cell::new(0) };
@@ -231,7 +233,7 @@ extern "C" fn arch_system_power_off() -> i64 {
 }
 #[unsafe(no_mangle)]
 extern "C" fn arch_counter_now() -> u64 {
-    0
+    COUNTER_NOW.get()
 }
 #[unsafe(no_mangle)]
 extern "C" fn arch_counter_freq_hz() -> u64 {

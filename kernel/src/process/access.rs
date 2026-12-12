@@ -184,10 +184,12 @@ pub(crate) fn store_file_call(call: PendingFileCall) {
     *pending = Some(call);
 }
 
-/// Clear an early-consumed wait identity without dropping its continuation.
+/// Record the early-consumed exact wait's cause in its retained continuation.
+/// # Arguments
+/// * `cause` - First-wins result already consumed by scheduler commit.
 /// # Returns
 /// Nothing; bounded mutation, no allocation or backend work.
-pub(crate) fn early_file_call() {
+pub(crate) fn early_file_call(cause: crate::sched::WaitCause) {
     let pid = current_process_id().unwrap();
     table_mut()
         .slot_mut(pid)
@@ -198,5 +200,5 @@ pub(crate) fn early_file_call() {
         .pending
         .as_mut()
         .unwrap()
-        .waited = None;
+        .early = Some(cause);
 }

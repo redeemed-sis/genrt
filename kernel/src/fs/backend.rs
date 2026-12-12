@@ -1,7 +1,10 @@
 //! Owned, restartable backend submissions. No backend callback may sleep.
 
 use super::vfs::NodePin;
-use crate::{errno::Errno, sched::WaitToken};
+use crate::{
+    errno::{self, Errno},
+    sched::WaitToken,
+};
 use alloc::{boxed::Box, vec::Vec};
 use core::{any::Any, task::Poll};
 
@@ -53,6 +56,8 @@ pub(crate) struct OpenFlags {
     pub(crate) write: bool,
     /// Create a missing final regular-file component.
     pub(crate) create: bool,
+    /// Fail if the final name exists; valid only with create.
+    pub(crate) exclusive: bool,
     /// Truncate after successful open.
     pub(crate) truncate: bool,
     /// Select EOF and perform each write atomically across all opens.
@@ -62,10 +67,12 @@ pub(crate) struct OpenFlags {
 }
 
 /// One backend operation. Inputs remain stable across `Pending` resumes.
-#[allow(dead_code)] // Seek/stat remain kernel backend APIs, not new syscalls.
 pub(crate) enum Operation {
     Lookup(Vec<u8>),
     Create(Vec<u8>),
+    /// Atomically create and pin a new child, or return EEXIST without opening
+    /// or modifying the existing object. Includes backend aliases.
+    CreateExclusive(Vec<u8>),
     Mkdir(Vec<u8>),
     /// Delete the inspected child, not whatever might later occupy its name.
     /// VFS owns exclusive admission for the whole call, including waits.
@@ -96,6 +103,36 @@ pub(crate) enum Operation {
     },
     Sync,
     Stat,
+}
+
+/// Compute a signed-ABI seek result without overflow or side effects.
+/// # Arguments
+/// * `current` - Leased open-description position.
+/// * `size` - Current size of the pinned regular file.
+/// * `displacement` - Signed displacement from the selected base.
+/// * `whence` - 0 for start, 1 for current position, 2 for end.
+/// # Returns
+/// New position; may exceed EOF. No allocation, locks, or blocking.
+/// # Errors
+/// `EINVAL` for invalid whence or a negative result, `EOVERFLOW` above i64::MAX.
+pub(super) fn seek_position(
+    current: u64,
+    size: u64,
+    displacement: i64,
+    whence: u8,
+) -> Result<Reply, Errno> {
+    let base = match whence {
+        0 => 0,
+        1 => current,
+        2 => size,
+        _ => return Err(errno::EINVAL),
+    };
+    let next = i128::from(base) + i128::from(displacement);
+    if next < 0 {
+        return Err(errno::EINVAL);
+    }
+    let next = i64::try_from(next).map_err(|_| errno::EOVERFLOW)?;
+    Ok(Reply::Position(next as u64))
 }
 
 /// Backend completion, separate from its private open and continuation state.

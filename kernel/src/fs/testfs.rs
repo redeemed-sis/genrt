@@ -336,7 +336,9 @@ impl Backend for TestFs {
         let store = lease.store.as_mut().unwrap();
         let id = target.id;
         let deferred_name = match &request.operation {
-            Operation::Create(name) => name.starts_with(b"deferred-"),
+            Operation::Create(name) | Operation::CreateExclusive(name) => {
+                name.starts_with(b"deferred-")
+            }
             _ => id
                 .checked_sub(16)
                 .and_then(|i| store.files.get(i as usize))
@@ -344,7 +346,7 @@ impl Backend for TestFs {
         };
         let stage = if deferred_name {
             match request.operation {
-                Operation::Create(_) => Some(0),
+                Operation::Create(_) | Operation::CreateExclusive(_) => Some(0),
                 Operation::Open(_) => Some(1),
                 Operation::Truncate { .. } => Some(2),
                 Operation::Write { .. } => Some(3),
@@ -360,26 +362,40 @@ impl Backend for TestFs {
                     .checked_sub(16)
                     .and_then(|i| store.files.get(i as usize))
                     .is_some_and(|file| file.name == b"deferred-exec");
-        if (stage.is_some() || deferred_capture) && wake.is_none() {
+        let deferred_seek = matches!(request.operation, Operation::Seek { .. })
+            && id
+                .checked_sub(16)
+                .and_then(|i| store.files.get(i as usize))
+                .is_some_and(|file| file.name == b"deferred-record");
+        if (stage.is_some() || deferred_capture || deferred_seek) && wake.is_none() {
             return Poll::Ready(Err(errno::ENOTSUP));
         }
         let result = (|| match &request.operation {
             Operation::Mkdir(_) | Operation::Remove { .. } => Err(errno::ENOTSUP),
-            Operation::Lookup(name) | Operation::Create(name) => {
+            Operation::Lookup(name)
+            | Operation::Create(name)
+            | Operation::CreateExclusive(name) => {
+                let existing = |id| {
+                    if matches!(request.operation, Operation::CreateExclusive(_)) {
+                        Err(errno::EEXIST)
+                    } else {
+                        Ok(Reply::Node(node(id)))
+                    }
+                };
                 if target.kind != Kind::Directory {
                     return Err(errno::ENOTDIR);
                 }
                 if id == 1
                     && let Some((_, id)) = SPECIAL.iter().find(|(n, _)| *n == name)
                 {
-                    return Ok(Reply::Node(node(*id)));
+                    return existing(*id);
                 }
                 if let Some(i) = store
                     .files
                     .iter()
                     .position(|f| f.parent == id && f.name == *name)
                 {
-                    return Ok(Reply::Node(node(16 + i as u64)));
+                    return existing(16 + i as u64);
                 }
                 if matches!(request.operation, Operation::Lookup(_)) {
                     return Err(errno::ENOENT);
@@ -570,15 +586,7 @@ impl Backend for TestFs {
                     whence,
                 } = request.operation
                 {
-                    let base = match whence {
-                        0 => 0,
-                        1 => current,
-                        2 => size,
-                        _ => return Err(errno::EINVAL),
-                    };
-                    Ok(Reply::Position(
-                        base.checked_add_signed(displacement).ok_or(errno::EINVAL)?,
-                    ))
+                    seek_position(current, size, displacement, whence)
                 } else {
                     Ok(Reply::Stat(Stat { node: target, size }))
                 }
@@ -593,7 +601,7 @@ impl Backend for TestFs {
         })();
         // Preserve the completed result across the real scheduler restart. The
         // mutation and private-open allocation must never run again on resume.
-        if (stage.is_some() || deferred_capture)
+        if (stage.is_some() || deferred_capture || deferred_seek)
             && let Ok(reply) = result
         {
             if stage == Some(3) || matches!(request.operation, Operation::Read { .. }) {

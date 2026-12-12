@@ -1,4 +1,5 @@
 #include "protocol.h"
+#include <limits.h>
 #include <string.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
@@ -7,6 +8,7 @@
 #define SUITE "storage-contract"
 #define PERSIST_BYTES 65573u
 #define ENOEXEC 8
+
 
 static void check(int ok, const char *subject) {
     if (!ok) gtrt_fail(PRODUCER, subject, "ASSERT");
@@ -181,7 +183,9 @@ static void mount_paths(void) {
     gtrt_pass(PRODUCER, subject);
 }
 
-static void writable_io(void) {
+static void exclusive_creation(int writing);
+
+static void writable_io(int writing) {
     const char *subject = "writable-io";
     gtrt_case_start(PRODUCER, subject);
     const char *path = "/mnt/disk/Long filename.bin";
@@ -197,6 +201,7 @@ static void writable_io(void) {
     char bytes[3];
     check(fd >= 3 && read(fd, bytes, sizeof(bytes)) == 2 && memcmp(bytes, "AB", 2) == 0, subject);
     check(close(fd) == 0 && fsync(fd) == -9 && fsync(0) == -GENRT_EINVAL && fsync(999) == -9, subject);
+    exclusive_creation(writing);
     gtrt_pass(PRODUCER, subject);
 }
 
@@ -207,15 +212,82 @@ static void shared_offsets(void) {
     int fd = open(path, O_CREAT | O_TRUNC | O_WRONLY);
     check(fd >= 3 && write(fd, "0123456789", 10) == 10 && close(fd) == 0, subject);
     fd = open(path, O_RDONLY);
-    check(fd >= 3 && sched_setforkaffinity(1) == 0, subject);
+    int independent = open(path, O_RDONLY), alias = dup(fd);
+    check(fd >= 3 && independent >= 3 && alias >= 3, subject);
+    check(lseek(fd, 0, SEEK_END) == 10 && lseek(alias, -8, SEEK_CUR) == 2, subject);
+    check(lseek(fd, LONG_MIN, SEEK_CUR) == -GENRT_EINVAL
+          && lseek(fd, LONG_MAX, SEEK_CUR) == -GENRT_EOVERFLOW
+          && lseek(fd, LONG_MAX, SEEK_END) == -GENRT_EOVERFLOW
+          && lseek(fd, 0, 256) == -GENRT_EINVAL
+          && lseek(fd, 0, -1) == -GENRT_EINVAL
+          && lseek(fd, 0, SEEK_CUR) == 2, subject);
+    check(lseek(-1, 0, SEEK_SET) == -GENRT_EBADF && lseek(0, 0, SEEK_SET) == -GENRT_ESPIPE
+          && lseek(1, 0, SEEK_END) == -GENRT_ESPIPE, subject);
+    int dir = open("/mnt/disk", O_RDONLY | O_DIRECTORY);
+    check(dir >= 3 && lseek(dir, 0, SEEK_SET) == -GENRT_EISDIR && close(dir) == 0, subject);
+    check(sched_setforkaffinity(1) == 0, subject);
     pid_t child = fork();
     check(child >= 0, subject);
     char bytes[4];
-    if (child == 0) _exit(read(fd, bytes, 4) == 4 && memcmp(bytes, "0123", 4) == 0 ? 0 : 1);
+    if (child == 0) _exit(lseek(fd, 2, SEEK_CUR) == 4 ? 0 : 1);
     int status = -1;
     check(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0, subject);
-    check(read(fd, bytes, 4) == 4 && memcmp(bytes, "4567", 4) == 0 && close(fd) == 0, subject);
+    check(read(alias, bytes, 4) == 4 && memcmp(bytes, "4567", 4) == 0, subject);
+    check(read(independent, bytes, 4) == 4 && memcmp(bytes, "0123", 4) == 0, subject);
+    check(lseek(fd, LONG_MAX, SEEK_SET) == LONG_MAX && read(alias, bytes, 1) == 0
+          && lseek(fd, 0, SEEK_CUR) == LONG_MAX && lseek(fd, -1, SEEK_END) == 9
+          && read(alias, bytes, 1) == 1 && bytes[0] == '9', subject);
+    check(close(alias) == 0 && close(independent) == 0 && close(fd) == 0, subject);
+
+    fd = open("/.__genrt_test__/init-input", O_RDONLY);
+    check(fd >= 3 && lseek(fd, 0, SEEK_END) == 5 && lseek(fd, -1, SEEK_END) == 4
+          && read(fd, bytes, 1) == 1 && bytes[0] == '\n'
+          && lseek(fd, 0, SEEK_SET) == 0 && close(fd) == 0, subject);
     gtrt_pass(PRODUCER, subject);
+}
+
+static void exclusive_creation(int writing) {
+    const char *subject = "writable-io";
+    const int flags = O_CREAT | O_EXCL | O_WRONLY | O_TRUNC;
+    const char *path = "/mnt/disk/Exclusive race.bin";
+    const char *alias = "/mnt/disk/exclusive RACE.BIN";
+    check(open("/.__genrt_test__/no-exclusive", flags) == -GENRT_EROFS
+          && open("/.__genrt_test__/init-input", flags) == -GENRT_EEXIST, subject);
+    check(open(path, O_EXCL) == -GENRT_EINVAL
+          && open("/mnt/disk/SUB", flags) == -GENRT_EEXIST
+          && open("/mnt/disk/no-parent/missing", flags) == -GENRT_ENOENT
+          && open("/mnt/disk/missing/", flags) == -GENRT_ENOENT, subject);
+    if (writing) {
+        pid_t children[2];
+        for (int i = 0; i < 2; i++) {
+            check(sched_setforkaffinity(i + 1) == 0, subject);
+            children[i] = fork();
+            check(children[i] >= 0, subject);
+            if (children[i] == 0) {
+                int fd = open(i == 0 ? path : alias, flags);
+                if (fd == -GENRT_EEXIST) _exit(1);
+                _exit(fd >= 3 && write(fd, "winner", 6) == 6
+                      && fsync(fd) == 0 && close(fd) == 0 ? 0 : 2);
+            }
+        }
+        unsigned winners = 0;
+        for (int i = 0; i < 2; i++) {
+            int status = -1;
+            check(waitpid(children[i], &status, 0) == children[i]
+                  && WIFEXITED(status) && WEXITSTATUS(status) <= 1, subject);
+            winners += WEXITSTATUS(status) == 0;
+        }
+        check(winners == 1, subject);
+    } else {
+        check(open("/mnt/disk/EXTRA/no-exclusive", flags) == -GENRT_EROFS
+              && open("/mnt/disk/EXTRA/seed.txt", flags) == -GENRT_EEXIST, subject);
+    }
+    check(open(path, flags) == -GENRT_EEXIST && open(alias, flags) == -GENRT_EEXIST, subject);
+    int fd = open(path, O_RDONLY);
+    char bytes[8];
+    check(fd >= 3 && lseek(fd, 0, SEEK_END) == 6 && lseek(fd, 0, SEEK_SET) == 0
+          && read(fd, bytes, sizeof(bytes)) == 6 && memcmp(bytes, "winner", 6) == 0
+          && close(fd) == 0, subject);
 }
 
 static void text_file(const char *path, const char *expected, const char *subject) {
@@ -421,7 +493,7 @@ int main(void) {
     boot_mount_policy(writing);
     runtime_mounts(writing);
     mount_paths();
-    writable_io();
+    writable_io(writing);
     shared_offsets();
     concurrent_append();
     shell_redirection(writing);

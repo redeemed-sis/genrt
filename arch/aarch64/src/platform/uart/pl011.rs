@@ -4,6 +4,7 @@ use crate::mmio::{mmio_read32, mmio_write32};
 
 const FR_TXFF: u32 = 1 << 5;
 const FR_RXFE: u32 = 1 << 4;
+const FR_BUSY: u32 = 1 << 3;
 const CR_UARTEN: u32 = 1 << 0;
 const CR_TXE: u32 = 1 << 8;
 const CR_RXE: u32 = 1 << 9;
@@ -11,13 +12,16 @@ const CR_RXE: u32 = 1 << 9;
 const LCR_H_FEN: u32 = 1 << 4;
 const LCR_H_WLEN_8: u32 = 0b11 << 5;
 const IMSC_RXIM: u32 = 1 << 4;
+const IMSC_TXIM: u32 = 1 << 5;
 const IMSC_RTIM: u32 = 1 << 6;
 const ICR_RXIC: u32 = 1 << 4;
 const ICR_RTIC: u32 = 1 << 6;
+const RX_ERROR_IRQS: u32 = 0xf << 7;
 #[cfg(not(feature = "platform-raspberrypi-3b-plus"))]
 const MAX_TX_SPINS: usize = 4096;
 
 const DR: usize = 0x00;
+const RSR_ECR: usize = 0x04;
 const FR: usize = 0x18;
 #[cfg(not(feature = "platform-raspberrypi-3b-plus"))]
 const IBRD: usize = 0x24;
@@ -26,9 +30,8 @@ const FBRD: usize = 0x28;
 const LCR_H: usize = 0x2c;
 const CR: usize = 0x30;
 const IMSC: usize = 0x38;
+const RIS: usize = 0x3c;
 const ICR: usize = 0x44;
-#[cfg(test)]
-const FR_BUSY: u32 = 1 << 3;
 #[cfg(any(test, feature = "platform-raspberrypi-3b-plus"))]
 const CR_CTSEN: u32 = 1 << 15;
 #[cfg(any(test, feature = "platform-raspberrypi-3b-plus"))]
@@ -89,47 +92,86 @@ impl Device {
     pub(super) unsafe fn enable_rx_interrupts(self) {
         // SAFETY: caller owns this mapped PL011 interrupt configuration.
         unsafe {
-            mmio_write32(self.base + ICR, ICR_RXIC | ICR_RTIC);
-            mmio_write32(self.base + IMSC, IMSC_RXIM | IMSC_RTIM);
+            mmio_write32(self.base + RSR_ECR, 0);
+            mmio_write32(self.base + ICR, ICR_RXIC | ICR_RTIC | RX_ERROR_IRQS);
+            self.tx_interrupt(false);
         }
     }
 
-    /// Poll TX for at most `limit` reads; return whether the byte was sent.
-    /// Caller may choose its own timeout policy.
-    pub(super) unsafe fn try_putc(self, byte: u8, limit: usize) -> bool {
+    // The console owns IMSC. Mask rather than clearing TXIC: a threshold
+    // crossing during the refill must still be visible when we unmask.
+    pub(super) unsafe fn tx_interrupt(self, enabled: bool) {
+        let rx = IMSC_RXIM | IMSC_RTIM | RX_ERROR_IRQS;
+        let tx = if enabled { IMSC_TXIM } else { 0 };
+        // SAFETY: caller serializes access to the mapped interrupt mask.
+        unsafe { mmio_write32(self.base + IMSC, rx | tx) };
+    }
+
+    /// Attempt one FIFO write without polling.
+    /// # Arguments
+    /// * `byte` - Untranslated byte to enqueue.
+    /// # Returns
+    /// True if accepted, false if the FIFO is full. No allocation.
+    /// # Safety
+    /// Caller owns TX on this mapped PL011.
+    pub(super) unsafe fn try_tx(self, byte: u8) -> bool {
         // SAFETY: caller supplies a mapped PL011 Device MMIO base.
         unsafe {
-            for _ in 0..limit {
-                if mmio_read32(self.base + FR) & FR_TXFF == 0 {
-                    mmio_write32(self.base + DR, u32::from(byte));
-                    return true;
-                }
+            if mmio_read32(self.base + FR) & FR_TXFF != 0 {
+                return false;
             }
+            self.write_data(byte);
         }
-        false
+        true
     }
 
-    /// Write a byte without polling; used only by QEMU's existing fallback.
-    /// No return value; caller owns the mapped transmitter.
-    #[cfg(not(feature = "platform-raspberrypi-3b-plus"))]
-    pub(super) unsafe fn write_data(self, byte: u8) {
+    // Caller owns the mapped transmitter and has checked FIFO space or
+    // explicitly requested the QEMU bring-up fallback.
+    unsafe fn write_data(self, byte: u8) {
         // SAFETY: caller supplies a mapped PL011 Device MMIO base.
         unsafe { mmio_write32(self.base + DR, u32::from(byte)) };
     }
 
-    /// Drain at most `limit` bytes to stdin and acknowledge RX sources.
-    /// Returns nothing; the IRQ path does not allocate.
-    pub(super) unsafe fn drain_rx(self, limit: usize) {
-        // SAFETY: caller owns the mapped PL011 IRQ and stdin handoff.
+    /// Sample TX drain without polling.
+    /// # Returns
+    /// True only when the last stop bit has left the UART.
+    /// # Safety
+    /// The caller retains the mapped PL011 Device MMIO base.
+    pub(super) unsafe fn tx_idle(self) -> bool {
+        // SAFETY: caller supplies a mapped PL011 Device MMIO base.
+        unsafe { mmio_read32(self.base + FR) & FR_BUSY == 0 }
+    }
+
+    /// Collect bytes and UARTDR/UARTRSR receive errors without allocating.
+    /// # Arguments
+    /// * `out` - Bounded IRQ or discard staging.
+    /// # Returns
+    /// Byte count and whether framing, parity, break, or overrun was seen.
+    /// # Safety
+    /// Caller serializes reads and error acknowledgement for this mapped UART.
+    pub(super) unsafe fn receive(self, out: &mut [u8]) -> (usize, bool) {
+        // SAFETY: caller owns the mapped PL011 FIFO and RX acknowledgement.
         unsafe {
-            for _ in 0..limit {
+            let mut count = 0;
+            let mut error = mmio_read32(self.base + RSR_ECR) & 0xf != 0;
+            for byte in out {
                 if mmio_read32(self.base + FR) & FR_RXFE != 0 {
                     break;
                 }
-                let byte = mmio_read32(self.base + DR) as u8;
-                kernel::console::on_stdin_byte(byte);
+                let word = mmio_read32(self.base + DR);
+                *byte = word as u8;
+                count += 1;
+                error |= word & (0xf << 8) != 0;
             }
-            mmio_write32(self.base + ICR, ICR_RXIC | ICR_RTIC);
+            let errors = mmio_read32(self.base + RIS) & RX_ERROR_IRQS;
+            error |= errors != 0 || mmio_read32(self.base + RSR_ECR) & 0xf != 0;
+            if error {
+                mmio_write32(self.base + ICR, errors);
+                mmio_write32(self.base + RSR_ECR, 0);
+            }
+            // FIFO level and emptying retire RX/timeout naturally. Leaving
+            // them armed also preserves a continuation if the batch filled.
+            (count, error)
         }
     }
 
@@ -137,7 +179,7 @@ impl Device {
     #[cfg(test)]
     pub(super) unsafe fn drain_tx(self) {
         // SAFETY: caller supplies a mapped PL011 Device MMIO base.
-        unsafe { while mmio_read32(self.base + FR) & FR_BUSY != 0 {} }
+        unsafe { while !self.tx_idle() {} }
     }
 }
 
@@ -228,24 +270,51 @@ mod qemu_runtime {
         unsafe { Device::new(base).enable_rx_interrupts() };
     }
 
-    /// Drain received bytes into kernel stdin and acknowledge PL011 RX interrupts.
-    ///
+    /// Change the TX refill mask without disabling receive interrupts.
     /// # Arguments
-    /// None; the caller must be handling this UART's IRQ after configuration.
-    ///
+    /// * `enabled` - True while there are more bytes to submit to the FIFO.
     /// # Returns
-    /// Returns nothing; does nothing when unconfigured. The IRQ path allocates
-    /// nothing and reads until the receive FIFO is empty.
-    pub(crate) fn on_uart_irq() {
+    /// Nothing; one bounded MMIO write if configured, no allocation or wait.
+    pub(crate) fn tx_interrupt(enabled: bool) {
+        let base = PL011_BASE.load(Ordering::Acquire);
+        if base != 0 {
+            // SAFETY: boot-published mapping; transport serializes changes.
+            unsafe { Device::new(base).tx_interrupt(enabled) };
+        }
+    }
+
+    /// Collect a bounded RX batch from the configured PL011.
+    /// # Arguments
+    /// * `out` - Staging owned by the IRQ/discard caller, which serializes RX.
+    /// # Returns
+    /// Count and error flag, or (0, false) if unconfigured. Does not wait.
+    pub(crate) fn receive(out: &mut [u8]) -> (usize, bool) {
         let base = PL011_BASE.load(Ordering::Acquire);
         if base == 0 {
-            return;
+            return (0, false);
         }
 
-        // SAFETY: UART MMIO base is initialized from the platform PL011 range. IRQ
-        // handler drains RX FIFO without allocation and hands raw bytes to kernel
-        // stdin buffering; terminal line discipline lives in userspace.
-        unsafe { Device::new(base).drain_rx(usize::MAX) };
+        // SAFETY: the boot-published MMIO base is mapped and RX is serialized.
+        unsafe { Device::new(base).receive(out) }
+    }
+
+    /// Try a single untranslated byte without a forced write when full.
+    /// # Arguments
+    /// * `byte` - Raw byte; caller owns TX.
+    /// # Returns
+    /// None if unconfigured, otherwise the admission result. Does not wait.
+    pub(crate) fn try_tx(byte: u8) -> Option<bool> {
+        let base = PL011_BASE.load(Ordering::Acquire);
+        // SAFETY: nonzero is the validated, mapped DT alias.
+        (base != 0).then(|| unsafe { Device::new(base).try_tx(byte) })
+    }
+
+    /// # Returns
+    /// None if unconfigured, else physical TX idle state. Does not wait.
+    pub(crate) fn tx_idle() -> Option<bool> {
+        let base = PL011_BASE.load(Ordering::Acquire);
+        // SAFETY: nonzero is the validated, mapped DT alias.
+        (base != 0).then(|| unsafe { Device::new(base).tx_idle() })
     }
 
     /// Transmit one byte with bounded FIFO polling and a final fallback write.
@@ -256,7 +325,7 @@ mod qemu_runtime {
     /// # Returns
     /// Returns nothing; drops the byte when unconfigured. Polls at most
     /// `MAX_TX_SPINS` times, allocates nothing, and does not yield.
-    pub(crate) fn putc_raw(c: u8) {
+    pub(crate) fn putc_polled(c: u8) {
         let base = PL011_BASE.load(Ordering::Acquire);
         if base == 0 {
             return;
@@ -265,10 +334,14 @@ mod qemu_runtime {
         // SAFETY: `base` came from the parsed DTB PL011 `reg` property.
         unsafe {
             let uart = Device::new(base);
-            if !uart.try_putc(c, MAX_TX_SPINS) {
-                // Preserve the QEMU bring-up fallback after bounded polling.
-                uart.write_data(c);
+            for _ in 0..MAX_TX_SPINS {
+                if uart.try_tx(c) {
+                    return;
+                }
+                core::hint::spin_loop();
             }
+            // Preserve the QEMU bring-up fallback after bounded polling.
+            uart.write_data(c);
         }
     }
 }

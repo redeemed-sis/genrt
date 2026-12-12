@@ -523,6 +523,7 @@ pub extern "C" fn arch_initramfs_reserved_size() -> usize {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn arch_hard_fault() -> ! {
+    kernel::console::invalidate_raw_uart();
     // SAFETY: this path is terminal by contract; IRQ/FIQ/SError are masked first.
     unsafe {
         asm!(

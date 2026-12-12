@@ -32,6 +32,8 @@
 #define SYS_MKDIR 24
 #define SYS_UNLINK 25
 #define SYS_RMDIR 26
+#define SYS_LSEEK 27
+#define SYS_UART_OPEN 28
 
 #define GENRT_PATH_MAX 4096
 #define PATH_MAX GENRT_PATH_MAX
@@ -40,9 +42,14 @@
 #define O_WRONLY 1
 #define O_RDWR 2
 #define O_CREAT 0100
+#define O_EXCL 0200
 #define O_TRUNC 01000
 #define O_APPEND 02000
 #define O_DIRECTORY 0200000
+
+#define SEEK_SET 0
+#define SEEK_CUR 1
+#define SEEK_END 2
 
 #define DT_UNKNOWN 0
 #define DT_DIR 4
@@ -142,6 +149,17 @@ static inline int close(int fd) {
 
 static inline int fsync(int fd) {
     return (int)genrt_syscall1(SYS_FSYNC, fd);
+}
+
+static inline long lseek(int fd, long offset, int whence) {
+    return genrt_syscall3(SYS_LSEEK, fd, offset, whence);
+}
+
+/* Positive milliseconds per raw read, TX queue admission, and open.
+ * A timed-out write queued nothing and may be retried on this FD.
+ * A busy UART returns -EBUSY immediately; open_ms bounds prior TX drain. */
+static inline int genrt_uart_open(int read_ms, int write_ms, int open_ms) {
+    return (int)genrt_syscall3(SYS_UART_OPEN, read_ms, write_ms, open_ms);
 }
 
 /* Share the source's offset/endpoint state; errors are direct negative errno. */

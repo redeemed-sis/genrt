@@ -21,11 +21,37 @@ pub(crate) enum Descriptor {
     Endpoint(Box<Endpoint>),
 }
 
+impl Descriptor {
+    /// Notify private endpoints that the owning image has gone away.
+    /// # Returns
+    /// Nothing; invoked outside table locks, without allocation or blocking.
+    pub(super) fn abandon_private(&self) {
+        if let Self::Endpoint(endpoint) = self
+            && !endpoint.inherit
+        {
+            endpoint.object.abandon();
+        }
+    }
+
+    /// # Returns
+    /// True for endpoints restricted to the opening process image. Reads
+    /// immutable metadata only; no callback, locks or allocation.
+    pub(crate) fn is_image_private(&self) -> bool {
+        matches!(self, Self::Endpoint(endpoint) if !endpoint.inherit)
+    }
+}
+
 /// Non-VFS I/O contract. Callbacks run in finite IRQ-enabled task windows,
 /// outside process/scheduler/endpoint locks. State and staging are prepared at
 /// construction, never allocated per small read/write. Pending effects belong
 /// to the endpoint/request and must not be submitted twice on restart.
 pub(crate) trait IoObject: Send + Sync {
+    /// Revoke image-private resources on exit, fault or successful exec.
+    /// # Returns
+    /// Nothing. Must be idempotent across aliases; no allocation or blocking.
+    /// The process and descriptor table locks are not held.
+    fn abandon(&self) {}
+
     /// Submit/resume read or write using exclusively leased owned staging.
     /// # Arguments
     /// * `request` - Retained read/write operation and reusable staging/state.
@@ -37,6 +63,15 @@ pub(crate) trait IoObject: Send + Sync {
     /// Endpoint errno; without `wake`, unavailable I/O must return an error,
     /// never Pending. Report accepted writes exactly, including partial writes.
     fn poll(&self, request: &mut Request, wake: Option<WaitToken>) -> Poll<Result<Reply, Errno>>;
+
+    /// Consume an exact scheduler completion before re-polling a request.
+    /// # Arguments
+    /// * `request` - Leased request, including retained private progress.
+    /// * `token` - The previously submitted wait, now consumed by the caller.
+    /// * `cause` - First-wins scheduler notification or timeout.
+    /// # Returns
+    /// Nothing; default is a no-op. No descriptor locks or blocking.
+    fn resume(&self, _request: &mut Request, _token: WaitToken, _cause: WaitCause) {}
 
     /// Clear completed/abandoned progress and detach any exact registration.
     /// # Arguments
@@ -66,6 +101,7 @@ pub(crate) struct Endpoint {
     object: Arc<dyn IoObject>,
     read: bool,
     write: bool,
+    inherit: bool,
     state: SpinLock<EndpointState>,
 }
 
@@ -75,6 +111,8 @@ impl Endpoint {
     /// * `object` - Shared endpoint implementation without a VFS identity.
     /// * `read` - Read permission, checked even for zero-byte I/O.
     /// * `write` - Write permission, checked even for zero-byte I/O.
+    /// * `inherit` - True to share on fork and retain on exec; false for
+    ///   endpoint ownership restricted to the opening process image.
     /// * `request` - Prepared private state; staging is reserved here if needed.
     /// # Returns
     /// Shared descriptor with reusable storage. Allocates only in task context.
@@ -84,6 +122,7 @@ impl Endpoint {
         object: Arc<dyn IoObject>,
         read: bool,
         write: bool,
+        inherit: bool,
         mut request: Request,
     ) -> Result<Arc<Descriptor>, Errno> {
         if request.buffer.capacity() < IO_CAPACITY {
@@ -96,6 +135,7 @@ impl Endpoint {
             object,
             read,
             write,
+            inherit,
             state: SpinLock::new(EndpointState {
                 available: Some(Box::new(request)),
                 waiters: [None; KERNEL_THREAD_CAPACITY],
@@ -124,14 +164,15 @@ impl IoTransaction {
     /// Validate descriptor type/access before even zero-length operations.
     /// # Arguments
     /// * `descriptor` - Shared VFS description or path-independent endpoint.
-    /// * `operation` - I/O operation, directory enumeration or synchronization.
+    /// * `operation` - I/O operation, directory enumeration, seek or sync.
     /// * `length` - Requested staging count.
     /// # Returns
     /// Unsubmitted intent, without allocation, owner locks, or blocking. The
     /// endpoint's pure transfer-length callback selects natural partial I/O.
     /// # Errors
     /// VFS validation errors; endpoints return `EBADF` for wrong access,
-    /// `ENOTDIR` for readdir and `EINVAL` for sync/other unsupported operations.
+    /// `ENOTDIR` for readdir, `ESPIPE` for seek, and `EINVAL` for sync or other
+    /// unsupported operations.
     pub(crate) fn new(
         descriptor: Arc<Descriptor>,
         operation: Operation,
@@ -149,6 +190,7 @@ impl IoTransaction {
                     Operation::Write { .. } if endpoint.write => false,
                     Operation::Read { .. } | Operation::Write { .. } => return Err(errno::EBADF),
                     Operation::Readdir { .. } => return Err(errno::ENOTDIR),
+                    Operation::Seek { .. } => return Err(errno::ESPIPE),
                     _ => return Err(errno::EINVAL),
                 };
                 let length = endpoint.object.transfer_len(read, length).min(length);
@@ -201,6 +243,23 @@ impl IoTransaction {
                 Some(tx.length)
             }
             _ => None,
+        }
+    }
+
+    /// Deliver an exact restart cause to an endpoint with a retained lease.
+    /// # Arguments
+    /// * `token` - Wait just consumed by syscall dispatch.
+    /// * `cause` - Scheduler arbitration result for that exact wait.
+    /// # Returns
+    /// Nothing. VFS and endpoint lease waits need no callback. Called unlocked
+    /// in a task window; does not allocate or block.
+    pub(crate) fn resume(&mut self, token: WaitToken, cause: WaitCause) {
+        if let Self::Endpoint(tx) = self
+            && tx.wait == Some(token)
+            && let Some(request) = &mut tx.lease
+            && let Descriptor::Endpoint(endpoint) = tx.descriptor.as_ref()
+        {
+            endpoint.object.resume(request, token, cause);
         }
     }
 
@@ -449,7 +508,7 @@ mod tests {
         });
         let mut request = Request::new(Operation::Sync);
         request.open = Some(Box::new(Progress { submitted: false }));
-        let descriptor = Endpoint::descriptor(object.clone(), read, write, request).unwrap();
+        let descriptor = Endpoint::descriptor(object.clone(), read, write, true, request).unwrap();
         (descriptor, object, drops)
     }
 

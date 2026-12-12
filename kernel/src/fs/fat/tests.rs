@@ -831,6 +831,27 @@ fn canonical_files_share_metadata_not_positions_and_io_never_remounts() {
 }
 
 #[test]
+fn exclusive_create_rejects_long_name_case_and_short_alias_without_reopening() {
+    let (fs, _) = fixture();
+    let name = b"Exclusive long filename.bin";
+    let Reply::Pinned(node, pin) =
+        perform(&fs, ROOT, Operation::CreateExclusive(name.to_vec())).unwrap()
+    else {
+        panic!("exclusive create must return a pinned file");
+    };
+    let alias = short_alias(&fs, root_cluster(&fs), core::str::from_utf8(name).unwrap());
+    assert_ne!(alias, name);
+    for existing in [name.to_vec(), name.to_ascii_uppercase(), alias.clone()] {
+        assert!(matches!(
+            perform(&fs, ROOT, Operation::CreateExclusive(existing)),
+            Err(errno::EEXIST)
+        ));
+    }
+    assert_eq!(lookup(&fs, ROOT, &alias), Ok(node));
+    drop(pin);
+}
+
+#[test]
 fn create_and_lookup_pins_block_unlink_through_both_names() {
     let (fs, _) = fixture();
     let fs = Arc::new(fs);
@@ -1109,10 +1130,15 @@ fn file_growth_zero_fills_gaps_and_close_does_no_device_work() {
     let (fs, bytes) = fixture();
     let node = create(&fs, b"GAP.BIN");
     let mut request = Request::new(Operation::Write {
-        offset: 513,
+        offset: 16 << 20,
         append: false,
     });
     request.buffer = vec![0x55; 2];
+    assert!(matches!(poll(&fs, node, &mut request), Err(errno::ENOTSUP)));
+    request.operation = Operation::Write {
+        offset: 513,
+        append: false,
+    };
     assert!(matches!(
         poll(&fs, node, &mut request),
         Ok(Reply::Io {

@@ -216,51 +216,57 @@ pub extern "C" fn exception_entry(vector: u64, frame: *const TrapFrame) -> ! {
     let ec = esr::ec(raw_esr);
     let iss = esr::iss(raw_esr);
 
-    kernel::kprintln!();
-    kernel::error!("exception: fatal");
-    kernel::kprintln!("exception: source={source} kind={kind}");
-    kernel::kprintln!(
+    // CPU0 may never service TX again. Bypass both the normal queue and
+    // its lock, including when a fault interrupted an active raw session.
+    macro_rules! fatal {
+        ($($args:tt)*) => {
+            kernel::console::emergency_write(format_args!("{}\n", format_args!($($args)*)))
+        };
+    }
+    fatal!("\n[ERROR] exception: fatal");
+    fatal!("exception: source={source} kind={kind}");
+    fatal!(
         "exception: CurrentEL=0x{raw_current_el:016x} EL={}",
         (raw_current_el >> 2) & 0x3
     );
-    kernel::kprintln!(
+    fatal!(
         "exception: ESR_EL1=0x{raw_esr:016x} EC=0x{ec:02x} ({}) ISS=0x{iss:08x}",
         esr::ec_name(ec)
     );
-    kernel::kprintln!("exception: FAR_EL1=0x{raw_far:016x}");
-    kernel::kprintln!("exception: ELR_EL1=0x{:016x}", read_elr_el1());
-    kernel::kprintln!("exception: SPSR_EL1=0x{raw_spsr:016x}");
+    fatal!("exception: FAR_EL1=0x{raw_far:016x}");
+    fatal!("exception: ELR_EL1=0x{:016x}", read_elr_el1());
+    fatal!("exception: SPSR_EL1=0x{raw_spsr:016x}");
 
     if frame.is_null() {
-        kernel::kprintln!("exception: trap_frame=<null>");
+        fatal!("exception: trap_frame=<null>");
     } else {
         // SAFETY: exception entry assembly passes a live saved trap frame.
         let tf = unsafe { &*frame };
-        kernel::kprintln!(
+        fatal!(
             "exception: tf.x0=0x{:016x} tf.x1=0x{:016x} tf.x2=0x{:016x} tf.x3=0x{:016x}",
             tf.x[0],
             tf.x[1],
             tf.x[2],
             tf.x[3]
         );
-        kernel::kprintln!(
+        fatal!(
             "exception: tf.x29=0x{:016x} tf.x30=0x{:016x}",
             tf.x[29],
             tf.x[30]
         );
-        kernel::kprintln!(
+        fatal!(
             "exception: tf.mode={:?} tf.sp=0x{:016x} tf.kernel_sp=0x{:016x}",
             tf.frame_mode(),
             tf.sp,
             tf.kernel_sp
         );
-        kernel::kprintln!(
+        fatal!(
             "exception: tf.elr=0x{:016x} tf.spsr=0x{:016x}",
             tf.elr,
             tf.spsr
         );
         if is_lower_el_vector(vector) {
-            kernel::kprintln!("exception: saved SP_EL0=0x{:016x}", tf.sp);
+            fatal!("exception: saved SP_EL0=0x{:016x}", tf.sp);
         }
     }
 

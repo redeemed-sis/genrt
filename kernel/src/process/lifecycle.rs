@@ -81,6 +81,7 @@ pub(super) fn finish_current_process(
     };
     {
         let _window = crate::sync::task::TaskWindow::enter();
+        files.fds.abandon_private();
         drop(files);
     }
     match status {

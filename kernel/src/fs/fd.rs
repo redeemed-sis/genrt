@@ -80,6 +80,49 @@ pub(crate) struct FdTable {
 }
 
 impl FdTable {
+    /// Snapshot slots for a child without sharing image-private endpoints.
+    /// # Returns
+    /// Same slot numbers for inherited references, holes for private aliases.
+    /// Bounded reference cloning, with no callbacks or allocation.
+    pub(crate) fn for_fork(&self) -> Self {
+        Self {
+            entries: core::array::from_fn(|i| {
+                self.entries[i]
+                    .as_ref()
+                    .filter(|descriptor| !descriptor.is_image_private())
+                    .cloned()
+            }),
+        }
+    }
+
+    /// Signal loss of the owner to private endpoints in a detached table.
+    /// # Returns
+    /// Nothing. Bounded and allocation-free; invoke only outside process locks.
+    pub(crate) fn abandon_private(&self) {
+        for descriptor in self.entries.iter().flatten() {
+            descriptor.abandon_private();
+        }
+    }
+
+    /// Detach every image-private alias at successful exec commit.
+    /// # Returns
+    /// Removed references for destruction outside process ownership, preserving
+    /// other slots. Bounded and allocation-free; does not invoke callbacks.
+    pub(crate) fn detach_image_private(&mut self) -> Self {
+        Self {
+            entries: core::array::from_fn(|i| {
+                if self.entries[i]
+                    .as_ref()
+                    .is_some_and(|fd| fd.is_image_private())
+                {
+                    self.entries[i].take()
+                } else {
+                    None
+                }
+            }),
+        }
+    }
+
     /// Check whether no descriptor references remain.
     /// # Returns
     /// True for an empty table; bounded and allocation-free, without callbacks.
@@ -220,16 +263,16 @@ impl Open {
     /// Owned transaction; may allocate, does not block or touch process state.
     /// # Errors
     /// Path validation errors, or `EINVAL` for truncate without write access
-    /// or create combined with directory-only access.
+    /// or create combined with directory-only access, or exclusive without create.
     pub(crate) fn new(cwd: Location, path: &[u8], flags: OpenFlags) -> Result<Self, Errno> {
         if flags.truncate && !flags.write {
             return Err(errno::EINVAL);
         }
-        if flags.create && flags.directory {
+        if flags.create && flags.directory || flags.exclusive && !flags.create {
             return Err(errno::EINVAL);
         }
         Ok(Self {
-            resolver: Resolver::new(cwd, path, flags.create)?,
+            resolver: Resolver::for_open(cwd, path, flags)?,
             location: None,
             request: None,
             flags,
@@ -388,6 +431,7 @@ impl Transaction {
                     return Err(errno::EISDIR);
                 }
             }
+            Operation::Seek { .. } if kind == Kind::Directory => return Err(errno::EISDIR),
             Operation::Seek { .. } | Operation::Sync | Operation::Stat => {}
             _ => return Err(errno::EINVAL),
         }

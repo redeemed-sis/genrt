@@ -1,18 +1,9 @@
 //! Compile the actual boot backend on the host with strict, thread-local MMIO.
 //! This checks register selection and polling, not physical electrical behavior.
 
-extern crate self as kernel;
-
-
 mod mmu {
     pub fn phys_to_hva(address: usize) -> usize {
         address
-    }
-}
-
-mod console {
-    pub fn on_stdin_byte(byte: u8) {
-        super::REGISTERS.with_borrow_mut(|r| r.received.push(byte));
     }
 }
 
@@ -40,7 +31,6 @@ struct Registers {
     values: HashMap<usize, VecDeque<u32>>,
     writes: Vec<(usize, u32)>,
     reads: usize,
-    received: Vec<u8>,
 }
 
 thread_local! {
@@ -106,9 +96,9 @@ fn mini_inherits_configuration_and_polls_before_write_and_drain() {
     let port = unsafe { uart::initialize(&ranges()) }.unwrap();
     assert!(matches!(port, uart::Port::Mini(_)));
     no_writes();
-    set(0x3f215054, &[0, 0x20, 0x20, 0x60]);
+    set(0x3f215064, &[0, 1 << 1, 1 << 1, 1 << 9]);
     unsafe {
-        port.putc(b'M');
+        port.putc_polled(b'M');
         port.drain();
     }
     REGISTERS.with_borrow(|r| assert_eq!(r.writes, [(0x3f215040, u32::from(b'M'))]));
@@ -122,7 +112,7 @@ fn pl011_inherits_configuration_and_polls_before_write_and_drain() {
     no_writes();
     set(0x3f201018, &[0x20, 0, 8, 0]);
     unsafe {
-        port.putc(b'P');
+        port.putc_polled(b'P');
         port.drain();
     }
     REGISTERS.with_borrow(|r| assert_eq!(r.writes, [(0x3f201000, u32::from(b'P'))]));
@@ -190,7 +180,7 @@ fn uart_register_accesses_follow_supplied_bases() {
     set(shifted.pl011 + 0x2c, &[0x70]);
     let pl011 = unsafe { uart::initialize(&shifted) }.unwrap();
     set(shifted.pl011 + 0x18, &[0]);
-    unsafe { pl011.putc(b'P') };
+    unsafe { pl011.putc_polled(b'P') };
     REGISTERS.with_borrow(|r| {
         assert_eq!(r.writes, [(shifted.pl011, u32::from(b'P'))]);
     });
@@ -201,8 +191,8 @@ fn uart_register_accesses_follow_supplied_bases() {
     set(shifted.mini + 0x20, &[3]);
     set(shifted.mini + 0x0c, &[3]);
     let mini = unsafe { uart::initialize(&shifted) }.unwrap();
-    set(shifted.mini + 0x14, &[0x20]);
-    unsafe { mini.putc(b'M') };
+    set(shifted.mini + 0x24, &[1 << 1]);
+    unsafe { mini.putc_polled(b'M') };
     REGISTERS.with_borrow(|r| {
         assert_eq!(r.writes, [(shifted.mini, u32::from(b'M'))]);
     });
@@ -221,23 +211,54 @@ fn runtime_routes_receives_and_bounds_output_for_both_ports() {
         uart::runtime::init_once();
         assert_eq!(uart::runtime::gpu_irq(), irq);
         uart::runtime::enable_rx_interrupts();
+        let (mask, rx, tx) = if irq == 29 {
+            (data + 4, 1, 2)
+        } else {
+            (data + 0x38, 0x7d0, 1 << 5)
+        };
+        uart::runtime::tx_interrupt(true);
+        uart::runtime::tx_interrupt(false);
+        REGISTERS.with_borrow(|r| {
+            assert!(r.writes.ends_with(&[(mask, rx), (mask, rx | tx), (mask, rx)]));
+        });
         let empty = if irq == 29 { 0 } else { 1 << 4 };
+        if irq == 57 {
+            set(0x3f201004, &[0]); // RSR
+            set(0x3f20103c, &[0]); // RIS
+        }
         set(status, &[ready, ready, empty]);
         set(data, &[b'a' as u32, b'\n' as u32]);
-        uart::runtime::on_uart_irq();
-        REGISTERS.with_borrow(|r| assert_eq!(r.received, b"a\n"));
+        let mut bytes = [0; 64];
+        assert_eq!(uart::runtime::receive(&mut bytes), (2, false));
+        assert_eq!(&bytes[..2], b"a\n");
 
         // A permanently asserted RX source must not trap the CPU in one IRQ.
         set(status, &[ready]);
-        uart::runtime::on_uart_irq();
-        REGISTERS.with_borrow(|r| assert_eq!(r.received.len(), 66));
+        assert_eq!(uart::runtime::receive(&mut bytes), (64, false));
+
+        if irq == 29 {
+            set(status, &[3, 0]); // LSR data ready and overrun
+            set(0x3f215064, &[0, 1 << 1, 1 << 9]);
+        } else {
+            set(status, &[0, 1 << 4, 1 << 5, 0, 0]);
+            set(data, &[0x800 | 0xab]); // DR overrun and associated byte
+        }
+        assert_eq!(uart::runtime::receive(&mut bytes), (1, true));
+        assert_eq!(uart::runtime::try_tx(0x0d), Some(false));
+        assert_eq!(uart::runtime::try_tx(0x0a), Some(true));
+        assert_eq!(uart::runtime::tx_idle(), Some(true));
+        REGISTERS.with_borrow(|r| assert_eq!(r.writes.last(), Some(&(data, 0x0a))));
 
         REGISTERS.with_borrow_mut(|r| {
             r.reads = 0;
             r.writes.clear();
         });
-        set(status, &[if irq == 29 { 0 } else { 1 << 5 }]);
-        uart::runtime::putc_raw(b'x');
+        if irq == 29 {
+            set(0x3f215064, &[0]);
+        } else {
+            set(status, &[1 << 5]);
+        }
+        uart::runtime::putc_polled(b'x');
         REGISTERS.with_borrow(|r| {
             assert_eq!(r.reads, 100_000);
             assert!(r.writes.is_empty());

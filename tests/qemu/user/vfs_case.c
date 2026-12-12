@@ -484,7 +484,7 @@ static int deferred_mutations(void) {
     CHECK(sched_setforkaffinity(1) == 0);
     pid_t child = fork(); CHECK(child >= 0);
     if (child == 0) {
-        int fd = open(A "/deferred-record", O_CREAT | O_RDWR | O_TRUNC);
+        int fd = open(A "/deferred-record", O_CREAT | O_EXCL | O_RDWR | O_TRUNC);
         CHECK(fd >= 3 && mutation_progress(3) == 0);
         CHECK(write(fd, "old", 3) == 3 && mutation_progress(4) == 0 && close(fd) == 0);
         fd = open(A "/deferred-record", O_WRONLY | O_TRUNC);
@@ -493,7 +493,12 @@ static int deferred_mutations(void) {
         fd = open(A "/deferred-record", O_WRONLY | O_APPEND);
         CHECK(fd >= 3 && mutation_progress(8) == 0);
         CHECK(write(fd, "BC", 2) == 2 && mutation_progress(9) == 0);
-        CHECK(write(fd, "DE", 2) == 2 && mutation_progress(10) == 0 && close(fd) == 0);
+        CHECK(write(fd, "DE", 2) == 2 && mutation_progress(10) == 0);
+        /* This fixture defers each seek completion until after SVC restart. */
+        int alias = dup(fd);
+        CHECK(alias >= 3 && lseek(fd, -2, SEEK_END) == 3);
+        CHECK(lseek(alias, 1, SEEK_CUR) == 4 && close(alias) == 0);
+        CHECK(close(fd) == 0);
         return 0;
     }
     unsigned long published = 0;

@@ -204,7 +204,7 @@ fn fork_snapshot_current() -> Result<ForkSnapshot, errno::Errno> {
         .cwd
         .clone()
         .ok_or(errno::EINVAL)?;
-    let fds = slot.process.resources.files.fds.clone();
+    let fds = slot.process.resources.files.fds.for_fork();
     Ok(ForkSnapshot {
         parent_pid,
         user_image,
