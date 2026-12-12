@@ -18,8 +18,8 @@ configuration does not override that choice.
 
 | Role | Model | Reasoning | Purpose |
 | --- | --- | --- | --- |
-| `architect` | `gpt-6.2-astra` | `high` | Cross-layer ownership and architecture analysis |
-| `reviewer` | `gpt-6.2-astra` | `high` | Independent correctness and invariant review |
+| `architect` | `gpt-6.3-astra` | `high` | Cross-layer ownership and architecture analysis |
+| `reviewer` | `gpt-6.3-astra` | `high` | Independent correctness and invariant review |
 | `developer` | `gpt-6.2-sol` | `high` | Focused implementation after discovery |
 | `tester` | `gpt-6.2-sol` | `medium` | Verification, regression checks, and artifact diagnosis |
 | `explorer` | `gpt-6.2-sol` | `medium` | Bounded source and caller discovery |
