@@ -85,6 +85,20 @@ args = ["rmdir", "/bin"]
 expected_exit = 1
 
 [[invocation]]
+program = "send"
+case = "production-send-usage"
+path = "/bin/send"
+args = ["send"]
+expected_exit = 1
+
+[[invocation]]
+program = "recv"
+case = "production-recv-usage"
+path = "/bin/recv"
+args = ["recv"]
+expected_exit = 1
+
+[[invocation]]
 program = "reboot"
 case = "production-reboot-terminal"
 path = "/bin/reboot"

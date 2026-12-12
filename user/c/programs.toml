@@ -87,6 +87,20 @@ contract = "userspace"
 contract_case = "production-rmdir-readonly"
 
 [[program]]
+name = "send"
+source = "user/c/send.c"
+install = "bin/send"
+contract = "userspace"
+contract_case = "production-send-usage"
+
+[[program]]
+name = "recv"
+source = "user/c/recv.c"
+install = "bin/recv"
+contract = "userspace"
+contract_case = "production-recv-usage"
+
+[[program]]
 name = "reboot"
 source = "user/c/reboot.c"
 install = "bin/reboot"

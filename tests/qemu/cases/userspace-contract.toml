@@ -30,6 +30,11 @@ subject = "descriptors"
 [[steps]]
 action = "expect_case"
 producer = "api-supervisor"
+subject = "raw-descriptors"
+
+[[steps]]
+action = "expect_case"
+producer = "api-supervisor"
 subject = "directory-io"
 
 [[steps]]
@@ -136,3 +141,13 @@ subject = "production-rm-readonly"
 action = "expect_case"
 producer = "api-supervisor"
 subject = "production-rmdir-readonly"
+
+[[steps]]
+action = "expect_case"
+producer = "api-supervisor"
+subject = "production-send-usage"
+
+[[steps]]
+action = "expect_case"
+producer = "api-supervisor"
+subject = "production-recv-usage"

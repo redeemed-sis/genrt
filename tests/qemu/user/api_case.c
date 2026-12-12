@@ -43,6 +43,48 @@ static int fd_exec_probe(void) {
            && write(1, bytes, 0) == -GENRT_EBADF ? 0 : 1;
 }
 
+static int open_test_uart(void) {
+    return genrt_uart_open(10, 250, 1000);
+}
+
+static int raw_descriptors(void) {
+    char byte;
+    if (genrt_uart_open(0, 250, 1000) != -GENRT_EINVAL
+        || genrt_uart_open(10, -1, 1000) != -GENRT_EINVAL
+        || genrt_syscall3(SYS_UART_OPEN, 10, 250, (1L << 32) + 1) != -GENRT_EINVAL)
+        return 8;
+    int fd = open_test_uart();
+    int alias = dup(fd);
+    if (fd < 0 || alias < 0 || open_test_uart() != -GENRT_EBUSY
+        || write(1, "!", 1) != -GENRT_EBUSY || read(0, &byte, 1) != -GENRT_EBUSY)
+        return 1;
+    /* No serial input in this contract. A timeout must not revoke the session. */
+    if (read(fd, &byte, 1) != -GENRT_ETIMEDOUT
+        || read(alias, &byte, 1) != -GENRT_ETIMEDOUT) return 9;
+    pid_t pid = fork();
+    if (pid < 0) return 2;
+    if (pid == 0) _exit(close(alias) == -GENRT_EBADF && close(fd) == -GENRT_EBADF
+                        && open_test_uart() == -GENRT_EBUSY ? 0 : 1);
+    int status;
+    if (waitpid(pid, &status, 0) != pid || status || close(fd)
+        || open_test_uart() != -GENRT_EBUSY || close(alias)) return 3;
+    for (int fault = 0; fault <= 1; ++fault) {
+        pid = fork();
+        if (pid < 0) return 4;
+        if (pid == 0) {
+            if (open_test_uart() < 0) _exit(2);
+            if (fault) __builtin_trap();
+            _exit(0);
+        }
+        if (waitpid(pid, &status, 0) != pid || (fault ? !status : status)) return 5;
+    }
+    fd = open_test_uart();
+    if (fd < 0) return 6;
+    char *args[] = {"api-case", "raw-exec-probe", NULL};
+    execve("/.__genrt_test__/bin/api-case", args, NULL);
+    return 7;
+}
+
 static int descriptors(void) {
     const char *path = "/.__genrt_test__/fixtures/known-content";
     char bytes[8];
@@ -560,6 +602,10 @@ int main(int argc, char **argv) {
     }
     if (strcmp(argv[1], "descriptors") == 0) return descriptors();
     if (strcmp(argv[1], "fd-exec-probe") == 0) return fd_exec_probe();
+    if (strcmp(argv[1], "raw-descriptors") == 0) return raw_descriptors();
+    if (strcmp(argv[1], "raw-exec-probe") == 0) {
+        return close(3) == -GENRT_EBADF && open_test_uart() == 3 ? 0 : 1;
+    }
     if ((strcmp(argv[1], "directory-io") == 0)) {
         return directory_io();
     }
