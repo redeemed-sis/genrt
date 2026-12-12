@@ -284,6 +284,10 @@ fn check_user_support() -> Result<()> {
     ] {
         check_user_host_program(directory, name, wrap_write)?;
     }
+    run_checked(
+        Command::new("python3").arg("tests/user/ymodem.py"),
+        "YMODEM host interoperability and error paths",
+    )?;
     println!(
         "userspace support, init/fstab, shell input/redirection, rtbench, and clock host tests passed"
     );
