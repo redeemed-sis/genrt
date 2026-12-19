@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, ensure};
+use sha2::{Digest, Sha256};
 
 use crate::artifacts::{AARCH64_TARGET, verify_kernel_composition};
 
@@ -41,8 +42,8 @@ pub(crate) struct Artifacts {
 /// Returns `Ok(())` after building the release staticlib in a separate Cargo
 /// target directory, linking without section GC, verifying boot autonomy, and
 /// packaging kernel, board DTB, and production initramfs in one deterministic
-/// FIT. Prints the
-/// upload path and boot command. No serial port is opened and no board/storage
+/// FIT. Writes its SHA-256 sidecar and prints the upload path and boot
+/// command. No serial port is opened and no board/storage
 /// state is modified.
 ///
 /// # Errors
@@ -162,11 +163,17 @@ fn build_inner(wake_profile: bool, prebuilt_initramfs: Option<&Path>) -> Result<
     let tree = fs::read(&dtb)?;
     verify_fit(&image, &payload, &tree, &initramfs)?;
     build_fit(root, "repeat.itb")?;
+    let verified = fs::read(&image)?;
     ensure!(
-        fs::read(&image)? == fs::read(root.join("repeat.itb"))?,
+        verified == fs::read(root.join("repeat.itb"))?,
         "FIT serialization is not deterministic"
     );
     fs::remove_file(root.join("repeat.itb"))?;
+    // Let a later deployment verify its private copy against these exact bytes.
+    fs::write(
+        image.with_extension("itb.sha256"),
+        format!("{:x}  genrt-{name}.itb\n", Sha256::digest(&verified)),
+    )?;
     println!("built {}", elf.display());
     println!("UART transfer: {} -> 0x{:08x}", image.display(), FIT_UPLOAD);
     println!("U-Boot: bootm {:08x}", FIT_UPLOAD);
