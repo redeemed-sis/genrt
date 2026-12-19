@@ -88,7 +88,9 @@ cargo xtask build-raspberrypi-3b-plus
 ```
 
 See the [Raspberry Pi 3B+ bootstrap guide](arch/aarch64/platform/raspberrypi-3b-plus/README.md)
-for UART upload, microSD installation, and automatic boot with `boot.scr`.
+for UART upload, microSD installation and
+[TFTP development boot](arch/aarch64/platform/raspberrypi-3b-plus/README.md#development-boot-over-tftp)
+with automatic microSD fallback.
 
 Initial physical-board checks cover periodic userspace workloads and the
 sleep submission -> timer IRQ -> idle wake -> EL0 return path. See

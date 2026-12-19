@@ -11,8 +11,8 @@ on CPU1 and CPU3; those are distinct from emulator validation and do not
 certify worst-case timing. The [wake-profile comparison](../../../../docs/wake-profiling.md#wait-layout-and-dispatch-hardware-check-agent-executed)
 also records agent-executed physical UART runs with exact FIT identities.
 Capture the serial log and repeat cold boot on
-the real board. Choose UART transfer for RAM-only iterations or
-copy the FIT onto the existing microSD boot partition for persistent loading.
+the real board. For RAM-only iterations choose [TFTP](#development-boot-over-tftp)
+or [UART](#boot-over-uart). Keep a known-good FIT on [microSD](#boot-from-microsd).
 
 ## Build
 
@@ -36,7 +36,8 @@ Outputs under `target/raspberrypi-3b-plus/`:
 | `genrt-raspberrypi-3b-plus.dtb` | Repository board tree |
 | `initramfs.cpio` | Production /init initializer, /bin/shell and utilities |
 | `initramfs.manifest.json` | Verified archive inventory |
-| `genrt-raspberrypi-3b-plus.itb` | Kernel + DTB + initramfs; transfer over UART or copy to microSD |
+| `genrt-raspberrypi-3b-plus.itb` | Kernel + DTB + initramfs for UART, TFTP or microSD |
+| `genrt-raspberrypi-3b-plus.itb.sha256` | Local digest of the verified FIT for staging |
 
 The builder checks boot autonomy, retained symbols, production policy, ARM64
 metadata, address bounds, exact FIT component bytes/CRC32 and repeat serialization.
@@ -191,17 +192,31 @@ make -C "$pi_bootstrap_dir/u-boot" CROSS_COMPILE=aarch64-linux-gnu- \
 "$pi_bootstrap_dir/u-boot/scripts/config" \
   --file "$pi_bootstrap_dir/u-boot/.config" \
   --enable FIT --enable HASH --enable BOOTMETH_SCRIPT \
-  --enable CMD_SOURCE --enable LEGACY_IMAGE_FORMAT
+  --enable CMD_SOURCE --enable LEGACY_IMAGE_FORMAT \
+  --enable USB_ETHER_LAN75XX --enable USB_ETHER_LAN78XX \
+  --enable CMD_TFTPBOOT --enable NET_TFTP_VARS --enable CMD_IMI \
+  --disable TOOLS_KWBIMAGE --disable TOOLS_LIBCRYPTO
 make -C "$pi_bootstrap_dir/u-boot" CROSS_COMPILE=aarch64-linux-gnu- \
   olddefconfig
+scripts/hardware/raspberrypi-3b-plus/check-uboot.sh "$pi_bootstrap_dir/u-boot/.config"
 make -C "$pi_bootstrap_dir/u-boot" CROSS_COMPILE=aarch64-linux-gnu- \
   -j"$(nproc)"
-cp "$pi_bootstrap_dir/u-boot/u-boot.bin" "$pi_boot_mount/u-boot.bin"
+# On a new card only. Do not silently replace a working loader.
+cp -n "$pi_bootstrap_dir/u-boot/u-boot.bin" "$pi_boot_mount/u-boot.bin"
 ```
 
 FIT support is required for `genrt.itb`; CRC32 is enabled by this U-Boot
 configuration. Script support and the legacy image format allow the packaged
 `boot.scr` used below. No custom firmware stub or PSCI implementation is needed.
+Disabling the optional host KWB/signing tools avoids unresolved OpenSSL
+`ENGINE_*` symbols on newer Arch systems. This does not disable target FIT
+verification. Use the distribution's `mkimage` for genrt.
+
+On an existing card first check the installed loader over UART. If replacement
+is necessary, back up `u-boot.bin` to a new host directory, verify it with
+`cmp`, then explicitly copy the new binary, compare, sync and unmount. Keep
+the working binary available to restore with a card reader. Do not replace
+firmware, `config.txt`, the fallback FIT or the existing script for this step.
 
 ### Create config.txt
 
@@ -374,43 +389,241 @@ reboot, not explicit fsync, host checksum agreement, or power-loss recovery.
 
 ### Configure automatic boot
 
-After manual boot succeeds, create a host text file named `boot.cmd` with:
-
-```text
-if load mmc 0:1 01000000 /genrt.itb; then
-    bootm 01000000
-fi
-```
-
-Package it as a U-Boot script image and inspect the result:
+The [default microSD script](../../../../scripts/hardware/raspberrypi-3b-plus/boot-default.cmd)
+loads `/genrt.itb` from `mmc 0:1` without starting the network. After manual
+boot succeeds, package it on the host from the repository root:
 
 ```bash
-mkimage -A arm64 -T script -C none -n genrt -d boot.cmd boot.scr
-mkimage -l boot.scr
+sd_work=$(mktemp -d)
+scripts/hardware/raspberrypi-3b-plus/boot-script.sh --default "$sd_work/boot.scr"
+mkimage -l "$sd_work/boot.scr"
 ```
 
 Remount the card after the manual boot check. Copy the generated `boot.scr` to
 the root of the same FAT partition, using `pi_boot_mount` from above:
 
 ```bash
-cp boot.scr "$pi_boot_mount/boot.scr"
+cp -n "$sd_work/boot.scr" "$pi_boot_mount/boot.scr"
 sync
 ```
 
-Back up any existing boot script before replacing it, then unmount the card.
+The command skips an existing script. Back it up before explicitly replacing
+it, then unmount the card.
 Renaming the plain text file to `boot.scr` is insufficient: `source` requires
 a script image and otherwise reports `Wrong image format for "source" command`.
 
-Automatic discovery requires `CONFIG_BOOTMETH_SCRIPT`, `CONFIG_CMD_SOURCE`,
-`CONFIG_LEGACY_IMAGE_FORMAT`, and a `bootcmd` using `bootflow scan`, as in the
-observed U-Boot build. Its script boot method searches `/` and `/boot/` for
-`boot.scr.uimg` first, then `boot.scr`. Check for an older `boot.scr.uimg` or
+Automatic discovery uses `CONFIG_BOOTMETH_SCRIPT`, `CONFIG_LEGACY_IMAGE_FORMAT`
+and a `bootcmd` using `bootflow scan`, as in the observed U-Boot build.
+`CONFIG_CMD_SOURCE` allows manual script testing. The script method searches
+`/` then `/boot/`, trying `boot.scr.uimg` before `boot.scr` in each directory.
+Check for an older `boot.scr.uimg` or
 other boot configurations if another image is selected. This procedure needs
 no `saveenv`; remove the generated boot script to undo automatic genrt loading.
 
+## Development boot over TFTP
+
+Use a **trusted, isolated Ethernet link**. TFTP has no authentication or
+encryption. The host checks SHA-256 against its build; U-Boot checks CRC32,
+not the identity of the sender. Only U-Boot uses Ethernet. The firmware,
+loader and known-good fallback FIT remain on the card. Ordinary iterations
+replace one file on the host and reboot the board.
+
+### Prepare the host
+
+In addition to the [build dependencies](#build), install the optional tools:
+
+| Host | Command |
+| --- | --- |
+| Arch Linux | `sudo pacman -S --needed dnsmasq iproute2 uboot-tools dtc` |
+| Ubuntu 24.04 / 26.04 | `sudo apt install dnsmasq-base iproute2 u-boot-tools device-tree-compiler` |
+
+Use Bash on a systemd host. Do not enable the system dnsmasq service. Connect
+the Pi directly to an unused Ethernet port, keeping UART for control. Run from
+the repository root in one shell. Replace `enp45s0` with that port; first
+check that the example /24 does not overlap another network.
+
+```bash
+pi=scripts/hardware/raspberrypi-3b-plus
+work="$PWD/target/hardware/pi-tftp"
+root="$work/tftp"
+iface=enp45s0
+server=192.168.10.1
+client=192.168.10.2
+ip -br addr
+ip -4 route
+mkdir -p -m 700 "$root"
+# Only if the dedicated link is down or the address is absent:
+sudo ip link set dev "$iface" up
+sudo ip addr add "$server/24" dev "$iface"
+```
+
+Keep the TFTP root private to the build user and dedicated to FITs. Do not
+point it at the project, a home directory, the card or a general file share.
+
+```bash
+"$pi/deploy.sh" "$root"
+"$pi/tftp.sh" start "$iface" "$server" "$root"
+"$pi/tftp.sh" status
+```
+
+Run these scripts **without** a sudo prefix. Start/stop use sudo internally
+for one transient `genrt-pi-tftp-$UID.service`. It runs as you with permission
+to bind UDP/69, ignores the system configuration and provides read-only
+[dnsmasq TFTP](https://thekelleys.org.uk/dnsmasq/docs/dnsmasq-man.html)
+on the selected IP and interface only. No DNS, DHCP, firewall changes,
+permanent service or persistent IP configuration are needed.
+
+### Check U-Boot and try a RAM boot
+
+For a local U-Boot build run `"$pi/check-uboot.sh" ../u-boot/.config`
+after `olddefconfig`. See [rebuild instructions](#build-and-install-u-boot).
+The Pi 3B+ LAN7515 hub exposes a **LAN7800** Ethernet function
+(`0424:7800`, `CONFIG_USB_ETHER_LAN78XX`). LAN75xx is a separate driver:
+the example enables both, but LAN75xx alone will not drive this board.
+An initial `No ethernet found` before USB enumeration is not conclusive.
+Stop autoboot over UART and check the actual loader:
+
+```text
+version
+printenv bootcmd boot_targets scriptaddr
+usb start
+usb tree
+net list
+setenv autostart no
+setenv verify yes
+setenv ipaddr 192.168.10.2
+setenv serverip 192.168.10.1
+setenv netmask 255.255.255.0
+setenv netretry no
+ping 192.168.10.1
+tftpboot 01000000 192.168.10.1:genrt.itb
+```
+
+Only after a successful transfer matching the byte count from `deploy.sh`,
+run `iminfo 01000000`. Require all three CRCs to pass before
+`bootm 01000000`. Do not use stale RAM after a failed download. These settings
+are volatile: do not run `saveenv`.
+
+### Run TFTP manually alongside the default boot script
+
+To keep microSD autoboot, install the TFTP script under a separate name.
+With the boot partition mounted on the host, use the variables from
+[host setup](#prepare-the-host):
+
+```bash
+"$pi/boot-script.sh" "$work/tftp.scr" "$server" "$client"
+cp -n "$work/tftp.scr" "$pi_boot_mount/tftp.scr"
+sync
+```
+
+Unmount the card and put it back in the Pi. Interrupt autoboot and run:
+
+```text
+fatload mmc 0:1 ${scriptaddr} /tftp.scr && source ${scriptaddr}
+```
+
+This script still falls back to microSD if TFTP fails. On the next reset,
+U-Boot runs the unchanged `boot.scr` unless you interrupt autoboot again.
+
+### Enable automatic TFTP boot
+
+Keep a working `/genrt.itb` on the [microSD boot partition](#copy-the-fit).
+Edit the [boot.cmd template](../../../../scripts/hardware/raspberrypi-3b-plus/boot.cmd)
+to change the boot sequence. The generator substitutes the four `@...@`
+parameters, leaves U-Boot variables intact and packages the result with
+`mkimage`. Choose a fresh output path; existing files are not overwritten:
+
+```bash
+"$pi/boot-script.sh" "$work/boot.scr" "$server" "$client" genrt.itb 0:1
+mkimage -l "$work/boot.scr"
+```
+
+The last two arguments are optional: the TFTP basename and fallback
+`MMC_DEVICE:MBR_PARTITION`. Use the same basename as the second argument of
+`deploy.sh` if changing it. The on-card filename remains `/genrt.itb`.
+To try the script without writing the card, use `loady 05400000` and the
+[UART sender](#boot-over-uart) to transfer **boot.scr**, then run
+`iminfo 05400000` and `source 05400000` (check `scriptaddr` first).
+
+For automatic discovery, mount the card on the host as described above.
+Check for [higher-priority scripts](#configure-automatic-boot) and keep the
+original on the host. This is the one explicit script replacement:
+
+```bash
+backup=$(mktemp -d "$work/previous.XXXXXXXX")
+if [[ -f "$pi_boot_mount/boot.scr" ]]; then
+    cp "$pi_boot_mount/boot.scr" "$backup/boot.scr" &&
+        cmp "$backup/boot.scr" "$pi_boot_mount/boot.scr" || exit 1
+fi
+cp "$work/boot.scr" "$pi_boot_mount/boot.scr" &&
+    cmp "$work/boot.scr" "$pi_boot_mount/boot.scr" &&
+    sync && sudo umount "$pi_boot_mount"
+```
+
+On reboot the existing `bootflow scan` discovers the packaged script. It
+starts USB, downloads the FIT to `0x01000000`, checks that the FIT length
+equals the received length and runs `iminfo` before `bootm`. On failure it
+tries the local FIT with the same checks. If both attempts return, the script
+exits with failure. Manual `source` returns to the prompt; automatic scans may
+try later targets before returning to the prompt (Ctrl-C interrupts scanning).
+No script can recover after a kernel hang or a reset during handoff.
+
+### Update, diagnose and stop
+
+- After edits, run `"$pi/deploy.sh" "$root"`, then `reboot` at the genrt
+  shell. No server restart or card write is needed. Use `--stage-only` before
+  the root to republish the last verified build. The helper validates a
+  temporary copy (size below 16 MiB, SHA-256 and board configuration) and
+  renames it over the old image. Record the printed hash and size.
+- For link problems check `ip -br link`, `usb reset`, `usb info` and
+  `net list` after enumeration. Allow time for PHY negotiation. Check both
+  addresses, the cable and host firewall policy. ICMP may be blocked even
+  when TFTP works. TFTP uses UDP/69 and a separate transfer port. Do not
+  disable the firewall globally.
+- Check `ss -lun 'sport = :69'`, `journalctl -u "genrt-pi-tftp-$UID"`,
+  root permissions and exact filename. For a bad checksum rebuild and
+  redeploy. For an unexpected boot source check `printenv bootcmd boot_targets`,
+  `fatls mmc 0:1` and `mkimage -l`. A plain text script is not a script image.
+- Run `"$pi/test.sh"` after a build for unprivileged host checks. To test
+  fallback, stop TFTP and reboot with the card installed. Interrupt autoboot
+  for [UART recovery](#boot-over-uart). To undo installation, restore the
+  saved script (or remove only the newly installed one if none existed).
+
+```bash
+"$pi/tftp.sh" stop
+# Only remove the address if you added it for this test:
+sudo ip addr del "$server/24" dev "$iface"
+```
+
+### Physical TFTP verification
+
+On 2026-12-12 a Pi 3B+ running the existing U-Boot 2026.07 used a direct
+Ethernet link, Arch Linux with dnsmasq 2.93, and UART at 115200 8N1.
+`usb info` identified `0424:7800`, `net list` showed `lan78xx_eth` and
+`ping 192.168.10.1` succeeded from `192.168.10.2`. A separate pinned build
+with both LAN drivers passed the configuration check and linked both
+drivers; the installed U-Boot binary was not replaced.
+
+The manual `tftpboot` above transferred 1,390,392 bytes. U-Boot's
+`crc32 01000000 ${filesize}` matched the host (`731f2fcd`). FIT SHA-256:
+`36ce6dfc2a80c4880f204c6496558912a3496fbfb5e425d48348da0d3be5014a`.
+
+| Test | Result |
+| --- | --- |
+| `loady 05400000`, then `source 05400000` | All three FIT CRCs passed; shell ran `ls /bin` |
+| Temporary `boot.scr`, then `reset` | Automatic TFTP, 10.6 MiB/s, 20 initramfs files, shell |
+| Host FIT unavailable, then `reboot` | TFTP file-not-found, verified 1,346,008-byte FIT on `mmc 0:1`, 18 files, shell |
+| Repeat `deploy.sh`, then `reboot` | Same SHA-256, automatic TFTP at 11.3 MiB/s, shell; no server restart or card update |
+| UART restore, then `reset` | Original 136-byte script compared byte-for-byte, CRC32 `41d488fd`; original microSD boot reached shell |
+
+With the server offline, the RAM script also fell back after bounded
+retries. A separate `source` test with a missing remote file and absent
+`mmc 0:4` returned to the U-Boot prompt. No `saveenv` was used.
+The reported rates are U-Boot transfer rates, not full reboot times.
+
 ## Verify runtime
 
-Both loading paths should reach normal kernel initialization, four scheduler
+All loading paths should reach normal kernel initialization, four scheduler
 CPUs, initramfs mount, and `/init` executing `/bin/shell`. Logs are diagnostic milestones,
 not a machine test protocol.
 

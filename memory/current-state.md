@@ -16,9 +16,11 @@ accepted ADRs remain authoritative when details differ.
 
 ## Hardware bring-up
 
-- A 64-bit FIT-capable U-Boot loads the Pi image from UART or the microSD
-  boot partition at `0x01000000` and uses `bootm`; the linked kernel base
-  is `0x02000000`.
+- A 64-bit FIT-capable U-Boot loads the Pi image from UART, TFTP or the
+  microSD boot partition at `0x01000000` and uses `bootm`; the linked kernel
+  base is `0x02000000`. The opt-in [TFTP workflow](../arch/aarch64/platform/raspberrypi-3b-plus/README.md#development-boot-over-tftp)
+  uses U-Boot's USB LAN78xx driver and falls back to the on-card FIT.
+  Networking ends at handoff; genrt does not need an Ethernet stack.
   `cargo xtask build-raspberrypi-3b-plus` includes production initramfs in
   the FIT. Reported RAM ends at 0x3b400000, with upper U-Boot reservations
   starting at 0x39f39000.

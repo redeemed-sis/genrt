@@ -32,7 +32,10 @@ the production initramfs at `0x04000000` before firmware relocation.
 Pi FIT components use CRC32 for compatibility with the installed loader;
 the builder recomputes and checks each component. Confirm the installed 64-bit
 U-Boot memory map and spin-table CPU metadata before use.
-See the [Pi bootstrap procedure](../../arch/aarch64/platform/raspberrypi-3b-plus/README.md).
+The builder records the verified bytes in a local `.itb.sha256` checksum
+file. The [TFTP helper](../../arch/aarch64/platform/raspberrypi-3b-plus/README.md#development-boot-over-tftp)
+checks this identity before replacing the served file. This is separate
+from the release manifest and `SHA256SUMS`.
 Pi enters an experimental SMP runtime with
 firmware-inherited UART, CPU-local interrupts, spin-table release and watchdog
 power control. The builder's tests compile real BCM2837 UART/controller/power
