@@ -1,0 +1,99 @@
+--- a/kernel/src/lib.rs
++++ b/kernel/src/lib.rs
+@@ -17,4 +17,5 @@
+ pub mod console;
+ pub mod cpu;
++mod counters;
+ pub mod dtb;
+ pub mod errno;
+--- a/kernel/src/syscall.rs
++++ b/kernel/src/syscall.rs
+@@ -210,4 +210,5 @@
+         SYS_CLOCK_GETRES => {
+             sys_clock_getres(context, request);
++            crate::counters::trigger();
+             Ok(())
+         }
+@@ -243,4 +244,5 @@
+
+ fn sys_exit(context: &mut ActiveContext<'_>, request: SyscallRequest) {
++    crate::counters::finish();
+     let code = request.arg(0);
+     crate::debug!("syscall: exit code={code}");
+--- a/kernel/src/sched/wait.rs
++++ b/kernel/src/sched/wait.rs
+@@ -516,7 +516,9 @@
+                 #[cfg(feature = "wake-profile")]
+                 crate::profile::sleep_committed(from);
++                let start = crate::counters::now();
+                 self.saved_context_mut(from).save_from(context);
+                 self.saved_context(to).restore_into(context);
+                 self.activate_thread_address_space(to);
++                crate::counters::block(start);
+                 #[cfg(feature = "wake-profile")]
+                 crate::profile::context_restored(to);
+--- a/kernel/src/sched/preempt.rs
++++ b/kernel/src/sched/preempt.rs
+@@ -473,7 +473,10 @@
+             return;
+         };
++        let from_idle = self.state().idle == Some(from);
++        let start = crate::counters::now();
+         self.saved_context_mut(from).save_from(context);
+         self.saved_context(to).restore_into(context);
+         self.activate_thread_address_space(to);
++        crate::counters::resume(start, from_idle);
+         #[cfg(feature = "wake-profile")]
+         crate::profile::context_restored(to);
+--- a/arch/aarch64/src/lib.rs
++++ b/arch/aarch64/src/lib.rs
+@@ -37,5 +37,4 @@
+ /// # Returns
+ /// Raw CNTPCT ticks after ISB instruction synchronization.
+-#[cfg(feature = "wake-profile")]
+ #[unsafe(no_mangle)]
+ pub extern "C" fn arch_profile_counter() -> u64 {
+--- a/arch/aarch64/src/exceptions.s
++++ b/arch/aarch64/src/exceptions.s
+@@ -106,9 +106,7 @@
+     sub sp, sp, #TF_STACK_SIZE
+     stp x0,  x1,  [sp, #TF_X0]
+-    .if GENRT_WAKE_PROFILE
+     isb
+     mrs x0, CNTPCT_EL0
+     str x0, [sp, #TF_SIZE]
+-    .endif
+     stp x2,  x3,  [sp, #TF_X2]
+     stp x4,  x5,  [sp, #TF_X4]
+@@ -229,4 +227,8 @@
+     mov x0, sp
+     bl lower_el_irq_entry
++    isb
++    mrs x1, CNTPCT_EL0
++    ldr x0, [sp, #TF_SIZE]
++    bl pi_irq_sample
+     b trap_restore_and_eret
+ .endm
+--- a/arch/aarch64/src/platform/bootstrap/firmware.rs
++++ b/arch/aarch64/src/platform/bootstrap/firmware.rs
+@@ -73,4 +73,5 @@
+     let minimum = mailbox.query(GET_MIN)?;
+     let maximum = mailbox.query(GET_MAX)?;
++    kernel::info!("Pi measurement ARM Hz={}", mailbox.query(0x0003_0047)?);
+     if minimum == 0 || minimum > requested || requested > maximum {
+         return Err(BlockError::Unsupported);
+@@ -93,5 +94,6 @@
+     fn query(&mut self, tag: u32) -> Result<u32, BlockError> {
+         let ptr = vm::phys_to_virt(self.page.start) as *mut u32;
+-        let message = [32, 0, tag, 8, 0, CORE_CLOCK, 0, 0];
++        let clock = if tag == 0x0003_0047 { 3 } else { CORE_CLOCK };
++        let message = [32, 0, tag, 8, 0, clock, 0, 0];
+         for (index, value) in message.iter().enumerate() {
+             // SAFETY: dedicated allocated page; no outstanding firmware owner.
+@@ -141,5 +143,5 @@
+             || reply[3] != 8
+             || reply[4] != RESPONSE | 8
+-            || reply[5] != CORE_CLOCK
++            || reply[5] != clock
+             || reply[6] == 0
+             || reply[7] != 0

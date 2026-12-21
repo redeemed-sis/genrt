@@ -11,6 +11,11 @@ step_timeout_secs = 20
 [[steps]]
 action = "expect_case"
 producer = "smp-api-supervisor"
+subject = "fpsimd-lifecycle"
+
+[[steps]]
+action = "expect_case"
+producer = "smp-api-supervisor"
 subject = "explicit-placement"
 
 [[steps]]

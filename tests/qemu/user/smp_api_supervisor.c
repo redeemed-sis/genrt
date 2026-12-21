@@ -21,7 +21,7 @@ static pid_t fork_exit_child(size_t expected_cpu) {
     return child;
 }
 
-#include <string.h>
+#include "fpsimd.h"
 
 static int timespec_before(const struct timespec *lhs,
                            const struct timespec *rhs) {
@@ -303,7 +303,10 @@ static void secondary_rtbench(void) {
     gtrt_pass(producer, name);
 }
 
-int main(int argc, char **argv) {
+int smp_main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--fp-exec") == 0) {
+        return memcmp(&entry_bank, &zero_bank, sizeof(entry_bank)) == 0 ? 0 : 97;
+    }
     if (argc == 5 && (strcmp(argv[0], "/init") == 0)
         && (strcmp(argv[1], "--taskset-probe") == 0)
         && (strcmp(argv[2], "1") == 0) && (strcmp(argv[3], "alpha") == 0)
@@ -320,6 +323,7 @@ int main(int argc, char **argv) {
     }
 
     gtrt_ready(producer, "smp-userspace-contract");
+    fp_lifecycle("/init");
     explicit_placement();
     one_shot_placement();
     override_placement();
