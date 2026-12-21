@@ -30,11 +30,12 @@ calling convention, including caller-saved registers.
 
 When the kernel commits `execve(path, argv, envp)`, it creates a fresh EL0 stack
 and enters the new image at the ELF entry point with `SP_EL0` pointing at the
-argument table below. The stack pointer is 16-byte aligned.
+argument table below. The initial SP is page-aligned and thus 16-byte aligned.
 
 ```text
 lower VA
-
+           unmapped guard page
+           working stack (64 KiB, grows toward lower VA)
 SP_EL0 ->  argc: u64
            argv[0]: u64  -> "program\0"
            argv[1]: u64  -> "arg\0"
@@ -46,19 +47,23 @@ SP_EL0 ->  argc: u64
            0: u64
 
            padding/alignment
-           argument and environment strings
-
-higher VA
+           NUL-terminated argument and environment strings
+           unused tail of the last argument page
+higher VA  end of user mappings
 ```
 
 `argc` is the number of `argv` entries before the first NULL pointer. The kernel
-copies both `argv` and `envp` strings onto the new stack. The current `crt0.S`
+copies both `argv` and `envp` strings into the argument pages. The current `crt0.S`
 passes only `argc` and `argv` to `main(argc, argv)`, but `envp` is already present
 after the `argv` NULL terminator for future runtime support.
 
-The copy is bounded by the fixed user stack size. There is no separate arbitrary
-argc limit: the pointer table plus all NUL-terminated strings must fit into the
-initial stack, otherwise `execve` fails with `-E2BIG`.
+The [limits](../include/genrt/limits.h) are independent. The working stack
+always has 64 KiB below the initial SP. The entry block uses 1 to 16 additional
+4 KiB pages above it. Its 64 KiB budget (`GENRT_ARG_MAX`) includes the table
+of `argc + envc + 3` words rounded up to 16 bytes, plus all string bytes
+including NULs. There is no separate argc limit. Oversized blocks return
+`-E2BIG` before replacement. The pages are writable and non-executable;
+fork copies the values and pointers at the same virtual addresses.
 
 ## Entry convention
 
@@ -71,8 +76,11 @@ ELR_EL1  ELF entry point
 SPSR_EL1 EL0t
 ```
 
-The stub loads `argc` from `[sp]`, computes `argv = sp + 8`, calls `main`, then
-terminates the process with `SYS_EXIT`.
+The stub calls `genrt_heap_init` with the original 16-byte-aligned stack.
+On failure it passes status 125 directly to `SYS_EXIT`, without calling
+`main` or printing. On success it loads `argc` from `[sp]`, computes
+`argv = sp + 8`, calls `main`, then terminates with `SYS_EXIT`. The zero
+FP/SIMD entry guarantee applies before the first C call, not at `main`.
 
 ## Process heap
 
@@ -83,22 +91,26 @@ no-op. Success returns the resulting address; an invalid address returns
 
 `<unistd.h>` exposes `brk(void *)` (zero or negative errno) and
 `sbrk(intptr_t)` (previous break or `(void *)-1`; no libc `errno`).
-`sbrk(0)` queries without allocating. The two-call increment operation relies
-on the single-thread process model.
+`sbrk(0)` queries without allocating. The runtime reserves the first 64 KiB
+for [TLSF](../common/README.md#dynamic-allocation) before `main`. Application
+changes to the break would invalidate its ownership and are unsupported.
 
 ```c
-void *start = sbrk(4096);
-if (start != (void *)-1) {
-    ((unsigned char *)start)[0] = 42;
-    brk(start);  /* Return the page; start is no longer usable. */
+#include <stdlib.h>
+
+unsigned char *buffer = malloc(4096);
+if (buffer) {
+    buffer[0] = 42;
+    free(buffer);
 }
 ```
 
-The heap starts after the highest mapped ELF segment and is limited to 4 MiB
-or less if needed to leave a page below the stack. Newly exposed bytes are
-zeroed. Protection is page-granular: shrinking may leave a partial page
+The heap starts after the highest mapped ELF segment. It can grow up to
+the guard page below the stack while physical frames are available. There
+is no fixed per-process quota. Newly exposed bytes are zeroed.
+Protection is page-granular: shrinking may leave a partial page
 mapped. Fork copies the heap; successful exec resets it. Neither operation
-on the break is intended for hard real-time paths. There is no malloc API.
+on the break is intended for hard real-time paths.
 
 ## Path and cwd syscall ABI
 

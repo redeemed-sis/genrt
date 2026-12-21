@@ -3,15 +3,17 @@
 These are manual test images, **not** release artifacts. Run from the
 repository root on Linux with the normal Pi toolchain, GNU cpio and patch.
 Use a fresh work directory outside any existing TFTP root. Do not patch the
-live tree. The baseline uses the last pre-FP revision. The candidate uses
-only the runtime and build inputs changed for issue 33.
+live tree. The baseline uses the last pre-FP revision. The candidate and
+fixtures use the issue 33 revision, not the current CRT and build inputs.
 
 ```bash
 set -euo pipefail
 mkdir -p target
 w=$(mktemp -d "$PWD/target/pi-fpsimd.XXXXXX")
-mkdir "$w/before"
+mkdir "$w/before" "$w/issue33"
 git archive d5dd873ae7c97fe5a99ae272724e5019d51f208b | tar -xf - -C "$w/before"
+git archive f8bb60b0df903529d2583e1321ab082ca0b7f860 | tar -xf - -C "$w/issue33"
+cd "$w/issue33"
 cp -a "$w/before" "$w/after"
 cp --parents arch/aarch64/src/{context.rs,exception.rs,exceptions.s,fpsimd.rs,lib.rs} \
   kernel/src/{arch/context.rs,test_support/kernel_runtime.rs} \

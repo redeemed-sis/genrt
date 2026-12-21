@@ -105,11 +105,16 @@ accepted ADRs remain authoritative when details differ.
   `StagedUserAddressSpace`, then published as a process-owned
   `OwnedUserAddressSpace` with one immutable logical CPU owner. ELF segments
   and thread-owned user stacks use 4 KiB mappings with user-specific
-  permissions.
+  permissions. Initial spawn and exec reserve 64 KiB of working stack
+  below SP and 1 to 16 extra pages for argc, argv, envp and their strings
+  above it. The same owner covers both regions and fork copies them together.
+  See [ADR-0090](decisions/ADR-0090-exec-argument-pages.md).
 - The only mutable part of a published root is its process heap. It starts
-  after the highest mapped ELF segment, grows on explicit request up to 4 MiB
-  with a stack guard, and uses writable NX pages. Live mapping changes perform
-  local TLB maintenance. See [ADR-0086](decisions/ADR-0086-process-heap-and-brk.md).
+  after the highest mapped ELF segment and grows on request, subject to the
+  stack guard and available physical frames. Pages are writable and NX.
+  Live mapping changes perform local TLB maintenance.
+  See [ADR-0086](decisions/ADR-0086-process-heap-and-brk.md) and
+  [ADR-0087](decisions/ADR-0087-process-heap-growth.md).
 - A published TTBR0 root activates only on its owner CPU.
   Per-CPU active-root tracking prevents destruction before detach. Reusing the
   same installed root avoids a register write and local invalidation. Permanent
@@ -338,16 +343,22 @@ accepted ADRs remain authoritative when details differ.
 - All userspace ELF programs statically link the common freestanding support
   library. Generic string/memory, integer formatting, short-option parsing,
   and checked decimal conversion are shared by products and tests; the write
-  syscall adapter remains architecture-owned. `brk` and `sbrk` manage the
-  process break; there is no `malloc`, TLS, file stream or dynamic linker.
+  syscall adapter remains architecture-owned. There is no TLS, file stream
+  or dynamic linker.
   The common ELF builder applies `-O0` to debug and `-O2` to release programs,
-  CRT0, and library members, retaining freestanding and GP-register-only flags.
+  CRT0, and library members, with freestanding flags and EL0 FP/SIMD.
+- CRT0 initializes [TLSF](../user/c/common/README.md#dynamic-allocation)
+  before main using a 64 KiB extension of the break, or exits with status
+  125. `malloc`, `calloc`, `realloc` and `free` use process-owned pools with
+  16-byte alignment. Growth adds one pool per miss (at least 16 KiB);
+  free does not shrink the break. See [ADR-0088](decisions/ADR-0088-userspace-tlsf.md).
 - `/bin/rtbench` uses the existing monotonic time/sleep ABI for absolute
   periodic releases that never reset after overruns. Required decimal options
-  select a nonzero u64 period, 1..10000 steps, and 0..UINT32_MAX unsigned-add
+  select a nonzero u64 period, a nonzero u32 step count and 0..UINT32_MAX unsigned-add
   payload operations per step, preserved by a register compiler barrier.
-  One process-private 240000-byte `.bss` sample array replaces heap or large
-  stack storage. Release latency is S-R; elapsed TET is E-S, including
+  Sample storage scales with `-n`; optional return and verbose buffers are
+  allocated only when requested, before measurement. Profiling retains the
+  26213-record session limit. Release latency is S-R; elapsed TET is E-S, including
   preemption; only E greater than the next release is an overrun. Each
   non-overrun iteration includes an absolute sleep, even after the final
   sample, with preflight horizon R[0]+period*steps. No normal measurement I/O
@@ -535,10 +546,10 @@ accepted ADRs remain authoritative when details differ.
   word/path-component deletion. Tab retains bare command completion for builtins
   and `/bin` ELF images and adds streamed filesystem paths in arguments and
   redirects, preserving typed suffixes. Scroll-aware ANSI redraw reserves rows
-  and uses an initial cursor-position report, with an 80-column fallback. Editor
-  state and directory scanning use fixed storage; the existing 256-byte line
-  and 16-argument limits remain. Host editor tests and the production-shell
-  QEMU contract cover history, completion, bounds, and escape recovery.
+  and uses an initial cursor-position report, with an 80x24 fallback. The
+  line (up to 64 KiB) and argv grow on the heap. Only exec enforces the
+  argument block budget. Host editor tests and the production-shell QEMU
+  contract cover history, completion, bounds, and escape recovery.
 - The shell supports external-command stdout `>` and `>>` using child-only
   open/dup2 before exec. Builtin redirection and malformed syntax are rejected.
   The parent retains its original UART descriptors. See

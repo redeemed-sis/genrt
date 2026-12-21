@@ -4,6 +4,8 @@
 
 Accepted. Supersedes [ADR-0042](ADR-0042-smp-userspace-memory-and-fork-affinity.md)
 only for the immutability of published heap mappings.
+Superseded by [ADR-0087](ADR-0087-process-heap-growth.md) only for the
+configured per-process heap ceiling.
 
 ## Context
 

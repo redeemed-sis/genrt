@@ -39,6 +39,15 @@ To add a production binary:
 4. update the owning supervisor contract and run the targeted QEMU case;
 5. run `cargo xtask ci` and release composition checks when applicable.
 
+## Utility storage
+
+Programs use the [process heap](c/common/README.md#dynamic-allocation) for
+variable-size data and large scratch space. `cat` and `ls` reuse one 4 KiB
+buffer across operands. `pwd` allocates a VFS-sized path; `taskset` only
+allocates a path when prefixing a bare command with `/bin/`. `send` and
+`recv` prepare one packet before opening the raw UART. The initializer frees
+its bounded fstab workspace before exec.
+
 ## Interactive shell
 
 `/init` is a separate initializer. It reads and validates the complete
@@ -84,7 +93,8 @@ and regular ELF `ET_EXEC` entries under `/bin`. The directory ABI has no mode
 field; completion checks ELF identification/type, while `execve` still validates
 the complete image. Built-ins take precedence over same-named files. Candidate
 names must be printable ASCII without unsupported shell separators or quoting;
-command names fit the existing 128-byte execution path buffer.
+names obey the VFS component limit (255 bytes). Explicit command paths are
+passed intact, up to 4096 bytes.
 
 Other tokens use filesystem completion, including command paths, arguments and
 stdout redirection destinations. Absolute and relative paths, `./`, `../`, and
@@ -97,20 +107,26 @@ matches extend the longest common prefix; otherwise candidates are displayed
 and the input/cursor is restored. No match leaves the line unchanged. There
 is no PATH lookup, quoting, scripting, or UTF-8 grapheme-aware editing.
 
-Input retains the 256-byte line limit and 16-argument limit. An overlong
-submitted line is rejected rather than executing its truncated prefix. ANSI
-redraw reserves wrapped rows before drawing and refreshes the saved origin
-after any scrolling; prefix replay restores the cursor. An initial nonblocking
-ANSI cursor-position report discovers columns without a TTY ioctl; headless or
-nonresponding terminals use 80 columns. Reports arriving after editing starts
-are ignored. Listings and Enter first move to the full line's end.
+The line and argument vector grow as needed. The editor accepts up to 64 KiB
+of input. Only `execve` checks the [argument block](c/aarch64/README.md#execve-initial-stack)
+size, including pointer tables. It does not consume the 64 KiB working stack.
+A redirect opens before exec, so `>` may already have truncated the file if
+exec fails, including when the argument list is too long.
+If the line or argument vector cannot grow, the command is rejected without
+opening a redirect or executing a partial line. History entries and the draft
+are independent heap copies. If a history save fails, the ring stays intact.
+
+ANSI redraw keeps the cursor within a visible window of a multi-screen command.
+An initial nonblocking cursor-position report discovers the terminal geometry;
+headless or nonresponding terminals use 80 columns by 24 rows. Reports arriving
+after editing starts are ignored. Listings and Enter move to the line's end.
 Unknown CSI/SS3 sequences are discarded through their final byte; unsupported
 OSC/DCS strings are discarded through BEL or ST. Newline, backspace, and Tab
 resynchronize partial sequences without copying control payloads into commands.
 CRLF submits once.
 
-Editor/history state and directory scan storage are fixed-size; no shell heap
-allocation is introduced. Completion streams the selected directory, so work
+The shell reuses a single buffer for file reads and directory scans.
+Completion streams the selected directory, so work
 is linear in its entries without a candidate-count truncation.
 At most one directory fd and one candidate-file fd are open during a scan.
 The shell-private [input helpers](c/shell_input.h) are shared only with host
@@ -122,7 +138,8 @@ production shell using controlled test commands, not prompt assertions.
 Optional `-P` (full) or `-F start:end` (focused) collects diagnostic sleep phases
 only on a `wake-profile` kernel. `-n` sets both the step count and profile record
 capacity; no separate capacity option is needed. The normal invocation remains
-unchanged. Collection adds fixed process-private correlation storage. After
+unchanged. Profiling adds a return sample per requested step and limits
+`-n` to 26213 records under the kernel session budget. After
 STOP, rtbench prints per-path phase interval counts, averages, and maxima in
 nanoseconds directly in the console. Numbered sections separate submission,
 waiting, IRQ handling, resume selection, and EL0 return; overlapping totals and
@@ -133,7 +150,7 @@ IDs, report interpretation, and overhead runs.
 
 `rtbench -p period_ns -n steps -o operations` measures periodic userspace work
 through the existing `CLOCK_MONOTONIC` API. All three options are required,
-exactly once. Period is a nonzero decimal u64; steps are decimal 1..10000;
+exactly once. Period is a nonzero decimal u64; steps are a nonzero decimal u32;
 operations are decimal 0..4294967295. Signs, whitespace, suffixes, overflow,
 unknown options, and extra operands are rejected before observing the clock.
 The shared `getopt` parser accepts attached or separate short-option arguments.
@@ -153,7 +170,9 @@ The final sleep targets `R[steps]`; it is not an additional sample. Both
 checked before payload execution. Timespec normalization, conversion,
 monotonic ordering, and release arithmetic are checked as well.
 
-The baseline `.bss` array holds 10000 samples of three u64 fields (240000 bytes).
+Before the first observation or profile START, `rtbench` allocates 24 bytes per
+step, another 24 per step only for profiling, and a 4224-byte batch buffer
+only for `-v`. Allocation failure stops the run before timing begins.
 There is no heap allocation, large stack array, or normal output during the
 measurement loop or its final sleep. Each step executes exactly `operations`
 unsigned integer additions, with an empty register compiler barrier after
@@ -194,8 +213,10 @@ for host, virtual-board, and user-performed Raspberry Pi checks.
 ## Build and startup
 
 The common linker script creates ELF64 little-endian AArch64 `ET_EXEC` images
-with static `PT_LOAD` segments. `user/c/aarch64/crt0.S` reads the kernel-built
-initial stack, calls `main(argc, argv)`, and exits through the syscall ABI.
+with static `PT_LOAD` segments. [CRT0](c/aarch64/crt0.S) initializes a
+[64 KiB process heap](c/common/README.md#dynamic-allocation), reads the
+kernel-built stack, calls `main(argc, argv)`, and exits through the syscall
+ABI. Initialization failure exits with status 125 without calling `main`.
 Native `float`, `double` and NEON intrinsics are available in EL0. This does
 not add a hosted math library or floating-point `printf` conversions.
 
@@ -231,8 +252,9 @@ does not set the userspace PC.
   0, 1, and 2, can be closed, reused, and replaced. Open/dup use the lowest free
   number; duplication shares the underlying VFS position or I/O endpoint.
 - Pathnames, argv/envp, I/O, and directory buffers are bounded.
-- [`brk` and `sbrk`](c/aarch64/README.md#process-heap) in `<unistd.h>`
-  adjust the process heap. There is no `malloc` or `free` yet.
+- Use `malloc`, `calloc`, `realloc` and `free` from [stdlib.h](c/include/stdlib.h).
+  The allocator owns the [program break](c/aarch64/README.md#process-heap);
+  applications may query it but must not move it.
 - `fork` eagerly copies process memory. `execve` captures a static AArch64 ELF
   from a regular VFS file (including FAT32) before replacing the process image.
 - [Runtime UART file transfer](../docs/uart-transfer.md) uses `send FILE` and

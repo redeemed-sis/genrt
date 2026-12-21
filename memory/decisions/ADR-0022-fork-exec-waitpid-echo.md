@@ -4,6 +4,9 @@
 
 Accepted
 
+Superseded only for the fixed stack extent by
+[ADR-0090](ADR-0090-exec-argument-pages.md).
+
 The initramfs-only runtime executable source is superseded by
 [ADR-0075](ADR-0075-vfs-backed-executable-capture.md).
 

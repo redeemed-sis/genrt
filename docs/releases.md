@@ -89,6 +89,9 @@ power-off behavior. No QEMU argument forwarding or runtime DTB generation is
 supported. `RUN.md` provides equivalent direct commands, console/exit guidance,
 and troubleshooting without referring to the source checkout.
 
+Both the QEMU bundle and Pi FIT contain the [TLSF notice](../user/initramfs/etc/TLSF-LICENSE)
+in their shared initramfs at `/etc/TLSF-LICENSE`.
+
 The bundle manifest records SemVer prerelease status, commit, tool versions,
 target/profile/features, and SHA-256 hashes of every payload file, including
 the launcher, guide, license, and all DTBs. It excludes its own hash;

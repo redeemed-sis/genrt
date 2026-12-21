@@ -28,8 +28,9 @@ remain uninstrumented and reject diagnostic kernel markers.
   counter without asserting scheduling jitter.
   `user-root-idle-retention` joins a sole EL0 probe over three process lifetimes.
   Each runs 32 sleeps with exactly 32 direct idle wakes and two actual TTBR0
-  writes (activation and exit detach), grows and shrinks a heap across an
-  L3 boundary, then verifies frame return after reap.
+  writes (activation and exit detach), grows the heap by 5 MiB across L3
+  boundaries, checks the last byte and shrinks before exit. The coordinator
+  verifies frame return after reap.
   An SGI and raw clock syscalls must not add FP bank transfers to the 32
   saves and 33 restores expected from sleeping and initial dispatch.
   The same lifecycle checks VM usercopy eligibility against the selected
@@ -116,10 +117,18 @@ remain uninstrumented and reject diagnostic kernel markers.
   CPU0 work with patterns spanning every V register, FPCR and FPSR.
   [`userspace-heap`](user/heap.h) checks `brk`/`sbrk`, zeroing and protection,
   eager fork to CPU2 and failed/successful exec.
+  `userspace-allocator` checks the 64 KiB startup reservation, aligned TLSF
+  allocation, fragmentation, growth, OOM rollback and independent pools on
+  CPU0 and CPU2. A [test-only ELF](user/heap_failure.c) rejects the initial
+  extension and must exit with status 125 without running main.
+  [`exec-arguments`](user/smp_api_supervisor.c) tests a joint argv/envp block
+  at the exact limit and one byte over, access at the bottom of the full
+  working stack, the guard below it and independent fork copies.
 - `shell-contract`: production kernel and shell plus test-only helpers and a
   host nonce challenge for UART input and command behavior. Arrow/Tab input
   exercises the 16-entry history ring, editing and draft restoration,
-  duplicate suppression, overflow, and escape recovery. CSI/SS3 Left/Right,
+  duplicate suppression, ring overflow, and escape recovery. A 19-argument
+  command with a 260-byte word checks line and argv growth. CSI/SS3 Left/Right,
   insertion/Backspace, both Alt+Backspace encodings, saved draft cursor, wrapped
   edits, and absolute/relative/argument path completion are checked by probe
   argv/cwd, including mid-line suffixes and repeated candidate listing.

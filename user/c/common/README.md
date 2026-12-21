@@ -5,8 +5,8 @@ examples, and QEMU userspace tests. Public headers live in `../include/`.
 `write.c` implements the public `write()` wrapper through the architecture's
 `syscall.h`, selected by the build include path. The code here contains no
 AArch64 registers or inline assembly. xtask compiles a static archive and links
-it into every userspace ELF. No library initialization or dynamic loader is
-needed.
+it into every userspace ELF. CRT0 initializes the allocator; no dynamic
+loader is needed.
 
 The shared include directory also owns the public `sched.h`, `time.h`,
 `unistd.h`, and `sys/reboot.h` interfaces. `unistd.h` contains declarations
@@ -22,6 +22,40 @@ containing register or instruction details themselves.
 
 `<unistd.h>` defines `STDIN_FILENO`, `STDOUT_FILENO`, and `STDERR_FILENO`
 for standard descriptors 0, 1, and 2. Use these names in descriptor-based I/O.
+
+## Dynamic allocation
+
+[`<stdlib.h>`](../include/stdlib.h) provides `malloc`, `calloc`, `realloc`
+and `free`. Allocations are aligned to 16 bytes (`max_align_t` on AArch64).
+Zero-size and failed requests return NULL without setting errno. `free(NULL)`
+does nothing. `calloc` rejects multiplication overflow and clears all requested
+bytes. `realloc(NULL, n)` acts like `malloc(n)`; `realloc(p, 0)` frees `p`.
+Otherwise resizing preserves the common prefix and leaves the original
+allocation valid on failure.
+
+Before `main`, [genrt_heap_init](malloc.c) acquires exactly 64 KiB (16 pages)
+through `brk`. This includes the [TLSF](../third_party/tlsf/README.md) control
+structure and first pool, not 64 KiB of payload. Only the control pointer
+lives in static storage. TLSF uses 8-byte size words. The adapter aligns the
+first payload and rounds each block's **total** size, including its size word,
+to 16 bytes. Splitting, merging and moving blocks preserve that alignment.
+
+On a miss, the adapter adds one independent pool and retries once. It rounds
+up the search class, metadata and padding to 4 KiB pages, with a 16 KiB
+minimum extension. TLSF's LP64 free block size must be below 2^32 bytes
+after rounding. The stack guard and available frames also constrain growth;
+there is no separate total heap quota. Failed registration or retry rolls
+back the extension. Free blocks coalesce within a pool only. `free` does
+not shrink the break.
+
+TLSF's in-pool lookup and free are bounded. Zeroing and copying cost time
+proportional to the bytes touched. Growth can allocate frames and update page
+tables; do not rely on it in hard real-time paths. Preallocate before entry.
+
+Applications must not move the break. Fork copies the allocator and data at
+the same addresses without rerunning startup. Exec creates fresh state; exit
+reclaims the whole heap. The allocator assumes one thread per process;
+shared-process threads would require synchronization.
 
 ## String and memory
 
@@ -115,19 +149,21 @@ See [ADR-0053](../../../memory/decisions/ADR-0053-el0-monotonic-counter-fast-pat
 
 ## Boundaries and tests
 
-The library has no `malloc` allocator, implicit heap use, TLS, locale, file
-streams, or hosted startup dependency. It is never linked into the kernel.
+The library has no TLS, locale, file streams or hosted startup dependency.
+Formatting and parsing do not allocate. The library never links into the kernel.
 Test defines, marker headers, and protocol strings are not archive inputs.
 
 Archive members use the same profile flags as their callers: `-O0` for debug
-and `-O2` for release, with freestanding, no-builtin, GP-register-only code.
+and `-O2` for release, with freestanding, no-builtin, FP/SIMD-enabled code.
 
 The `support-library` case in `userspace-contract` checks the public interfaces
 through a statically linked child process. Host tests substitute only the write
 call with the host linker's `--wrap=write` to exercise short writes, errors,
 and output spanning multiple staging buffers. Test diagnostics use
 `__real_write` so a simulated output failure cannot swallow its own report.
-The host suite covers the portable string, formatting, and parser modules;
+The [allocator host test](../../../tests/user/malloc.c) substitutes the break
+and injects failed pool registration. The host suite also covers the portable
+string, formatting, and parser modules;
 QEMU contracts cover syscall-backed `write`, `sleep`, `usleep`, `brk` and `sbrk`.
 Both host and QEMU support tests cover u64 limits and preserve existing u32 behavior.
 Separate clock host tests substitute the counter adapter to check limits and

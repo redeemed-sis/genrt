@@ -132,9 +132,10 @@ partial/unknown escape sequences through paced UART input. Test helpers assert
 argv/cwd for mid-line editing/submission, history/draft cursor restoration,
 wrapped edits, duplicate suppression, ring overflow, absolute/relative/parent
 paths, argument completion and preserved suffixes. Missing and ambiguous
-matches, repeated listing, and recovery after line/argument overflow remain
-covered. Host tests additionally model finite-height 12- and 80-column screens,
-scrolling, delayed wrapping, stale-tail clearing, and cursor restoration.
+matches and repeated listing remain covered. A 19-argument command with a
+260-byte word tests growth through fork and exec. Host tests additionally
+model finite-height 12- and 80-column screens, multi-screen commands, scrolling,
+delayed wrapping, stale-tail clearing, and cursor restoration.
 Completion-only `/bin` aliases,
 a directory, and a text file exist solely in the controlled shell image and
 carry explicit test provenance. The product invocation remains the exact
@@ -152,8 +153,8 @@ absolute sleeps, conversion errors, peer progress, and `/bin/sleep` argument
 handling. The SMP suite executes an absolute sleep on CPU2 and checks that
 wakeup preserves affinity.
 
-The SMP [userspace heap case](../tests/qemu/user/heap.h) queries the initial
-break, tests invalid increments, grows by one byte and then multiple pages,
+The SMP [userspace heap case](../tests/qemu/user/heap.h) queries the
+post-startup break, tests invalid increments, grows by one byte and then multiple pages,
 uses heap memory for usercopy and checks shrink/regrowth zeroing. A CPU2
 child checks eager copying, independent growth, rejection of a malformed
 ELF and reset on successful exec. Separate children must fault on heap
@@ -163,6 +164,34 @@ frame counts before spawn and after reap. [Host VM tests](../kernel/src/memory/v
 exhaust a small frame pool and grow into an occupied page. They check that
 rollback preserves data and existing mappings, and that fork copies the
 bytes into private frames. Only QEMU exercises the AArch64 page tables here.
+
+The [allocator host test](../tests/user/malloc.c) runs in `cargo xtask check`
+with renamed allocation symbols, a mock program break and injected TLSF
+pool-registration failure. It checks rollback, alignment, reuse, coalescing,
+zero sizes, overflow, resizing and TLSF integrity across multiple pools.
+`cargo xtask test-aarch64 --case smp-userspace-contract` checks the actual
+CRT, initial 64 KiB reservation, arguments and immediate allocation in main,
+OOM preservation, independent fork on CPU2 and fresh state after exec.
+The [failure fixture](../tests/qemu/user/heap_failure.c) substitutes `brk`
+at link time to require exit 125 before main. A separate
+[`exec-arguments` case](../tests/qemu/user/smp_api_supervisor.c) checks
+`E2BIG` for one excess byte, then execs with exactly 64 KiB of arguments
+and environment. It probes the guard, writes at the bottom of the separate
+64 KiB working stack and checks that fork isolates stack and argument writes.
+
+For an additional host check with Clang's address and undefined behavior
+sanitizers, run from the repository root:
+
+```bash
+mkdir -p target/user-support-host
+clang -std=c11 -O2 -g -Wall -Wextra -Werror -ffreestanding -fno-builtin \
+  -Iuser/c/include -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -Dmalloc=genrt_malloc -Dfree=genrt_free -Drealloc=genrt_realloc \
+  -Dcalloc=genrt_calloc -Dbrk=genrt_brk -Dsbrk=genrt_sbrk \
+  -Wl,--wrap=tlsf_add_pool user/c/common/malloc.c user/c/third_party/tlsf/tlsf.c \
+  tests/user/malloc.c -o target/user-support-host/malloc-sanitized
+target/user-support-host/malloc-sanitized
+```
 
 The public monotonic clock reads CNTPCT at EL0, without a syscall. Tests bracket
 raw clock observations with fast readings on CPU0 and CPU2, compare resolution,
@@ -202,8 +231,8 @@ The supervisor accepts its result only after wait/reap. Host checks also inject
 short, zero-progress, and failed writes to test output behavior independently
 of UART timing. Protocol formatting uses the shared implementation, but the
 protocol and markers themselves are never part of the production archive.
-`tests/user/shell_input.c` additionally checks the production editor's pure
-state transitions, cursor/draft positions, exact line/history bounds, CRLF,
+`tests/user/shell_input.c` additionally checks the production editor's
+state transitions, cursor/draft positions, allocation failure, line/history bounds, CRLF,
 escape resynchronization, completion prefixes/suffixes and capacity edges, plus
 deterministic mixed-byte input. The shell host fixture streams more than 100
 entries and checks fd cleanup on errors and repeated completion without a
@@ -213,7 +242,7 @@ These host tests run in `cargo xtask check` without AArch64 syscall transport.
 with controlled public clock observations, sleep transport, and wrapped output.
 It checks exact elapsed
 TET/release latency, strict overrun equality, unchanged absolute releases when
-multiple periods behind, final sleep and timespec boundaries, all 10000 rows,
+multiple periods behind, final sleep and timespec boundaries, all 10001 rows,
 workload results, checked sums/horizons, CLI rejection before clock observation,
 malformed/backwards timestamps, and syscall/output failures. No production
 test conditionals or protocol markers are required.
@@ -457,7 +486,9 @@ supervisor also waits for positive-workload, malformed-CLI, and arithmetic
 failure exits. The SMP supervisor waits for `taskset 1 rtbench` and a separate
 CPU1-pinned production exec whose immutable child affinity it can query.
 Assertions use GTRT records and child exits, not report prose or a jitter bound.
-The host test covers 10000 samples without flooding QEMU UART.
+QEMU runs 10001 steps without verbose output and checks a separate invocation
+with a 62000-digit zero-padded numeric argument. The host
+test checks all 10001 rows and the separate profile session capacity limit.
 
 ### Raspberry Pi procedure (user-performed)
 

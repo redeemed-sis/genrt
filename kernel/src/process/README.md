@@ -51,6 +51,11 @@ backend slice. VFS owns read-only opening, metadata, buffered capture and exact
 wait restart; argv/envp are copied once before payload waits. Process code keeps
 the existing staging and atomic replacement. Precommit failures preserve the old
 image, stack, descriptors and cwd; no old-image usercopy occurs after commit.
+Both initial spawn and exec reserve 64 KiB below the initial SP for the
+working stack. Above SP, the [entry block](../../../user/c/aarch64/README.md#execve-initial-stack)
+takes only the pages needed for the aligned pointer table and strings.
+Argument capture rejects more than 64 KiB with `E2BIG` before staging;
+insufficient frames return `ENOMEM`.
 Captured bytes are released after eager segment loading. Initial `/init` remains
 an archive bootstrap source. See
 [ADR-0075](../../../memory/decisions/ADR-0075-vfs-backed-executable-capture.md)

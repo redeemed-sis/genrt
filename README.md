@@ -28,8 +28,8 @@ a production-ready or latency-certified operating system.
   high-half stacks, CPU-local exception/timer setup, and scheduler idle contexts.
 - Preemptive IRQ-return scheduler with one-shot deadlines, bounded kernel
   threads, sleep, mailbox IPC, and targeted cross-CPU wakeup notifications.
-- Process-owned TTBR0 address spaces, static AArch64 ELF loading, dynamic
-  [user heaps](user/c/aarch64/README.md#process-heap), lower-EL fault
+- Process-owned TTBR0 address spaces, static AArch64 ELF loading,
+  [TLSF userspace allocation](user/c/common/README.md#dynamic-allocation), lower-EL fault
   isolation, eager-copy `fork`, `execve` and `waitpid`.
 - Readonly CPIO root and optional [FAT32 storage](docs/storage.md) on QEMU
   virtio or Pi microSD. Programs can run from either filesystem; writable
@@ -180,6 +180,8 @@ calendar-based milestones.
 ## License
 
 genrt is distributed under the [MIT License](LICENSE).
+The userspace [TLSF allocator](user/c/third_party/tlsf/README.md) retains
+its [BSD-3-Clause license](user/initramfs/etc/TLSF-LICENSE).
 
 ## Contributing
 

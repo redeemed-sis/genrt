@@ -106,7 +106,9 @@ Changes that invalidate one require architecture review and an ADR.
   zero newly exposed bytes and invalidate locally before reusing unmapped
   frames. All other published mappings remain fixed.
 - Each user thread owns exactly one `OwnedUserStack`; the process table does not
-  own user-stack frames.
+  own user-stack frames. Initial argument pages belong to that same owner
+  but never consume working stack space below the entry SP. The heap guard
+  protects the lower boundary of the complete mapping.
 - Boot-owned page tables are never reclaimed through the runtime frame
   allocator.
 - Staged TTBR0 mappings need no invalidation. Owner-only activation and clear
@@ -347,7 +349,11 @@ Changes that invalidate one require architecture review and an ADR.
 
 - Shared freestanding userspace code stays separate from architecture syscall
   adapters and from test protocol implementation. Static library linkage adds
-  no hosted runtime or implicit heap/TLS dependency.
+  no hosted runtime or TLS dependency.
+- The userspace runtime owns the break and initializes TLSF before main.
+  The kernel owns page mappings only. Fork preserves independent pools at
+  identical virtual addresses; exec initializes fresh state. Do not treat
+  heap growth, copying or zeroing as constant-time work.
 - EL1 sched calls and EL0 syscalls are distinct ABIs even when both use `svc`.
 - Syscall ABI changes require an ADR, userspace header changes, and contract
   tests using the exact production executable.

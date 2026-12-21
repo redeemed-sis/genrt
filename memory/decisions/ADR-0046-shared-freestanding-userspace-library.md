@@ -4,6 +4,9 @@
 
 Accepted
 
+Superseded by [ADR-0088](ADR-0088-userspace-tlsf.md) for the exclusion
+of dynamic allocation only.
+
 ## Context
 
 Production utilities and QEMU userspace programs duplicate string comparisons,

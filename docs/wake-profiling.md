@@ -21,7 +21,8 @@ taskset 3 rtbench -p 15000 -n 10000 -o 30 -P
 
 `-P` enables a full trace. `-F start:end` selects a numeric phase pair instead;
 it is mutually exclusive with `-P`. `-n` sets both the benchmark step count and
-the maximum retained cycle count (1..10000). Each step issues at most one sleep,
+the maximum retained cycle count (1..26213, from the 4 MiB kernel session
+budget). Each step issues at most one sleep,
 including the final sleep, so this capacity covers every eligible call. Catch-up
 iterations that issue no sleep are not sleep cycles and use no record slots.
 
@@ -83,8 +84,10 @@ observations, not overhead distributions, and are not subtracted.
 Before printing, rtbench validates the schema, owner generation, exact wait
 sequence, presence masks, kernel/user deadlines, causal ordering, completion
 counts, and userspace correlations. It handles short reads and rejects invalid
-data, arithmetic overflow, and read/output errors. Aggregates use fixed storage;
-reporting allocates no heap and performs no collection-time formatting.
+data, arithmetic overflow, and read/output errors. The userspace sample and
+return arrays are allocated for `-n` steps before START. Aggregates use fixed
+storage; neither collection nor reporting allocates memory. All formatting
+happens after STOP.
 There is no raw export option, host report command, JSON output, or percentile
 calculation.
 

@@ -53,7 +53,12 @@ owner, which can activate the root but cannot map or destroy it.
 User ELF segments and stacks use 4 KiB mappings with descriptor-derived user,
 write, and execute permissions. ELF frames remain process-owned. Each user
 thread owns one non-copyable `OwnedUserStack` containing its virtual range and
-physical frames. Generic thread join/reap releases that stack before process
+physical frames. It spans 64 KiB of working stack plus the page-rounded
+argument block above the initial SP. The upper user address stays fixed;
+the heap guard sits immediately below the combined mapping. Fork copies
+the entire range at identical virtual addresses. See
+[ADR-0090](../../../memory/decisions/ADR-0090-exec-argument-pages.md).
+Generic thread join/reap releases that stack before process
 cleanup frees ELF frames and destroys the address-space owner. Neither the
 boot archive nor the temporary VFS capture used by runtime exec supplies
 those frames; the ELF loader copies the segments into the new address space.
@@ -86,11 +91,13 @@ inner-shareable broadcast invalidation protocol. See
 
 Each address space owns a [program break](vm/brk.rs). It starts at the end of
 the highest mapped `PT_LOAD` segment, rounded up to a page boundary. No heap
-frames are allocated at that point. The byte limit is the lower of
-`base + USER_HEAP_MAX` (currently 4 MiB) and one page below the user stack.
-The same ceiling bounds a single request. Mapped leaves from the base to the
-page-rounded break identify the exact owned frames; no duplicate list exists.
+frames are allocated at that point. The break can advance to the start of
+the guard page below the user stack. There is no separate per-process quota;
+growth requires free frames for both data and page tables. Mapped leaves from
+the base to the page-rounded break identify the exact owned frames.
 This is the boundary of the process data segment, not a second object allocator.
+The [userspace runtime](../../../user/c/common/README.md#dynamic-allocation)
+requests its initial 64 KiB after entering EL0, before calling main.
 
 `ProgramBreak` decides which pages must change and when to commit the new
 byte boundary. [vm/pages.rs](vm/pages.rs) handles page operations. ELF and
@@ -109,8 +116,9 @@ Local invalidation completes before any detached frame is reused.
 
 Fork eagerly copies the mapped prefix. Exec consumes a fresh staged heap
 only on success. Failed staging and retirement destroy any remaining heap
-before its tables. None of these operations is a hard real-time allocation
-path. See [ADR-0086](../../../memory/decisions/ADR-0086-process-heap-and-brk.md).
+before its tables. Page work can delay local preemption in proportion to
+the number of pages processed. See [ADR-0086](../../../memory/decisions/ADR-0086-process-heap-and-brk.md)
+and [ADR-0087](../../../memory/decisions/ADR-0087-process-heap-growth.md).
 
 ## User copies
 

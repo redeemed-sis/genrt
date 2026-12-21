@@ -65,6 +65,12 @@ defines, marker includes, or generated invocation headers. Test programs receive
 their own marker at compilation, outside the archive. Release identity checks
 cover the resulting statically linked program bytes.
 
+`libgenrt.a` includes the [pinned TLSF sources](../../user/c/third_party/tlsf/README.md)
+and [allocation adapter](../../user/c/common/malloc.c). CRT0 calls the
+initializer before main. The host test renames allocator symbols so the
+mock break cannot affect host libc. The SMP test entry captures FP state
+before CRT0; only its startup-failure helper links with `--wrap=brk`.
+
 The ELF builder applies `-O0` to debug userspace and `-O2` to release userspace,
 including CRT0, common library members, and test helpers. It retains
 `-ffreestanding` and `-fno-builtin` and enables `-march=armv8-a+simd` in both profiles.
