@@ -1,7 +1,7 @@
 //! User memory copy helpers for the current active userspace address space.
 //!
 //! These helpers are intended for syscall/trap context. They assume the current
-//! TTBR0 installed by the scheduler matches `vm::current_user_address_space()`
+//! root installed by the scheduler matches `vm::current_user_address_space()`
 //! and therefore copy through the current user VA. They do not copy from an
 //! arbitrary inactive process address space.
 //!
@@ -39,12 +39,12 @@ pub(crate) struct OwnedUserStack {
 impl OwnedUserStack {
     /// Allocate, zero, and map one non-executable user stack.
     ///
-    /// This operation allocates physical frames and mutates a borrowed TTBR0
+    /// This operation allocates physical frames and mutates a staged root
     /// owner. It may not run in IRQ or scheduler fast paths.
     ///
     /// # Arguments
     ///
-    /// * `address_space` - Owner of the TTBR0 root receiving the mapping.
+    /// * `address_space` - Owner of the user root receiving the mapping.
     /// * `size` - Page-aligned stack size ending at [`USER_STACK_TOP`].
     ///
     /// # Returns
@@ -188,7 +188,7 @@ pub fn copy_from_user(dst: &mut [u8], user_src: VirtAddr) -> Result<(), UserCopy
     validate_user_read_range(user_src, dst.len())?;
 
     // SAFETY: validation checked the entire readable user range. The current
-    // address space remains installed and immutable until the copy completes.
+    // address space remains installed and stable until the copy completes.
     unsafe { read_validated_user_bytes(dst, user_src) };
     Ok(())
 }
@@ -221,7 +221,7 @@ pub fn copy_to_user(user_dst: VirtAddr, src: &[u8]) -> Result<(), UserCopyError>
     }
     validate_user_range(user_dst, src.len(), AccessKind::Write)?;
     // SAFETY: validation checked the entire writable user range, whose
-    // immutable mappings remain active until the copy completes.
+    // validated mappings remain stable until the copy completes.
     unsafe { write_validated_user_bytes(user_dst, src) };
     Ok(())
 }
@@ -364,7 +364,7 @@ unsafe fn write_validated_user_bytes(user_dst: VirtAddr, src: &[u8]) {
 
 /// Validate every page of a readable user range, without allocating or copying.
 /// # Arguments
-/// * `ptr` - First user byte in the active immutable address space.
+/// * `ptr` - First user byte in the active address space.
 /// * `len` - Full byte length; there is no fixed transfer cap.
 /// # Returns
 /// Success for a completely readable range; work is linear in pages and does
@@ -377,7 +377,7 @@ pub fn validate_user_read_range(ptr: VirtAddr, len: usize) -> Result<(), UserCop
 
 /// Validate every page of a writable user range without allocation or copying.
 /// # Arguments
-/// * `ptr` - First user byte in the active immutable address space.
+/// * `ptr` - First user byte in the active address space.
 /// * `len` - Full byte length, without a fixed transfer cap.
 /// # Returns
 /// Success only when all pages are writable. Work is linear in pages, without
@@ -486,7 +486,7 @@ fn validate_user_range(ptr: VirtAddr, len: usize, access: AccessKind) -> Result<
         return Err(UserCopyError::NotUserRange);
     }
 
-    // A small read in one page needs only current EL0 translation permission.
+    // A small read in one page needs only current user read permission.
     // Cross-page reads and all writes retain the complete software walk.
     if matches!(access, AccessKind::Read)
         && align_down(ptr, PAGE_SIZE) == align_down(end - 1, PAGE_SIZE)

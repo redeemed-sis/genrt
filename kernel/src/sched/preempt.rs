@@ -383,7 +383,7 @@ impl CpuScheduler<'_> {
     pub(super) fn activate_thread_address_space(&self, id: super::ThreadId) {
         let result = match self.thread_address_space(id.index()) {
             // Permanent idle executes only trusted high-half code and never
-            // uses user pointers. Retain the installed immutable root, whose
+            // uses user pointers. Retain the installed root, whose
             // VM active record continues preventing destruction. Every other
             // kernel thread detaches it; EL0 always activates its own root.
             None if self.state().idle == Some(id) => {

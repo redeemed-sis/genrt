@@ -1,6 +1,7 @@
 #pragma once
 
 #include <sys/types.h>
+#include <stdint.h>
 
 #ifndef NULL
 #define NULL ((void *)0)
@@ -34,6 +35,7 @@
 #define SYS_RMDIR 26
 #define SYS_LSEEK 27
 #define SYS_UART_OPEN 28
+#define SYS_BRK 29
 
 #define GENRT_PATH_MAX 4096
 #define PATH_MAX GENRT_PATH_MAX
@@ -131,6 +133,11 @@ static inline long genrt_syscall5(long nr, long a0, long a1, long a2,
                      : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x8)
                      : "memory");
     return x0;
+}
+
+/* Zero queries the break. Failure returns negative errno, not the old break. */
+static inline long sys_brk(uintptr_t requested_break) {
+    return genrt_syscall1(SYS_BRK, (long)requested_break);
 }
 
 static inline int genrt_open3(const char *pathname, int flags, mode_t mode) {

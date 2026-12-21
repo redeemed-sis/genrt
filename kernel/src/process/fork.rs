@@ -14,7 +14,7 @@ use crate::{
 };
 
 use super::{
-    error::{fork_errno, fork_vm_errno, spawn_errno},
+    error::{fork_errno, spawn_errno, vm_errno},
     id::ProcessId,
     table::{
         allocate_process_slot, attach_process_resources, bind_published_user_thread,
@@ -96,12 +96,12 @@ pub(crate) fn fork_current(context: &mut ActiveContext<'_>) -> Result<usize, err
     let mut user_image = None;
     let mut stack = None;
     let result = (|| {
-        staged_address_space = Some(vm::create_user_address_space().map_err(fork_vm_errno)?);
-        let child_aspace = staged_address_space.as_ref().ok_or(errno::ENOMEM)?;
+        staged_address_space = Some(vm::create_user_address_space().map_err(vm_errno)?);
+        let child_aspace = staged_address_space.as_mut().ok_or(errno::ENOMEM)?;
         user_image = Some(clone_user_image(snapshot.user_image(), child_aspace)?);
         // SAFETY: the current parent thread cannot be reaped while it synchronously clones its stack.
-        stack =
-            Some(unsafe { (&*snapshot.stack).clone_into(child_aspace) }.map_err(fork_vm_errno)?);
+        stack = Some(unsafe { (&*snapshot.stack).clone_into(child_aspace) }.map_err(vm_errno)?);
+        super::image::with_current_brk(|parent| child_aspace.clone_brk(parent))?;
         attach_process_resources(
             child_pid,
             staged_address_space
@@ -251,7 +251,7 @@ fn clone_user_segment(
         segment.flags,
     ) {
         memory::free_contiguous_frames(frames);
-        return Err(fork_vm_errno(err));
+        return Err(vm_errno(err));
     }
     Ok(UserElfSegment { frames, ..segment })
 }

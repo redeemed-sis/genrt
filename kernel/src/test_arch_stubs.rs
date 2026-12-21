@@ -2,8 +2,10 @@
 //!
 //! Production links these names from the AArch64 architecture crate. The host
 //! library tests exercise bounded scheduler tables without entering an
-//! exception frame or touching hardware, so these stubs deliberately provide
-//! only inert linkage semantics.
+//! exception frame or touching hardware. VM tests use thread-local frames
+//! and mappings to exercise the generic page operations.
+
+pub(crate) mod vm;
 
 use core::{
     ffi::c_void,
@@ -279,22 +281,6 @@ extern "C" fn arch_timer_disarm() {
         let (arms, disarms) = counts.get();
         counts.set((arms, disarms + 1));
     });
-}
-#[unsafe(no_mangle)]
-extern "C" fn arch_phys_to_virt(pa: usize) -> usize {
-    pa
-}
-#[unsafe(no_mangle)]
-extern "C" fn arch_query_user_mapping(
-    _root_pa: usize,
-    _va: usize,
-    _out_info: *mut crate::memory::vm::UserMappingInfo,
-) -> u64 {
-    panic!("host test queried a hardware user mapping")
-}
-#[unsafe(no_mangle)]
-extern "C" fn arch_current_user_page_readable(_va: usize) -> u64 {
-    panic!("host test queried a live EL0 translation")
 }
 #[unsafe(no_mangle)]
 extern "C" fn arch_sched_call(_request: *const c_void) {

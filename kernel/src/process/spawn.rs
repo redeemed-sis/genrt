@@ -115,5 +115,5 @@ fn load_init_image(
     let image = initramfs::init_file().map_err(ProcessError::Initramfs)?;
     crate::info!("init: loading /init from initramfs");
     crate::info!("init: /init size={}", image.len());
-    elf::load_user_elf(image, address_space).map_err(ProcessError::Elf)
+    super::image::load_user_image(image, address_space).map_err(ProcessError::Elf)
 }

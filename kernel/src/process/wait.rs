@@ -165,6 +165,7 @@ fn prepare_wait_child_locked(
 }
 
 fn cleanup_waited_process(waited: WaitedProcess) {
+    let _window = crate::sync::task::TaskWindow::enter();
     cleanup_process_image_resources(waited.pid, waited.resources);
     crate::debug!(
         "waitpid: reclaimed child pid={} status={:?}",

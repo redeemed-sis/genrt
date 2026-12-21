@@ -1,6 +1,7 @@
 #pragma once
 
 #include <getopt.h>
+#include <stdint.h>
 #include <sys/types.h>
 
 /* Standard input, output, and error descriptor numbers. */
@@ -9,6 +10,13 @@
 #define STDERR_FILENO 2
 
 typedef unsigned int useconds_t;
+
+/* Set the byte break; NULL queries without changing it. Return 0 or -errno. */
+int brk(void *addr);
+
+/* Return the old break, querying with zero, or (void *)-1 on error.
+ * genrt has no libc errno. Neither heap operation is hard real-time. */
+void *sbrk(intptr_t increment);
 
 /* Write up to count readable bytes from buf to fd. Return the number written
  * (possibly short or zero), or a direct negative errno. The syscall adapter

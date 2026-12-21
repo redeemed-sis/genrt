@@ -11,7 +11,7 @@ use crate::{
 
 use super::{
     USER_STACK_SIZE,
-    error::{exec_elf_errno, exec_vm_errno},
+    error::{exec_elf_errno, vm_errno},
     id::ProcessId,
     image::{ExecArgs, build_initial_user_stack, copy_exec_args_from_user as copy_args},
     resources::{ProcessImageResources, cleanup_process_image_resources},
@@ -28,7 +28,7 @@ struct StagedProcessImage {
 
 /// Capture argv/envp into owned task-context storage before image replacement.
 /// # Arguments
-/// * `path` - Canonical path used as argv[0] when `argv_ptr` is null.
+/// * `path` - Canonical path used as `argv[0]` when `argv_ptr` is null.
 /// * `argv_ptr` - User string-vector address, or zero for the fallback path.
 /// * `envp_ptr` - User environment-vector address, or zero for an empty vector.
 /// # Returns
@@ -88,15 +88,15 @@ fn stage_exec_image(
     args: &ExecArgs,
     owner_cpu: crate::cpu::CpuId,
 ) -> Result<StagedProcessImage, errno::Errno> {
-    let mut staged_address_space = Some(vm::create_user_address_space().map_err(exec_vm_errno)?);
+    let mut staged_address_space = Some(vm::create_user_address_space().map_err(vm_errno)?);
     let mut stack = None;
     let mut user_image = None;
     let result = (|| {
         let aspace = staged_address_space.as_mut().ok_or(errno::ENOMEM)?;
-        let loaded = elf::load_user_elf(image, aspace).map_err(exec_elf_errno)?;
+        let loaded = super::image::load_user_image(image, aspace).map_err(exec_elf_errno)?;
         let entry = loaded.entry;
         user_image = Some(loaded);
-        stack = Some(OwnedUserStack::allocate(aspace, USER_STACK_SIZE).map_err(exec_vm_errno)?);
+        stack = Some(OwnedUserStack::allocate(aspace, USER_STACK_SIZE).map_err(vm_errno)?);
         let initial_sp = build_initial_user_stack(stack.as_ref().ok_or(errno::ENOMEM)?, args)
             .ok_or(errno::E2BIG)?;
         Ok(StagedProcessImage {

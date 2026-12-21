@@ -35,14 +35,14 @@ pub(super) fn fork_errno(err: ProcessError) -> errno::Errno {
     match err {
         ProcessError::NoProcessSlots => errno::EAGAIN,
         ProcessError::OutOfFrames => errno::ENOMEM,
-        ProcessError::Vm(err) => fork_vm_errno(err),
+        ProcessError::Vm(err) => vm_errno(err),
         ProcessError::Spawn(_) => errno::EAGAIN,
         ProcessError::InvalidProcess => errno::EINVAL,
         ProcessError::Elf(_) | ProcessError::Initramfs(_) => errno::ENOEXEC,
     }
 }
 
-pub(super) fn fork_vm_errno(err: VmError) -> errno::Errno {
+pub(super) fn vm_errno(err: VmError) -> errno::Errno {
     match err {
         VmError::OutOfFrames => errno::ENOMEM,
         _ => errno::EINVAL,
@@ -56,13 +56,6 @@ pub(super) fn spawn_errno(err: sched::SpawnError) -> errno::Errno {
         | sched::SpawnError::InvalidCpuAffinity
         | sched::SpawnError::CpuOffline
         | sched::SpawnError::UserThreadMustBeJoinable => errno::EINVAL,
-    }
-}
-
-pub(super) fn exec_vm_errno(err: VmError) -> errno::Errno {
-    match err {
-        VmError::OutOfFrames => errno::ENOMEM,
-        _ => errno::EINVAL,
     }
 }
 

@@ -3,21 +3,88 @@ use core::mem;
 
 use crate::{
     errno,
+    loader::elf::{self, ElfLoadError, UserElfImage},
     memory::{
         self,
         user::{self, OwnedUserStack, USER_STACK_TOP},
+        vm::{ProgramBreak, StagedUserAddressSpace, VmError},
     },
 };
 
 use super::{
     USER_STACK_SIZE,
-    error::{exec_arg_copy_errno, exec_user_copy_errno},
+    error::{exec_arg_copy_errno, exec_user_copy_errno, vm_errno},
+    state::ProcessState,
+    table::{current_process_id, table_mut},
 };
 
 const EXEC_STACK_WORD_BYTES: usize = mem::size_of::<u64>();
 const EXEC_STACK_ARGC_WORDS: usize = 1;
 const EXEC_STACK_ARGV_NULL_WORDS: usize = 1;
 const EXEC_STACK_ENVP_NULL_WORDS: usize = 1;
+
+pub(super) fn load_user_image(
+    bytes: &[u8],
+    staged: &mut StagedUserAddressSpace,
+) -> Result<UserElfImage, ElfLoadError> {
+    let image = elf::load_user_elf(bytes, staged)?;
+    if staged
+        .init_brk(
+            image
+                .segments()
+                .iter()
+                .map(|segment| (segment.va, segment.size)),
+            USER_STACK_TOP - USER_STACK_SIZE,
+        )
+        .is_err()
+    {
+        elf::free_loaded_segments(&image);
+        return Err(ElfLoadError::InvalidUserRange);
+    }
+    Ok(image)
+}
+
+// Both callers hold a TaskWindow, so the sole live thread cannot hand off,
+// exec or be reaped. Leave the address-space ID visible to remote queries.
+pub(super) fn with_current_brk<T>(
+    work: impl FnOnce(&mut ProgramBreak) -> Result<T, VmError>,
+) -> Result<T, errno::Errno> {
+    let pid = current_process_id().ok_or(errno::EINVAL)?;
+    let mut program_break = {
+        let mut table = table_mut();
+        let process = &mut table.slot_mut(pid).ok_or(errno::EINVAL)?.process;
+        if process.state != ProcessState::Running
+            || Some(process.owner_cpu()) != crate::cpu::current_id().ok()
+        {
+            return Err(errno::EINVAL);
+        }
+        process
+            .resources
+            .image
+            .address_space
+            .as_mut()
+            .and_then(|owner| owner.take_current_brk())
+            .ok_or(errno::EINVAL)?
+    };
+    let result = work(&mut program_break);
+    table_mut()
+        .slot_mut(pid)
+        .and_then(|slot| slot.process.resources.image.address_space.as_mut())
+        .expect("running heap owner disappeared")
+        .restore_brk(program_break);
+    result.map_err(vm_errno)
+}
+
+/// Query or resize the current process's heap during syscall task work.
+/// # Arguments
+/// * `requested` - Zero to query, otherwise the absolute byte break.
+/// # Returns
+/// Committed break. No owner lock spans allocation, mapping or reclamation.
+/// # Errors
+/// EINVAL for invalid ownership or address, ENOMEM for frame exhaustion.
+pub(crate) fn brk_current(requested: usize) -> Result<usize, errno::Errno> {
+    with_current_brk(|brk| brk.set(requested))
+}
 
 /// Kernel-owned argv/envp captured before staging or committing a process image.
 pub(crate) struct ExecArgs {

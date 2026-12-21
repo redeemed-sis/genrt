@@ -15,7 +15,7 @@ use super::{
 ///
 /// # Returns
 ///
-/// Returns `Ok(())` after storing fault status, releasing file references,
+/// Returns `Ok(())` after storing fault status, releasing heap and file resources,
 /// waking registered waiters, and replacing the live context. Detachment and
 /// scheduler handoff are bounded and allocation-free. Finite backend cleanup
 /// may allocate in IRQ-enabled task context outside process/scheduler locks.

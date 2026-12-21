@@ -1,7 +1,6 @@
 use crate::{
     arch::ActiveContext,
-    loader::elf,
-    memory::vm,
+    memory::vm::ProgramBreak,
     sched::{self, WaitCause, WaitToken},
     sync::LocalIrqGuard,
 };
@@ -9,7 +8,7 @@ use crate::{
 use super::{
     error::{ProcessFaultError, ProcessJoinError},
     id::ProcessId,
-    resources::ProcessImageResources,
+    resources::{ProcessImageResources, cleanup_process_image_resources},
     state::{ProcessExitStatus, ProcessState},
     table::{current_process_id, next_generation, table_mut},
 };
@@ -75,12 +74,15 @@ pub(super) fn finish_current_process(
     if let Some(thread) = thread {
         crate::profile::cleanup(thread);
     }
-    let (wake, files) = {
+    let (wake, files, program_break) = {
         let _irq_guard = LocalIrqGuard::save_and_disable();
         finish_process(pid, status).ok_or(ProcessFaultError::InvalidProcess)?
     };
     {
         let _window = crate::sync::task::TaskWindow::enter();
+        // No return to EL0. Release live heap pages on their owner CPU even
+        // if no parent ever reaps this zombie. The root survives thread join.
+        program_break.release();
         files.fds.abandon_private();
         drop(files);
     }
@@ -103,23 +105,34 @@ pub(super) fn finish_current_process(
 fn finish_process(
     pid: ProcessId,
     status: ProcessExitStatus,
-) -> Option<(Option<WaitToken>, super::files::ProcessFileState)> {
+) -> Option<(
+    Option<WaitToken>,
+    super::files::ProcessFileState,
+    ProgramBreak,
+)> {
     let mut table = table_mut();
-    let (waiter, files) = {
+    let (waiter, files, program_break) = {
         let slot = table.slot_mut(pid)?;
         if slot.process.exit_status.is_some() {
-            return Some((None, super::files::ProcessFileState::free()));
+            return None;
         }
+        let program_break = slot
+            .process
+            .resources
+            .image
+            .address_space
+            .as_mut()?
+            .take_current_brk()?;
         let files = core::mem::replace(
             &mut slot.process.resources.files,
             super::files::ProcessFileState::free(),
         );
         slot.process.state = ProcessState::Zombie;
         slot.process.exit_status = Some(status);
-        (slot.process.waiter, files)
+        (slot.process.waiter, files, program_break)
     };
     table.unbind_main_thread(pid);
-    Some((waiter, files))
+    Some((waiter, files, program_break))
 }
 
 fn claim_process_consumer(
@@ -179,14 +192,9 @@ fn cleanup_reclaimed_process(
     reclaimed: ReclaimedProcess,
 ) -> Result<ProcessExitStatus, ProcessJoinError> {
     let status = reclaimed.status;
-    if let Some(image) = reclaimed.resources.user_image {
-        elf::free_loaded_segments(&image);
-    }
-    if let Some(address_space) = reclaimed.resources.address_space {
-        // SAFETY: join reaped the user thread and released its thread-owned stack before this process resource cleanup.
-        if let Err(err) = unsafe { vm::destroy_user_address_space(address_space) } {
-            crate::warn!("process: failed to destroy address space pid={pid}: {err:?}");
-        }
+    {
+        let _window = crate::sync::task::TaskWindow::enter();
+        cleanup_process_image_resources(pid, reclaimed.resources);
     }
     crate::debug!("process: reclaimed pid={pid} status={status:?}");
     Ok(status)

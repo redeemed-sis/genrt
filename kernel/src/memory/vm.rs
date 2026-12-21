@@ -1,6 +1,12 @@
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use super::{PAGE_SIZE, PhysAddr, PhysRange, VirtAddr};
+mod brk;
+mod pages;
+pub(crate) use brk::ProgramBreak;
+pub(crate) use pages::map_user_page_range;
+pub use pages::{query_user_mapping, translate_user_va};
+
+use super::{PhysAddr, PhysRange, VirtAddr};
 use crate::{
     config::KERNEL_CPU_CAPACITY,
     cpu::{self, CpuId},
@@ -42,8 +48,6 @@ static CPU_USER_ADDRESS_SPACES: [CpuUserAddressSpace; KERNEL_CPU_CAPACITY] =
 unsafe extern "C" {
     fn arch_phys_to_virt(pa: usize) -> usize;
     fn arch_virt_to_phys(va: usize) -> usize;
-    fn arch_initramfs_load_pa() -> usize;
-    fn arch_initramfs_reserved_size() -> usize;
     fn arch_translate_kernel_va(va: usize, out_pa: *mut usize) -> u64;
     fn arch_map_kernel_region(va: usize, pa: usize, size: usize, attr: u32, flags: u64) -> u64;
     fn arch_unmap_kernel_region(va: usize, size: usize) -> u64;
@@ -52,14 +56,16 @@ unsafe extern "C" {
     fn arch_switch_to_runtime_kernel_tables() -> u64;
     fn arch_create_user_address_space(out_root_pa: *mut usize) -> u64;
     fn arch_destroy_user_address_space(root_pa: usize) -> u64;
-    fn arch_map_user_page(root_pa: usize, va: usize, pa: usize, flags: u64) -> u64;
-    fn arch_translate_user_va(root_pa: usize, va: usize, out_pa: *mut usize) -> u64;
-    fn arch_query_user_mapping(root_pa: usize, va: usize, out_info: *mut UserMappingInfo) -> u64;
     fn arch_current_user_page_readable(va: usize) -> u64;
     fn arch_activate_user_address_space(root_pa: usize) -> u64;
     fn arch_clear_user_address_space() -> u64;
+    fn arch_initramfs_load_pa() -> usize;
+    fn arch_initramfs_reserved_size() -> usize;
+    #[cfg(feature = "qemu-test-kernel-runtime")]
+    fn arch_user_root_writes_for_test() -> u64;
 }
 
+/// Memory types encoded by the platform VM ABI.
 #[repr(u32)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum VmMemoryAttr {
@@ -113,7 +119,7 @@ impl UserMapFlags {
     }
 }
 
-/// Copyable identity for an owned TTBR0 address space.
+/// Copyable identity for an owned user address space.
 ///
 /// This value may be stored in scheduler state and used for activation or
 /// mapping queries. It cannot destroy page tables; only
@@ -130,7 +136,7 @@ impl AddressSpaceId {
         self.root_pa
     }
 
-    /// Return the immutable CPU that exclusively owns this TTBR0 root.
+    /// Return the immutable CPU that exclusively owns this user root.
     ///
     /// # Returns
     ///
@@ -159,7 +165,7 @@ impl AddressSpaceId {
     }
 }
 
-/// Unpublished, mutable owner of allocator-backed TTBR0 page tables.
+/// Unpublished, mutable owner of allocator-backed user page tables.
 ///
 /// ELF loading, stack construction, and mapping APIs borrow this value. It has
 /// no copyable identity, so no scheduler or active context can reference it.
@@ -167,10 +173,11 @@ impl AddressSpaceId {
 /// [`OwnedUserAddressSpace`]. This type has no implicit `Drop` cleanup.
 pub(crate) struct StagedUserAddressSpace {
     root_pa: PhysAddr,
+    program_break: Option<ProgramBreak>,
 }
 
 impl StagedUserAddressSpace {
-    /// Assign the immutable future owner and freeze this staged TTBR0 root.
+    /// Assign the immutable future owner and end general mapping authority.
     ///
     /// # Arguments
     ///
@@ -181,19 +188,19 @@ impl StagedUserAddressSpace {
     ///
     /// Returns the unique published owner and its copyable identity. This
     /// consumes the staged mapping capability without allocation, blocking, or
-    /// IRQ-state changes. After this call, no mutable mapping API accepts the
-    /// root.
+    /// IRQ-state changes. Only the current process may resize its heap.
     pub(crate) const fn assign_owner(self, owner_cpu: CpuId) -> OwnedUserAddressSpace {
         OwnedUserAddressSpace {
             id: AddressSpaceId {
                 root_pa: self.root_pa,
                 owner_cpu,
             },
+            program_break: self.program_break,
         }
     }
 }
 
-/// Exclusive owner of an immutable, published TTBR0 address space.
+/// Exclusive owner of a CPU-pinned, published user address space.
 ///
 /// Scheduler state may retain its copyable [`AddressSpaceId`] only after the
 /// root is assigned to one immutable logical CPU. The root physical address
@@ -202,6 +209,7 @@ impl StagedUserAddressSpace {
 /// cleanup.
 pub struct OwnedUserAddressSpace {
     id: AddressSpaceId,
+    program_break: Option<ProgramBreak>,
 }
 
 impl OwnedUserAddressSpace {
@@ -227,7 +235,10 @@ impl OwnedUserAddressSpace {
     /// Returns a host-test owner without allocating, touching page tables, or
     /// altering IRQ state. Production code cannot call this helper.
     pub(crate) const fn for_test(id: AddressSpaceId) -> Self {
-        Self { id }
+        Self {
+            id,
+            program_break: None,
+        }
     }
 }
 
@@ -252,31 +263,84 @@ pub enum VmError {
     OutOfFrames,
     /// A root was active during destruction or already active on another CPU.
     ActiveAddressSpace,
-    /// The executing CPU does not own the requested TTBR0 root.
+    /// The executing CPU does not own the requested user root.
     WrongCpu,
     Unsupported,
 }
 
+/// Convert a physical address to its direct-map alias without walking tables.
+/// # Arguments
+/// * `pa` - Physical address in the supported direct-map range.
+/// # Returns
+/// Alias only, not a proof of mapping. No allocation, blocking or IRQ changes.
 #[inline(always)]
 pub fn phys_to_virt(pa: PhysAddr) -> VirtAddr {
+    // SAFETY: pure address conversion; the result is not dereferenced here.
     unsafe { arch_phys_to_virt(pa) }
 }
 
+/// Reverse the direct-map offset without walking page tables.
+/// # Arguments
+/// * `va` - Candidate direct-map address.
+/// # Returns
+/// Physical address or none on underflow. No allocation, blocking or IRQ changes.
 #[inline(always)]
 pub fn virt_to_phys_direct(va: VirtAddr) -> Option<PhysAddr> {
+    // SAFETY: pure address conversion, with wraparound checked below.
     let pa = unsafe { arch_virt_to_phys(va) };
     (pa <= va).then_some(pa)
 }
 
-pub fn translate_kernel_va(va: VirtAddr) -> Option<PhysAddr> {
-    let _guard = KERNEL_VM_LOCK.lock();
-    let mut pa = 0usize;
-    match unsafe { arch_translate_kernel_va(va, &mut pa as *mut usize) } {
-        0 => Some(pa),
-        _ => None,
+/// Read the loader's initramfs reservation, not the parsed archive length.
+/// # Returns
+/// Physical range, without allocation, blocking or IRQ changes.
+pub fn initramfs_load_range() -> PhysRange {
+    // SAFETY: bootstrap has published both immutable loader values.
+    let (start, size) = unsafe { (arch_initramfs_load_pa(), arch_initramfs_reserved_size()) };
+    PhysRange {
+        start,
+        end: start.saturating_add(size),
     }
 }
 
+/// Remove the bootstrap identity map without allocating or blocking.
+/// # Returns
+/// Success after invalidation or if already absent.
+/// # Errors
+/// Returns the architecture's bootstrap mapping error if removal fails.
+/// # Safety
+/// No CPU may still rely on an identity-mapped entry or user root.
+pub unsafe fn drop_boot_identity_mapping() -> Result<(), VmError> {
+    // SAFETY: the caller has retired all users of the bootstrap mapping.
+    vm_result(unsafe { arch_drop_boot_identity_mapping() })
+}
+
+/// Serialize a kernel translation with mapping changes. No allocation.
+/// # Arguments
+/// * `va` - Kernel byte address.
+/// # Returns
+/// Physical address or none if unmapped. Takes the kernel VM spinlock.
+pub fn translate_kernel_va(va: VirtAddr) -> Option<PhysAddr> {
+    let _guard = KERNEL_VM_LOCK.lock();
+    let mut pa = 0;
+    // SAFETY: the lock stabilizes the tables and the output is live.
+    let status = unsafe { arch_translate_kernel_va(va, &mut pa) };
+    (status == 0).then_some(pa)
+}
+
+/// Publish a kernel region under the VM lock. May allocate table frames.
+/// # Arguments
+/// * `va` - Aligned virtual base.
+/// * `pa` - Aligned physical base.
+/// * `size` - Aligned length in bytes.
+/// * `attr` - Memory type consistent with other aliases.
+/// * `flags` - Mapping permissions.
+/// # Returns
+/// Success once the mapping is visible.
+/// # Errors
+/// Invalid or occupied range, inactive runtime tables, or frame exhaustion.
+/// # Safety
+/// Own the range and backing lifetime. Do not call from IRQ context.
 pub unsafe fn map_kernel_region(
     va: VirtAddr,
     pa: PhysAddr,
@@ -285,42 +349,61 @@ pub unsafe fn map_kernel_region(
     flags: VmFlags,
 ) -> Result<(), VmError> {
     let _guard = KERNEL_VM_LOCK.lock();
+    // SAFETY: the caller owns the backing range; the lock serializes writers.
     vm_result(unsafe { arch_map_kernel_region(va, pa, size, attr as u32, flags.bits()) })
 }
 
+/// Remove a kernel region under the VM lock. May reclaim table frames.
+/// # Arguments
+/// * `va` - Aligned virtual base.
+/// * `size` - Aligned length in bytes.
+/// # Returns
+/// Success after invalidation.
+/// # Errors
+/// Invalid or missing mapping, or inactive runtime tables.
+/// # Safety
+/// Retire all users before removal. Do not call from IRQ context.
 pub unsafe fn unmap_kernel_region(va: VirtAddr, size: usize) -> Result<(), VmError> {
     let _guard = KERNEL_VM_LOCK.lock();
+    // SAFETY: the caller has retired users; the lock serializes writers.
     vm_result(unsafe { arch_unmap_kernel_region(va, size) })
 }
 
+/// Change kernel permissions under the VM lock without allocating.
+/// # Arguments
+/// * `va` - Aligned virtual base.
+/// * `size` - Aligned length in bytes.
+/// * `flags` - Replacement permissions.
+/// # Returns
+/// Success after invalidation.
+/// # Errors
+/// Invalid or missing mapping, or inactive runtime tables.
+/// # Safety
+/// Exclude conflicting access on all CPUs. Do not call from IRQ context.
 pub unsafe fn protect_kernel_region(
     va: VirtAddr,
     size: usize,
     flags: VmFlags,
 ) -> Result<(), VmError> {
     let _guard = KERNEL_VM_LOCK.lock();
+    // SAFETY: the caller excludes conflicting access; writers are serialized.
     vm_result(unsafe { arch_protect_kernel_region(va, size, flags.bits()) })
 }
 
-pub unsafe fn drop_boot_identity_mapping() -> Result<(), VmError> {
-    vm_result(unsafe { arch_drop_boot_identity_mapping() })
-}
-
+/// Replace boot tables under the VM lock. Allocates physical frames.
+/// # Returns
+/// Success once runtime mappings are active.
+/// # Errors
+/// Invalid or unavailable platform layout, or frame exhaustion.
+/// # Safety
+/// Run on the boot CPU after memory setup and before secondary startup.
 pub unsafe fn switch_to_runtime_kernel_tables() -> Result<(), VmError> {
     let _guard = KERNEL_VM_LOCK.lock();
+    // SAFETY: boot CPU only, after memory setup, before secondary startup.
     vm_result(unsafe { arch_switch_to_runtime_kernel_tables() })
 }
 
-pub fn initramfs_load_range() -> PhysRange {
-    let start = unsafe { arch_initramfs_load_pa() };
-    let size = unsafe { arch_initramfs_reserved_size() };
-    PhysRange {
-        start,
-        end: start.saturating_add(size),
-    }
-}
-
-/// Create an unpublished, empty TTBR0 user address space.
+/// Create an unpublished, empty user address space.
 ///
 /// This delegates page-table-root allocation to the architecture VM backend.
 /// It may allocate frames and must not run in an IRQ or scheduler fast path.
@@ -337,14 +420,16 @@ pub fn initramfs_load_range() -> PhysRange {
 /// Returns backend initialization, frame-allocation, or unsupported-operation
 /// errors as [`VmError`].
 pub(crate) fn create_user_address_space() -> Result<StagedUserAddressSpace, VmError> {
-    let mut root_pa = 0usize;
-    match unsafe { arch_create_user_address_space(&mut root_pa as *mut usize) } {
-        0 => Ok(StagedUserAddressSpace { root_pa }),
-        code => Err(vm_error_from_code(code)),
-    }
+    let mut root_pa = 0;
+    // SAFETY: the output is writable and only used on success.
+    vm_result(unsafe { arch_create_user_address_space(&mut root_pa) })?;
+    Ok(StagedUserAddressSpace {
+        root_pa,
+        program_break: None,
+    })
 }
 
-/// Destroy an unpublished staged TTBR0 root and its page-table frames.
+/// Destroy an unpublished staged user root and its page-table frames.
 ///
 /// The operation consumes `aspace`, may return frames to the allocator, and
 /// must not run in an IRQ or scheduler fast path.
@@ -364,10 +449,14 @@ pub(crate) fn create_user_address_space() -> Result<StagedUserAddressSpace, VmEr
 pub(crate) fn destroy_staged_user_address_space(
     aspace: StagedUserAddressSpace,
 ) -> Result<(), VmError> {
+    if let Some(program_break) = aspace.program_break {
+        program_break.release();
+    }
+    // SAFETY: the unpublished owner was consumed and its data pages detached.
     vm_result(unsafe { arch_destroy_user_address_space(aspace.root_pa) })
 }
 
-/// Destroy an owned TTBR0 root and its page-table frames.
+/// Destroy an owned user root and its page-table frames.
 ///
 /// The operation consumes `aspace`, may return frames to the allocator, and
 /// must not run in an IRQ or scheduler fast path.
@@ -399,144 +488,11 @@ pub(crate) unsafe fn destroy_user_address_space(
     {
         return Err(VmError::ActiveAddressSpace);
     }
+    if let Some(program_break) = aspace.program_break {
+        program_break.release();
+    }
+    // SAFETY: the caller retired all references and no CPU records this root.
     vm_result(unsafe { arch_destroy_user_address_space(aspace.id.root_pa()) })
-}
-
-/// Map one user page into an unpublished staged TTBR0 root.
-///
-/// The architecture backend may allocate intermediate page tables; this path
-/// does not block and must stay outside IRQ and scheduler fast paths.
-///
-/// # Arguments
-///
-/// * `aspace` - Borrowed owner of the destination TTBR0 root.
-/// * `va` - Page-aligned user virtual address.
-/// * `pa` - Page-aligned physical frame address.
-/// * `flags` - User mapping permissions.
-///
-/// # Returns
-///
-/// Returns `Ok(())` after publishing the mapping.
-///
-/// # Errors
-///
-/// Returns invalid-range, alignment, existing-mapping, or frame-allocation
-/// errors reported by the architecture backend.
-///
-/// # Safety
-///
-/// The caller must own the physical frame's lifetime, provide a valid user
-/// page range, and ensure that publishing this mapping cannot violate an
-/// active address-space or aliasing invariant.
-pub(crate) unsafe fn map_user_page(
-    aspace: &StagedUserAddressSpace,
-    va: VirtAddr,
-    pa: PhysAddr,
-    flags: UserMapFlags,
-) -> Result<(), VmError> {
-    vm_result(unsafe { arch_map_user_page(aspace.root_pa, va, pa, flags.bits()) })
-}
-
-/// Map a contiguous range of user pages into an unpublished staged TTBR0 root.
-///
-/// This validates alignment and arithmetic before mapping each page. The
-/// backend may allocate intermediate page tables; it does not block and must
-/// not run in IRQ or scheduler fast paths.
-///
-/// # Arguments
-///
-/// * `aspace` - Borrowed owner of the destination TTBR0 root.
-/// * `va` - Page-aligned first user virtual address.
-/// * `pa` - Page-aligned first physical frame address.
-/// * `size` - Page-aligned byte count; zero is a no-op.
-/// * `flags` - Permissions applied to every mapped page.
-///
-/// # Returns
-///
-/// Returns `Ok(())` after all pages are mapped; a zero `size` succeeds without
-/// touching the backend.
-///
-/// # Errors
-///
-/// Returns [`VmError::NotAligned`] for unaligned inputs,
-/// [`VmError::InvalidRange`] for overflow, or backend mapping errors. Earlier
-/// pages remain mapped if a later backend call fails.
-pub(crate) fn map_user_page_range(
-    aspace: &StagedUserAddressSpace,
-    va: VirtAddr,
-    pa: PhysAddr,
-    size: usize,
-    flags: UserMapFlags,
-) -> Result<(), VmError> {
-    if size == 0 {
-        return Ok(());
-    }
-    if va & (PAGE_SIZE - 1) != 0 || pa & (PAGE_SIZE - 1) != 0 || size & (PAGE_SIZE - 1) != 0 {
-        return Err(VmError::NotAligned);
-    }
-    if va.checked_add(size).is_none() || pa.checked_add(size).is_none() {
-        return Err(VmError::InvalidRange);
-    }
-
-    let mut offset = 0usize;
-    while offset < size {
-        // SAFETY: this wrapper validates page alignment and bounded arithmetic.
-        // The caller owns the target TTBR0 root for the lifetime of the mapping.
-        unsafe {
-            map_user_page(aspace, va + offset, pa + offset, flags)?;
-        }
-        offset += PAGE_SIZE;
-    }
-    Ok(())
-}
-
-/// Translate a virtual address through a user address-space identity.
-///
-/// This is a bounded query that neither allocates nor blocks and may be used
-/// with scheduler-held copyable IDs. It does not alter IRQ state.
-///
-/// # Arguments
-///
-/// * `aspace` - Copyable identity for the queried TTBR0 root.
-/// * `va` - User virtual address to translate.
-///
-/// # Returns
-///
-/// Returns `Some` with the physical address when mapped, or `None` when the
-/// backend reports no translation.
-pub fn translate_user_va(aspace: AddressSpaceId, va: VirtAddr) -> Option<PhysAddr> {
-    let mut pa = 0usize;
-    match unsafe { arch_translate_user_va(aspace.root_pa(), va, &mut pa as *mut usize) } {
-        0 => Some(pa),
-        _ => None,
-    }
-}
-
-/// Query permissions and physical backing for one user virtual address.
-///
-/// This bounded query neither allocates nor blocks and does not alter IRQ
-/// state.
-///
-/// # Arguments
-///
-/// * `aspace` - Copyable identity for the queried TTBR0 root.
-/// * `va` - User virtual address whose mapping is queried.
-///
-/// # Returns
-///
-/// Returns `Some` with mapping metadata, or `None` when no mapping exists.
-pub fn query_user_mapping(aspace: AddressSpaceId, va: VirtAddr) -> Option<UserMappingInfo> {
-    let mut info = UserMappingInfo {
-        pa: 0,
-        user: false,
-        readable: false,
-        writable: false,
-        executable: false,
-    };
-    match unsafe { arch_query_user_mapping(aspace.root_pa(), va, &mut info as *mut _) } {
-        0 => Some(info),
-        _ => None,
-    }
 }
 
 /// Snapshot the current userspace execution root without scheduler ownership.
@@ -562,13 +518,13 @@ pub(crate) fn current_user_address_space() -> Option<AddressSpaceId> {
 /// # Arguments
 /// * `va` - Range-checked user address; no range may cross this page.
 /// # Returns
-/// Returns false without usercopy eligibility or when EL0 cannot read the page.
+/// Returns false without usercopy eligibility or user read permission.
 /// This bounded syscall-context query allocates nothing and temporarily masks
 /// local IRQs in the architecture hook. The caller cannot retain this result
-/// across handoff; immutable mappings and the active VM root protect the copy.
+/// across handoff; synchronous usercopy excludes heap mutation and handoff.
 pub(crate) fn current_user_page_readable(va: VirtAddr) -> bool {
     current_user_address_space().is_some()
-        // SAFETY: the active VM publication owns the installed immutable root;
+        // SAFETY: the active VM publication owns the installed root;
         // syscall usercopy cannot hand off between this check and the copy.
         && unsafe { arch_current_user_page_readable(va) != 0 }
 }
@@ -577,7 +533,7 @@ pub(crate) fn current_user_page_readable(va: VirtAddr) -> bool {
 ///
 /// Scheduler handoff calls this with IRQs excluded before returning into trusted
 /// idle code. The operation is O(1), allocation-free, does not block or change
-/// IRQ state, and neither writes TTBR0 nor releases the active-root lifetime.
+/// IRQ state, and neither changes the installed root nor releases the active-root lifetime.
 ///
 /// # Returns
 ///
@@ -594,7 +550,7 @@ pub(crate) fn retain_user_address_space_for_idle() -> Result<(), VmError> {
     Ok(())
 }
 
-/// Activate a user TTBR0 root for the current execution context.
+/// Activate a user root for the current execution context.
 ///
 /// This is bounded and allocation-free. Scheduler handoff calls it with local
 /// IRQ exclusion; it must not block.
@@ -606,7 +562,7 @@ pub(crate) fn retain_user_address_space_for_idle() -> Result<(), VmError> {
 /// # Returns
 ///
 /// Returns `Ok(())` after the architecture installed the root.
-/// An already-active immutable root is retained without a register write or
+/// An already-active root is retained without a register write or
 /// invalidation. The active record includes lazy retention during local idle.
 ///
 /// # Errors
@@ -618,7 +574,7 @@ pub(crate) fn retain_user_address_space_for_idle() -> Result<(), VmError> {
 /// # Safety
 ///
 /// The caller must ensure `aspace` names a live owner and that replacing the
-/// current TTBR0 is valid for the active saved/live context.
+/// current root is valid for the active saved/live context.
 pub(crate) unsafe fn activate_user_address_space(aspace: AddressSpaceId) -> Result<(), VmError> {
     let current_cpu = cpu::current_id().map_err(|_| VmError::WrongCpu)?;
     if current_cpu != aspace.owner_cpu() {
@@ -640,13 +596,14 @@ pub(crate) unsafe fn activate_user_address_space(aspace: AddressSpaceId) -> Resu
         return Err(VmError::ActiveAddressSpace);
     }
     state.user_access.store(false, Ordering::Release);
+    // SAFETY: ownership checked above, with local handoff serialized.
     vm_result(unsafe { arch_activate_user_address_space(aspace.root_pa()) })?;
     state.installed.store(aspace.root_pa(), Ordering::Release);
     state.user_access.store(true, Ordering::Release);
     Ok(())
 }
 
-/// Clear the current user TTBR0 root for kernel-thread execution.
+/// Clear the current user root for kernel-thread execution.
 ///
 /// This is bounded and allocation-free. Scheduler handoff calls it with local
 /// IRQ exclusion; it must not block.
@@ -672,6 +629,7 @@ pub(crate) unsafe fn clear_user_address_space() -> Result<(), VmError> {
     if state.installed.load(Ordering::Acquire) == NO_ACTIVE_USER_ROOT {
         return Ok(());
     }
+    // SAFETY: current user access is revoked and handoff is serialized.
     vm_result(unsafe { arch_clear_user_address_space() })?;
     state
         .installed
@@ -679,32 +637,18 @@ pub(crate) unsafe fn clear_user_address_space() -> Result<(), VmError> {
     Ok(())
 }
 
-/// Read the actual architecture TTBR0-write count in the single-CPU contract.
-///
+/// Read the kernel contract's architecture root-write counter.
 /// # Returns
-///
-/// Returns a test-only count of root replacement/clear operations that include
-/// local invalidation. This atomic query allocates nothing and does not block.
+/// Diagnostic count without allocation, blocking or IRQ changes.
 #[cfg(feature = "qemu-test-kernel-runtime")]
 pub(crate) fn user_root_writes_for_test() -> u64 {
-    unsafe extern "C" {
-        fn arch_user_root_writes_for_test() -> u64;
-    }
-    // SAFETY: the test backend returns one atomic diagnostic value.
+    // SAFETY: test-only atomic observation.
     unsafe { arch_user_root_writes_for_test() }
 }
 
 fn vm_result(code: u64) -> Result<(), VmError> {
-    if code == 0 {
-        Ok(())
-    } else {
-        Err(vm_error_from_code(code))
-    }
-}
-
-fn vm_error_from_code(code: u64) -> VmError {
-    match code {
-        0 => VmError::Unsupported,
+    Err(match code {
+        0 => return Ok(()),
         1 => VmError::NotInitialized,
         2 => VmError::InvalidRange,
         3 => VmError::NotAligned,
@@ -713,7 +657,7 @@ fn vm_error_from_code(code: u64) -> VmError {
         6 => VmError::MissingMapping,
         7 => VmError::OutOfFrames,
         _ => VmError::Unsupported,
-    }
+    })
 }
 
 #[cfg(test)]

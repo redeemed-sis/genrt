@@ -121,6 +121,19 @@ pub unsafe extern "C" fn arch_destroy_user_address_space(root_pa: usize) -> u64 
     }
 }
 
+/// Install an absent user page without synchronizing a live root yet.
+/// # Arguments
+/// * `root_pa` - Physical root of the staged or current address space.
+/// * `va` - Page-aligned user address.
+/// * `pa` - Initialized, page-aligned backing frame.
+/// * `flags` - User mapping permissions.
+/// # Returns
+/// Zero on success, otherwise a VM error code. May allocate table frames;
+/// task context only, without blocking or changing the caller's IRQ state.
+/// # Safety
+/// The caller owns the root exclusively and keeps the frame alive. Before
+/// access or handoff, finish a live batch with [`arch_sync_user_mappings`]
+/// or synchronously unmap all leaves installed by the failed batch.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn arch_map_user_page(
     root_pa: usize,
@@ -128,10 +141,42 @@ pub unsafe extern "C" fn arch_map_user_page(
     pa: usize,
     flags: u64,
 ) -> u64 {
+    // SAFETY: the VM owner guarantees the mapping and publication contract.
     match unsafe { map_user_page(root_pa, va, pa, UserMapFlags::from_bits(flags)) } {
         Ok(()) => 0,
         Err(err) => vm_error_code(err),
     }
+}
+
+/// Finish a batch of new mappings before returning to the same address space.
+/// # Arguments
+/// * `root_pa` - Physical root that received the mappings.
+/// # Returns
+/// Completes local invalidation for the installed root only. No allocation,
+/// blocking or IRQ state change.
+/// # Safety
+/// The caller holds exclusive access on the owner CPU or an unpublished root.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn arch_sync_user_mappings(root_pa: usize) {
+    // SAFETY: the VM owner excludes concurrent walks and handoff.
+    unsafe { super::hva::sync_user_mappings(root_pa) };
+}
+
+/// Detach an owned heap mapping and invalidate it before frame reuse.
+/// # Arguments
+/// * `root_pa` - Physical TTBR0 root exclusively held by the caller.
+/// * `va` - Aligned virtual address in the mapped heap prefix.
+/// # Returns
+/// Physical data frame. Bounded by table depth and fan-out; no allocation.
+/// # Panics
+/// Panics on a missing mapping, which violates the heap ownership invariant.
+/// # Safety
+/// Caller guarantees a mapped heap page and exclusive mutation on the
+/// current owner CPU or an inactive (staged or retired) root.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn arch_unmap_user_page(root_pa: usize, va: usize) -> usize {
+    // SAFETY: forwarded from the VM owner per the contract above.
+    unsafe { super::hva::unmap_user_page(root_pa, va) }
 }
 
 #[unsafe(no_mangle)]

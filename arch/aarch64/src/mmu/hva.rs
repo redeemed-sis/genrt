@@ -589,6 +589,8 @@ pub(super) unsafe fn destroy_user_address_space(root_pa: PhysAddr) -> Result<(),
     Ok(())
 }
 
+/// Install one absent leaf. The caller synchronizes the complete batch before
+/// allowing access to a live root, or unmaps the partial batch on failure.
 pub(super) unsafe fn map_user_page(
     root_pa: PhysAddr,
     va: VirtAddr,
@@ -607,6 +609,60 @@ pub(super) unsafe fn map_user_page(
     unsafe { crate::platform::prepare_user_page(pa, flags.contains(UserMapFlags::EXECUTE)) };
     l3.write(index, user_page_desc(pa, flags));
     Ok(())
+}
+
+/// Publish descriptor changes on the sole CPU that can walk this root.
+/// Inactive roots are synchronized on activation instead.
+/// # Safety
+/// The caller owns the root exclusively and cannot hand off during the edit.
+pub(super) unsafe fn sync_user_mappings(root_pa: PhysAddr) {
+    if ttbr0_l0_pa() == root_pa {
+        // SAFETY: the owner must also invalidate cached intermediate walks.
+        // Returning to the same root will not trigger another activation.
+        unsafe { flush_tlb_local() };
+    }
+}
+
+/// Remove a known heap leaf and prune empty tables, without allocating.
+/// # Arguments
+/// * `root_pa` - Exclusively mutable TTBR0 root.
+/// * `va` - Aligned address of an owned heap page.
+/// # Returns
+/// The data frame, reusable after local invalidation.
+/// # Panics
+/// Panics if the caller's ownership record has no corresponding page.
+/// # Safety
+/// Only the owner CPU may walk a live root; no concurrent software walks.
+pub(super) unsafe fn unmap_user_page(root_pa: PhysAddr, va: VirtAddr) -> PhysAddr {
+    let indices = [l0_index(va), l1_index(va), l2_index(va)];
+    let mut tables = [MappedPageTable::from_pa(root_pa); 4];
+    for (level, index) in indices.into_iter().enumerate() {
+        let desc = tables[level].read(index);
+        assert!(is_table_desc(desc));
+        tables[level + 1] = MappedPageTable::from_pa(desc_pa(desc));
+    }
+    let leaf = tables[3].read(l3_index(va));
+    assert!(is_page_desc(leaf));
+    tables[3].write(l3_index(va), 0);
+
+    // Break the entire empty suffix before reusing *any* of its frames.
+    let mut retired = [0; 3];
+    let mut count = 0;
+    for level in (0..3).rev() {
+        if !tables[level + 1].is_empty() {
+            break;
+        }
+        let parent = tables[level];
+        retired[count] = desc_pa(parent.read(indices[level]));
+        count += 1;
+        parent.write(indices[level], 0);
+    }
+    // SAFETY: exclusive owner; no detached frame is reusable until this returns.
+    unsafe { sync_user_mappings(root_pa) };
+    for &pa in &retired[..count] {
+        kernel::memory::free_frame(pa);
+    }
+    desc_pa(leaf)
 }
 
 pub(super) fn translate_user_va(root_pa: PhysAddr, va: VirtAddr) -> Option<PhysAddr> {
@@ -921,48 +977,31 @@ fn ensure_user_l3_table(root_pa: PhysAddr, va: VirtAddr) -> Result<MappedPageTab
     if root_pa == 0 {
         return Err(VmError::NotInitialized);
     }
-
-    let l0 = MappedPageTable::from_pa(root_pa);
-    let l0e = l0.read(l0_index(va));
-    let l1 = if is_table_desc(l0e) {
-        MappedPageTable::from_pa(desc_pa(l0e))
-    } else if l0e & DESC_VALID == 0 {
-        let pa = alloc_table_frame()?;
-        let table = MappedPageTable::from_pa(pa);
-        table.clear();
-        l0.install_table(l0_index(va), pa);
-        table
-    } else {
-        return Err(VmError::Unsupported);
-    };
-
-    let l1e = l1.read(l1_index(va));
-    let l2 = if is_table_desc(l1e) {
-        MappedPageTable::from_pa(desc_pa(l1e))
-    } else if l1e & DESC_VALID == 0 {
-        let pa = alloc_table_frame()?;
-        let table = MappedPageTable::from_pa(pa);
-        table.clear();
-        l1.install_table(l1_index(va), pa);
-        table
-    } else {
-        return Err(VmError::Unsupported);
-    };
-
-    let l2e = l2.read(l2_index(va));
-    let l3 = if is_table_desc(l2e) {
-        MappedPageTable::from_pa(desc_pa(l2e))
-    } else if l2e & DESC_VALID == 0 {
-        let pa = alloc_table_frame()?;
-        let table = MappedPageTable::from_pa(pa);
-        table.clear();
-        l2.install_table(l2_index(va), pa);
-        table
-    } else {
-        return Err(VmError::Unsupported);
-    };
-
-    Ok(l3)
+    // Three levels at most. Build missing branches bottom-up: allocation
+    // failure drops every new frame without publishing a partial path.
+    fn descend(table: MappedPageTable, indices: &[usize]) -> Result<MappedPageTable, VmError> {
+        let Some((&index, rest)) = indices.split_first() else {
+            return Ok(table);
+        };
+        let entry = table.read(index);
+        if is_table_desc(entry) {
+            return descend(MappedPageTable::from_pa(desc_pa(entry)), rest);
+        }
+        if entry & DESC_VALID != 0 {
+            return Err(VmError::Unsupported);
+        }
+        let mut frame = OwnedTableFrame::alloc()?;
+        frame.table().clear();
+        let leaf_table = descend(frame.table(), rest)?;
+        // SAFETY: initialized child contents precede a live walker's access.
+        unsafe { dsb_sy() };
+        table.install_table(index, frame.release());
+        Ok(leaf_table)
+    }
+    descend(
+        MappedPageTable::from_pa(root_pa),
+        &[l0_index(va), l1_index(va), l2_index(va)],
+    )
 }
 
 fn lookup_user_page_desc(root_pa: PhysAddr, va: VirtAddr) -> Option<u64> {

@@ -57,6 +57,8 @@ pub const SYS_LSEEK: usize = 27;
 /// Acquire exclusive binary UART ownership and return a read/write FD.
 /// Arguments: read, write and acquisition timeouts in positive milliseconds.
 pub const SYS_UART_RAW_OPEN: usize = 28;
+/// Query or set the current image's absolute program break.
+pub const SYS_BRK: usize = 29;
 
 const CLOCK_MONOTONIC: isize = 1;
 const TIMER_ABSTIME: usize = 1;
@@ -159,6 +161,12 @@ fn dispatch_other(
             let _window = crate::sync::task::TaskWindow::enter();
             let target = (nr == SYS_DUP2).then_some(request.arg(1));
             let result = process::dup_current_fd(request.arg(0), target);
+            context.set_syscall_result(errno::syscall_ret(result));
+            Ok(())
+        }
+        SYS_BRK => {
+            let _window = crate::sync::task::TaskWindow::enter();
+            let result = process::brk_current(request.arg(0));
             context.set_syscall_result(errno::syscall_ret(result));
             Ok(())
         }
