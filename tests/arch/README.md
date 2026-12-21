@@ -1,5 +1,8 @@
 # BCM2837 backend checks
 
+For the manual four-core EL0 register check and timing comparison on a real
+board see the [Pi FP/AdvSIMD fixtures](fpsimd/README.md).
+
 `cargo test -p xtask --locked` compiles the real Pi UART (including shared
 PL011 register operations), interrupt and power backends with host MMIO mocks.
 Tests check bounded UART RX/TX, independent TX masking with RX left enabled
@@ -81,7 +84,7 @@ initramfs, link it with the same startup object and support library:
 cargo xtask build-initramfs --profile release
 u=target/aarch64-unknown-none-softfloat/release/user
 clang --target=aarch64-none-elf -O2 -ffreestanding -fno-builtin \
-  -fno-stack-protector -fno-pic -mgeneral-regs-only -nostdlib \
+  -fno-stack-protector -fno-pic -march=armv8-a+simd -nostdlib \
   -Iuser/c/aarch64/include -Iuser/c/include -Wall -Wextra -Werror \
   -c tests/arch/uart_transfer_load.c -o target/uart-transfer-load.o
 ld.lld -T user/c/linker.ld --build-id=none -z max-page-size=0x1000 \

@@ -1,6 +1,6 @@
 # AArch64 architecture
 
-Both platforms use `aarch64-unknown-none-softfloat`. On the automated QEMU
+Both platforms build the kernel for `aarch64-unknown-none-softfloat`. On the automated QEMU
 `virt,gic-version=2` target, CPU0 owns global initialization; DTB-described secondary
 CPUs start through PSCI and enter generic scheduler-owned idle contexts after
 high-half registration.
@@ -182,17 +182,27 @@ opaque `ActiveContext`. The AArch64 context adapter alone decodes `x8` and
 `x0..x5` into `SyscallRequest`, stores syscall results in `x0`, rewinds `ELR_EL1`
 for restartable SVC, and replaces EL0 state after exec while preserving
 `kernel_sp`. Scheduler slots own opaque inline `SavedContext` values. The
-AArch64 adapter alone interprets their storage as `TrapFrame`, initializes
-kernel/user/fork entry state, and performs bounded live-to-saved transfers.
-Compile-time checks require the architecture frame to fit with compatible
-alignment; the assembly restore layout remains unchanged.
+AArch64 adapter checks and interprets two distinct layouts:
 
-Saved/live transfers copy exactly the 280-byte payload through fixed unrolled
-general-purpose register pairs and one final word. They do not call generic
-memory-copy routines, use FP/SIMD, or touch the 8-byte exception padding or
-saved-storage alignment tail. Idle contexts are still fully saved; no idle
-restart contract is assumed. The kernel contract checks patterned payloads and
-surrounding guards through the actual architecture save/restore hooks.
+| Offset | Live exception stack | Persistent `SavedContext` |
+| ---: | --- | --- |
+| 0 | 280-byte `TrapFrame` | Same frame prefix |
+| 280 | 8 bytes of padding or diagnostic scratch | User-thread ownership tag |
+| 288 | End of stack allocation | 32 full 128-bit V registers, then FPCR and FPSR |
+| 816 | | End of saved storage |
+
+Fixed GPR transfers copy only the frame prefix. A user thread can block
+inside EL1, so FP ownership follows the thread, not the saved SPSR mode.
+Each CPU checks FP and AdvSIMD in `ID_AA64PFR0_EL1`, sets `CPACR_EL1.FPEN`
+to `0b11` and synchronizes before scheduler admission. A missing feature
+or failed readback prevents that CPU from running tasks.
+
+On a switch, save the outgoing user's live bank and restore the incoming
+user's bank. Kernel and idle threads still save the full frame but never
+transfer a bank. An IRQ or ordinary syscall returning to the same thread
+leaves the registers live. Fork snapshots the parent on its own CPU before
+child publication; fresh entry and committed exec install zeros. See
+[ADR-0084](../../memory/decisions/ADR-0084-el0-fpsimd.md).
 
 `src/interrupts.rs` defines the static interrupt-controller contract used by
 boot and IRQ entry: global/local setup, logical CPU binding, targeted scheduler
@@ -242,8 +252,8 @@ IPI channel.
 - Rust `TrapFrame` layout and assembly offsets change together.
 - `SavedContext` storage must fit and align `TrapFrame`; generic scheduler code
   must not cast or inspect either representation.
-- Kernel code does not own FP/SIMD state; the soft-float target prevents
-  implicit assumptions.
+- Only the save and restore routines in `src/fpsimd.rs` may access FP/SIMD
+  registers in the linked kernel. Kernel Rust stays soft-float.
 - MMIO accesses use documented Device mappings and localized volatile `unsafe`.
 - Boot, linker, exception, MMU, and IRQ changes require post-link verification
   and the relevant QEMU contracts.

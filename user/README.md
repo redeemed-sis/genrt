@@ -25,6 +25,12 @@ does not accept masks or modify an existing process: it applies the existing
 one-shot fork placement policy, and the child's affinity becomes immutable at
 publication.
 
+`sleep` takes one decimal duration in seconds, for example `sleep 2`,
+`sleep 1.5` or `sleep .025` (25 ms). The range is 0 through 4294967295
+seconds. A decimal point must be followed by one to nine digits. Signs,
+exponents and unit suffixes are not accepted. Invalid input exits with
+status 2; a failed sleep exits with status 1.
+
 To add a production binary:
 
 1. add freestanding C source under `user/c/`;
@@ -190,6 +196,8 @@ for host, virtual-board, and user-performed Raspberry Pi checks.
 The common linker script creates ELF64 little-endian AArch64 `ET_EXEC` images
 with static `PT_LOAD` segments. `user/c/aarch64/crt0.S` reads the kernel-built
 initial stack, calls `main(argc, argv)`, and exits through the syscall ABI.
+Native `float`, `double` and NEON intrinsics are available in EL0. This does
+not add a hosted math library or floating-point `printf` conversions.
 
 The initial stack and syscall conventions are documented in
 [`user/c/aarch64/README.md`](c/aarch64/README.md). Raw syscall transport and

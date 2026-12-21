@@ -222,6 +222,140 @@ syscall path. A guest that remains silent until the deadline times out; early
 QEMU exit or serial closure fails without waiting for that deadline. Inspect
 the case log to distinguish these outcomes.
 
+## EL0 FP and Advanced SIMD
+
+`cargo xtask ci` checks the kernel disassembly and runs the debug contracts.
+Repeat the two relevant QEMU contracts with optimization:
+
+```bash
+cargo xtask test-aarch64 --profile release --case kernel-contract
+cargo xtask test-aarch64 --profile release --case smp-userspace-contract
+```
+
+- `kernel-contract` queues an SGI for a sole EL0 probe. For each of three
+  lifetimes it requires at least one lower-EL IRQ, 32 direct idle wakes,
+  32 user-bank saves and 33 restores (including initial dispatch). Raw
+  clock SVCs, the no-switch IRQ and kernel endpoints add no transfers.
+- `smp-userspace-contract` runs FP32, FP64 and NEON arithmetic on CPUs 0-3.
+  It compares both halves of all 32 V registers plus FPCR/FPSR across
+  local and remote fork, competing CPU0 loops, raw clock reads, sleep,
+  waitpid and failed exec. Both CPU0 processes must install their patterns
+  before a shared deadline and keep them live until it passes without a
+  syscall, requiring preemption. The assembly entry captures initial and
+  successful exec state before the C compiler can reuse registers.
+
+For a negative admission check, use the [QEMU debugger](development/debugging.md).
+In `fpsimd::init_local` stop immediately after `mrs Xn, ID_AA64PFR0_EL1`.
+In the destination register set bits 23:16 to ones (for example,
+`set $x8 = $x8 | 0xff0000` if the compiler chose X8). CPU0 must stop before
+`kernel_main`. In a separate SMP run skip the first hit and inject on a
+secondary; it must call `kernel_fail_secondary_cpu_startup` instead of
+`kernel_secondary_main`. This injects the reported features, not a CPU model.
+
+### Physical comparison for issue 33
+
+See the [Pi fixture instructions](../tests/arch/fpsimd/README.md) for
+the exact builds, test commands, measurement boundaries and controls.
+Compare the unmodified baseline, the same source relinked with section GC,
+and the FP/AdvSIMD kernel. Keep one scalar benchmark binary across all
+three builds. Use ordinary kernels for raw clock SVCs and rtbench, and
+separate instrumented kernels for no-switch IRQs and committed handoffs.
+
+On 2026-12-21 the candidate passed `fpcheck` on a physical Raspberry Pi
+3B+ (revision `a020d3`, four cores). The shell launched it on CPU0; the
+probe checked FP32, FP64, NEON and register ownership across preemption,
+blocking, fork to CPUs 0-3, failed exec and successful exec. The
+`pi-fpsimd` producer reported both lifecycle PASS and suite DONE/PASS.
+
+The test images were RAM-booted via TFTP from U-Boot 2026.07 with CRC
+verification. The board and boot media were unchanged. Toolchain: rustc
+1.95.0, Clang/LLD 23.1.7 and mkimage 2026.10, release profile, no
+`wake-profile`. The shell waited on CPU0; the measured workload ran on
+CPU3. The physical counter ran at 19.2 MHz (52.08 ns per tick).
+
+**Ordinary kernels.** Boot order: before, after, GC, GC, after, before.
+Each boot ran three pairs of `latency svc` and
+`rtbench -p 15000 -n 10000 -o 300`. The table gives mean / observed
+maximum in ns. Deltas compare after with the original baseline. The GC
+control also allows a comparison at identical linker flags.
+
+| Metric | Before | GC only | After | Change, mean / max |
+| --- | ---: | ---: | ---: | ---: |
+| Raw clock SVC | 365.78 / 937.50 | 356.38 / 885.42 | 364.89 / 937.50 | -0.24% / 0.00% |
+| Release latency | 1348.83 / 5625 | 1362.83 / 6980 | 1376.67 / 5521 | +2.06% / -1.85% |
+
+Each cell covers 60,000 observations. Release means average the six
+integer SUMMARY means. The empty counter pair averaged 13.3-13.4 ns, not
+subtracted. Clock SVC p50/p95/p99 in ticks (median of run percentiles)
+were 7/8/8 before, 7/7/7 for GC and 7/7/7.5 after. At identical linker
+flags the candidate added 2.39% to mean SVC time and 1.02% to mean
+release latency relative to GC alone.
+
+Disassembly showed a call to `context::syscall_request` in the candidate
+where the baseline inlined argument extraction. As a separate control,
+forcing `#[inline(always)]` on that function in the disposable candidate
+and repeating three pairs gave a 366.74 ns mean SVC and 1460.33 ns mean
+release latency. It did not recover the GC-only timing. The production
+code keeps the compiler's choice; these builds also differ in code layout.
+
+An additional `-v` run on each first boot retained all 10,000 STEP rows.
+Percentiles use nearest rank. All 21 main comparison runs returned
+3000000 with zero overruns.
+
+| Release (ns) | Mean | p50 | p95 | p99 | Max | Max for STEP 2..9999 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Before | 1324.75 | 1302 | 1354 | 1354 | 5364 | 1562 |
+| GC only | 1369.47 | 1354 | 1407 | 1407 | 5000 | 1511 |
+| After | 1390.75 | 1407 | 1407 | 1407 | 5677 | 1615 |
+
+All three trace maxima occurred at STEP 1, the first scheduled wakeup.
+The traced mean rose 4.98% and maximum rose 5.84%. Only one sample per
+trace exceeded 2 us. These observations are not worst-case bounds.
+
+**Instrumented kernels.** Boot order: before, after, GC. Each reported
+1,200,126,000 Hz for ARM at boot; frequency and temperature were not
+monitored continuously. Three repetitions of `latency irq`, `latency idle`
+and `latency rr` per image gave 30,000 self-IPIs, 30,000 block/resume
+pairs and 897 preemptive user switches. A preliminary unpaced run counted
+9,999 IRQs for 10,000 requests. A mailbox bit cannot count repeated posts;
+the final series spaced requests in EL0 and required exact counts.
+
+Mean / maximum in ns from ordered counter probes, including startup.
+The IRQ interval covers lower-EL entry after x0/x1 preservation through
+dispatch, not delivery or ERET. Switches cover saving the frame, restoring
+the selected frame and activating its address space, not task selection.
+
+| Interval | Before | GC only | After | Change, mean / max |
+| --- | ---: | ---: | ---: | ---: |
+| IRQ, no switch | 346.58 / 885.42 | 346.07 / 1041.67 | 333.42 / 989.58 | -3.80% / +11.76% |
+| User to idle | 201.49 / 625 | 208.13 / 833.33 | 248.23 / 989.58 | +23.20% / +58.33% |
+| Idle to user | 197.45 / 312.50 | 209.65 / 364.58 | 277.43 / 468.75 | +40.51% / +50.00% |
+| User to user | 627.44 / 1197.92 | 645.67 / 1041.67 | 770.80 / 1197.92 | +22.85% / 0.00% |
+
+| Median of run p50/p95/p99 (ticks) | Before | GC only | After |
+| --- | ---: | ---: | ---: |
+| IRQ, no switch | 7/7/7 | 7/7/7 | 6/7/7 |
+| User to idle | 4/4/4 | 4/4/5 | 5/5/5 |
+| Idle to user | 4/4/4 | 4/5/5 | 5/6/6 |
+| User to user | 12/12/13 | 12/13/14 | 15/16/16 |
+
+The no-switch IRQ maximum increased by two ticks. Per-run maxima were
+17/16/12 ticks before and 19/10/11 after, with unchanged p99. The GC
+control reached 20 ticks without any FP support. The linked IRQ vector
+and normal dispatcher entry have the same instruction sequence apart
+from addresses. These samples do not isolate the cause of the rare peak.
+
+Real switches now transfer 528 bytes per user endpoint. With identical
+linker flags, mean handoff time increased by 40 ns for save only, 68 ns
+for restore only and 125 ns for both. These are differences between
+instrumented kernels, not isolated instruction costs. Do not add them to
+ordinary rtbench release latency: submission precedes the deadline.
+
+Finally the stock candidate FIT, with its own production userspace and
+no fixtures, booted to the shell. One run of the same CPU3 rtbench command
+gave 1370 ns mean and 5573 ns maximum release latency with no overruns.
+This smoke check is separate from the matched scalar comparisons.
+
 ## FAT32 mutation validation
 
 The independent `storage-contract` tests writable FAT directory mutations,

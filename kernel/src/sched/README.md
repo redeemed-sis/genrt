@@ -13,6 +13,9 @@ and becomes online only at first saved-frame entry. `Thread` is the only
 schedulable entity. Context
 switches save a borrowed `ActiveContext` into the current thread's owned
 `SavedContext` and restore the selected thread into the live return context.
+The architecture adapter transfers user FP/AdvSIMD registers through these
+same operations. No-switch outcomes skip both operations. Terminal handoff
+restores the successor without saving the exiting thread.
 
 `CpuId` is a checked logical identity supplied by the boot CPU registry; generic
 scheduler code never uses raw MPIDR. Every context owns its current thread,

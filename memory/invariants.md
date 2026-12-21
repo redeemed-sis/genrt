@@ -48,6 +48,11 @@ Changes that invalidate one require architecture review and an ADR.
 - Live exception contexts and scheduler-saved contexts are distinct ownership
   domains. Each occupied scheduler slot owns exactly one inline, non-copyable
   `SavedContext`; free slots own none.
+- User FP/AdvSIMD state is live on the running CPU and persisted by the
+  architecture adapter on a real handoff. No-switch exception handling must
+  not touch it. Fork snapshots the live bank before publishing the child;
+  fresh entry and successful exec start clean. Only dedicated architecture
+  transfers may access FP/AdvSIMD registers in the soft-float kernel.
 - Generic scheduler and process code neither expose raw context pointers nor
   inspect saved-frame layout. Representation casts and assembly pointers remain
   inside the documented architecture/FFI boundary.

@@ -109,8 +109,9 @@ exclusive `ActiveContext`. Generic syscall handlers receive a decoded
 `SyscallRequest` and mutate return state only through that context. Each
 occupied scheduler slot owns one inline, non-copyable `SavedContext`; bootstrap,
 spawn, fork, block, preemption, and first entry use typed facade operations.
-Only the architecture adapter interprets saved storage as a concrete trap
-frame.
+Only the architecture adapter interprets the frame prefix and user register
+bank. The [AArch64 layout](../arch/aarch64/README.md) keeps the live exception
+stack independent of persistent thread storage.
 
 ## Allocation and synchronization
 

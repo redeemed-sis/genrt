@@ -29,10 +29,13 @@ remain uninstrumented and reject diagnostic kernel markers.
   `user-root-idle-retention` joins a sole EL0 probe over three process lifetimes.
   Each runs 32 sleeps with exactly 32 direct idle wakes and two actual TTBR0
   writes (activation and exit detach), then verifies frame return after reap.
+  An SGI and raw clock syscalls must not add FP bank transfers to the 32
+  saves and 33 restores expected from sleeping and initial dispatch.
   The same lifecycle checks VM usercopy eligibility against the selected
   context, including kernel execution with a lazily retained root.
   `saved-context-transfer` exercises the real AArch64 save/restore hooks with
-  distinct register patterns, alignment/exception padding, and guard words.
+  distinct GPR patterns, ownership tag, untouched kernel bank, exception
+  padding and guard words.
 - `vfs-contract`: four-CPU `qemu-test-vfs` kernel with normal init-process
   startup and a controlled C supervisor. Test-only mounts exercise generated
   and writable files, mount-root `..`, cwd, bounded transfers, shared fork
@@ -78,7 +81,8 @@ remain uninstrumented and reject diagnostic kernel markers.
 - `userspace-contract`: production kernel plus test supervisor, exact
   production-program invocations, and production `taskset` argument, failure,
   status propagation, child-reaping, monotonic time, relative/absolute sleep,
-  production `/bin/sleep`, shared support-library boundary checks, and exact
+  production `/bin/sleep` (including a fractional duration lower bound and
+  malformed operands), shared support-library boundary checks, and exact
   production `/bin/rtbench` execution plus positive-workload and invalid-CLI
   wait/exit contracts, including verbose output and duplicate verbosity rejection.
   The exact production initializer executes two failing mount requests in a
@@ -105,7 +109,10 @@ remain uninstrumented and reject diagnostic kernel markers.
   owner-local absolute sleep on a secondary CPU, and a short production
   `taskset 1 rtbench` run. A separate CPU1-pinned rtbench child lets the
   supervisor assert its immutable affinity before wait/reap without adding
-  any probe code to the production utility.
+  any probe code to the production utility. `fpsimd-lifecycle` exercises
+  FP32/FP64 and NEON on all four CPUs. Its [assembly probe](user/fpsimd.s)
+  captures state before C at entry and surrounds raw syscalls and competing
+  CPU0 work with patterns spanning every V register, FPCR and FPSR.
 - `shell-contract`: production kernel and shell plus test-only helpers and a
   host nonce challenge for UART input and command behavior. Arrow/Tab input
   exercises the 16-entry history ring, editing and draft restoration,

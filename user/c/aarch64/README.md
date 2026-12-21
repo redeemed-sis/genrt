@@ -16,6 +16,16 @@ The public `sched.h`, `time.h`, `unistd.h`, `sys/mount.h`, and `sys/reboot.h` he
 declarations only; other inline syscall wrappers delegate transport to
 `syscall.h`, selected through the architecture include path.
 
+## FP and Advanced SIMD
+
+The freestanding target supports FP32, FP64 and 128-bit NEON via
+`<arm_neon.h>`. At fresh ELF entry, V0-V31, FPCR and FPSR are zero.
+`fork()` copies the live state at the syscall boundary, even when the child
+starts on another CPU. Successful `execve()` resets it; a failed call
+preserves it. The kernel preserves the complete bank across scheduling
+and ordinary syscalls. C function calls still follow the normal AArch64
+calling convention, including caller-saved registers.
+
 ## `execve` initial stack
 
 When the kernel commits `execve(path, argv, envp)`, it creates a fresh EL0 stack
@@ -234,8 +244,9 @@ be writable C objects: invalid pointers may fault the process. NULL gettime
 returns `-EFAULT`, and `clock_getres` accepts a null result pointer. The raw clock
 ABI still performs bounded kernel usercopy validation.
 The nullable `rem` argument is preserved but not written because genrt has no
-userspace signal interruption yet. `/bin/sleep` accepts one bounded decimal
-whole-second operand and uses the public `sleep()` wrapper.
+userspace signal interruption yet. The [sleep utility](../../README.md#product-programs)
+parses seconds and fractional nanoseconds separately in `double` and makes
+one relative `nanosleep` call. The C `sleep(unsigned int)` API is unchanged.
 
 See [ADR-0053](../../../memory/decisions/ADR-0053-el0-monotonic-counter-fast-path.md)
 for the fast-clock permission and pointer boundary.

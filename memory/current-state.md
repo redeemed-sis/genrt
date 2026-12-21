@@ -237,6 +237,14 @@ accepted ADRs remain authoritative when details differ.
 - Each occupied scheduler slot owns one inline, non-copyable `SavedContext`;
   free slots own none. Generic scheduling uses typed save, restore, entry, and
   fork construction without frame-word or register-layout knowledge.
+- AArch64 checks and enables FP/AdvSIMD per CPU. The 816-byte saved context
+  includes the user bank without growing the 288-byte exception stack frame.
+  Fork captures live state before publication, including remote placement;
+  committed exec clears it. See [ADR-0084](decisions/ADR-0084-el0-fpsimd.md)
+  and the [physical Pi comparison](../docs/testing.md#physical-comparison-for-issue-33).
+  The four-core register lifecycle probe passed on the Pi. Measured mean
+  user-to-user handoff time rose from 627 to 771 ns; no-switch IRQ p99
+  remained seven counter ticks. These are instrumented observations, not bounds.
 - Raw context pointers and `TrapFrame` casts are confined to the AArch64 facade
   and assembly entry boundary. Context switching remains bounded and
   allocation-free.
@@ -513,6 +521,8 @@ accepted ADRs remain authoritative when details differ.
   mounts automatic entries and execs `/bin/shell` in the same process. Product
   binaries are declared by `user/c/programs.toml`, including the initializer,
   shell, `sleep`, `reboot`, and `poweroff`.
+- `/bin/sleep` accepts fractional seconds to nanosecond precision via the
+  existing relative sleep ABI. See [ADR-0085](decisions/ADR-0085-fractional-sleep.md).
 - The shell has a fixed 16-entry history with draft/cursor restoration,
   CSI/SS3 Left/Right, cursor-relative insertion/Backspace, and Alt+Backspace
   word/path-component deletion. Tab retains bare command completion for builtins
@@ -573,7 +583,7 @@ accepted ADRs remain authoritative when details differ.
   address space, ASID support, or userspace TLB shootdown. Shared runtime owners
   are cross-CPU locked and remote-ready publication uses targeted scheduler
   IPIs.
-- No FP/SIMD context ownership; the soft-float target is intentional.
+- EL0 supports FP32, FP64 and 128-bit NEON. No SVE, SME or kernel FP math.
 - No ASIDs, copy-on-write, demand paging, recoverable usercopy faults, signals,
   or multiple user threads within one process.
 - No GPT/extended partitions, page cache, file metadata syscall set,

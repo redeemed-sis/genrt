@@ -161,7 +161,8 @@ and [docs/releases.md](docs/releases.md).
   spans CPUs.
 - Migration, work stealing, remote timer insertion, shared userspace address
   spaces, general TLB shootdown, and latency certification are not implemented.
-- No FP/SIMD context ownership; kernel Rust uses the soft-float target.
+- AArch64 userspace supports FP32, FP64 and 128-bit NEON. Kernel Rust stays
+  soft-float; SVE and SME are not enabled.
 - No ASIDs, copy-on-write, demand paging, signals, or recoverable usercopy
   faults.
 - One main user thread per process and a deliberately small process-control ABI.

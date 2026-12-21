@@ -10,6 +10,9 @@ secondary CPU commands. The user also supplied physical-Pi rtbench results
 on CPU1 and CPU3; those are distinct from emulator validation and do not
 certify worst-case timing. The [wake-profile comparison](../../../../docs/wake-profiling.md#wait-layout-and-dispatch-hardware-check-agent-executed)
 also records agent-executed physical UART runs with exact FIT identities.
+The [FP/AdvSIMD comparison](../../../../docs/testing.md#physical-comparison-for-issue-33)
+covers EL0 register isolation on all four cores and separates no-switch
+IRQ and syscall costs from actual context switches and rtbench wakeups.
 Capture the serial log and repeat cold boot on
 the real board. For RAM-only iterations choose [TFTP](#development-boot-over-tftp)
 or [UART](#boot-over-uart). Keep a known-good FIT on [microSD](#boot-from-microsd).

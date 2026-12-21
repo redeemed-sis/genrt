@@ -67,9 +67,15 @@ cover the resulting statically linked program bytes.
 
 The ELF builder applies `-O0` to debug userspace and `-O2` to release userspace,
 including CRT0, common library members, and test helpers. It retains
-`-ffreestanding`, `-fno-builtin`, and `-mgeneral-regs-only` in both profiles.
+`-ffreestanding` and `-fno-builtin` and enables `-march=armv8-a+simd` in both profiles.
 The Raspberry Pi FIT uses the release userspace path. To exercise optimized
 userspace explicitly, run `cargo xtask test-aarch64 --profile release`.
+
+Both kernel links use `--gc-sections` to drop unused compiler helpers from
+the whole static archive. In addition to checking boot autonomy, xtask
+inspects the final disassembly for FP/AdvSIMD register operands outside
+`arch_user_registers_save` and `arch_user_registers_restore` and requires
+both transfers to be present. The Rust kernel target remains soft-float.
 
 The host support test links portable library modules with `--wrap=write` to
 inject output behavior. Guest builds instead link the common public `write()`

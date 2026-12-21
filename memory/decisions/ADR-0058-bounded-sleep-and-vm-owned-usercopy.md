@@ -4,6 +4,9 @@
 
 Accepted
 
+[ADR-0084](ADR-0084-el0-fpsimd.md) supersedes the persistent context
+footprint only. The GPR copy and exception stack footprint are unchanged.
+
 Refines the implementations of ADR-0032, ADR-0054, and ADR-0028 without changing
 wait identity, installed-root lifetime, syscall ABI, or saved-frame layout.
 
