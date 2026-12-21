@@ -10,6 +10,8 @@ pub enum RegionKind {
     Mmio,
 }
 
+/// Half-open address interval. Physical ranges also cross the boot C ABI.
+#[repr(C)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct AddrRange<A> {
     pub start: A,

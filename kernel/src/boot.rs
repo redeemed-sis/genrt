@@ -3,17 +3,9 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::dtb::{MAX_BOOT_MEMORY_REGIONS, RuntimeDtb, parse_memory_regions};
 
-const fn repeated_byte_pattern(byte: usize) -> usize {
-    let mut pattern = 0usize;
-    let mut shift = 0usize;
-    while shift < usize::BITS as usize {
-        pattern |= byte << shift;
-        shift += 8;
-    }
-    pattern
+unsafe extern "C" {
+    fn arch_bootstrap_stack_usage() -> BootstrapStackUsage;
 }
-
-const BOOT_STACK_CANARY: usize = repeated_byte_pattern(0xA5);
 
 static mut BOOT_INFO: BootInfo = BootInfo::new();
 static mut BOOT_MEMORY_MAP: [MemoryRegion; MAX_BOOT_MEMORY_REGIONS] = [MemoryRegion {
@@ -23,12 +15,8 @@ static mut BOOT_MEMORY_MAP: [MemoryRegion; MAX_BOOT_MEMORY_REGIONS] = [MemoryReg
 }; MAX_BOOT_MEMORY_REGIONS];
 static BOOTINFO_CLAIMED: AtomicBool = AtomicBool::new(false);
 
-unsafe extern "C" {
-    static __boot_stack_bottom_value: usize;
-    static __boot_cpu_stack_top_value: usize;
-    fn arch_phys_to_virt(pa: usize) -> usize;
-}
-
+/// Architecture-reported usage of the boot CPU's initial stack.
+#[repr(C)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct BootstrapStackUsage {
     pub total_bytes: usize,
@@ -92,26 +80,6 @@ pub unsafe fn init_bootinfo(dtb_pa: usize, dtb: &RuntimeDtb<'_>) -> &'static Boo
 /// address for bootstrap stack slot zero. The bounded scan allocates nothing,
 /// does not block, and does not inspect secondary stack slots.
 pub fn bootstrap_stack_usage() -> BootstrapStackUsage {
-    let bottom_pa = unsafe { core::ptr::addr_of!(__boot_stack_bottom_value).read_volatile() };
-    let top_pa = unsafe { core::ptr::addr_of!(__boot_cpu_stack_top_value).read_volatile() };
-    let bottom = unsafe { arch_phys_to_virt(bottom_pa) };
-    let top = unsafe { arch_phys_to_virt(top_pa) };
-    let mut cursor = bottom;
-
-    while cursor < top {
-        // SAFETY: the bootstrap stack is a statically linked early-boot region
-        // that remains mapped and readable throughout kernel bootstrap.
-        let word = unsafe { (cursor as *const usize).read() };
-        if word != BOOT_STACK_CANARY {
-            break;
-        }
-        cursor += core::mem::size_of::<usize>();
-    }
-
-    BootstrapStackUsage {
-        total_bytes: top - bottom,
-        used_bytes: top - cursor,
-        unused_bytes: cursor - bottom,
-        lowest_used_addr: cursor - bottom + bottom_pa,
-    }
+    // SAFETY: the bootstrap stack remains reserved throughout initialization.
+    unsafe { arch_bootstrap_stack_usage() }
 }

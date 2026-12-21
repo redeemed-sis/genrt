@@ -10,6 +10,7 @@ use core::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+mod boot;
 mod console;
 mod context;
 mod esr;
@@ -103,8 +104,6 @@ unsafe extern "C" {
     static __vectors: u8;
     static __secondary_start_value: usize;
     static __secondary_ttbr1_value: usize;
-    static __boot_stack_bottom_value: usize;
-    static __boot_stack_top_value: usize;
 }
 
 #[unsafe(no_mangle)]
@@ -232,19 +231,6 @@ fn init_current_cpu() -> bool {
 /// query allocates nothing and does not alter local IRQ state.
 pub extern "C" fn arch_expected_cpu_count() -> usize {
     platform::cpu_count()
-}
-
-#[unsafe(no_mangle)]
-/// Return the number of linker-owned AArch64 bootstrap stack slots.
-///
-/// # Returns
-///
-/// Returns the fixed stack-array extent divided by the 32 KiB slot size. The
-/// calculation allocates nothing and does not access stack contents.
-pub extern "C" fn arch_bootstrap_stack_capacity() -> usize {
-    let bottom = unsafe { core::ptr::addr_of!(__boot_stack_bottom_value).read_volatile() };
-    let top = unsafe { core::ptr::addr_of!(__boot_stack_top_value).read_volatile() };
-    top.saturating_sub(bottom) / (32 * 1024)
 }
 
 #[unsafe(no_mangle)]

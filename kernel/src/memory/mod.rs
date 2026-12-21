@@ -3,7 +3,7 @@ use bootinfo::BootInfo;
 use crate::sync::{OncePublication, SpinLock};
 
 mod frame_alloc;
-pub mod heap;
+pub mod kernel_heap;
 mod map;
 mod types;
 pub mod user;
@@ -19,6 +19,7 @@ pub use types::{
     VirtAddr, VirtRange, VirtRegion,
 };
 pub(crate) use types::{align_down, align_up};
+use vm::phys_to_virt as phys_to_kernel_va;
 
 const KERNEL_HEAP_BOOTSTRAP_SIZE: usize = 16 * 1024 * 1024;
 const MAX_RAM_RANGES: usize = 16;
@@ -27,11 +28,9 @@ const MAX_PHYS_REGIONS: usize = 64;
 const MAX_USABLE_RANGES: usize = 32;
 
 unsafe extern "C" {
-    static __kernel_image_phys_start_value: usize;
-    static __kernel_image_phys_end_value: usize;
-    static __boot_stack_bottom_value: usize;
-    static __boot_stack_top_value: usize;
-    fn arch_phys_to_virt(pa: usize) -> usize;
+    // Both hooks return immutable physical bounds; neither accesses the ranges.
+    safe fn arch_kernel_image_range() -> PhysRange;
+    safe fn arch_boot_stack_range() -> PhysRange;
 }
 
 pub(crate) type Result<T> = core::result::Result<T, MemoryError>;
@@ -42,8 +41,8 @@ pub(crate) enum MemoryError {
     NoBootstrapHeapRange,
     TooManyRanges,
     AddressOutOfRange,
-    HeapInit(heap::HeapInitError),
-    HeapSmokeTest(heap::HeapSmokeError),
+    HeapInit(kernel_heap::HeapInitError),
+    HeapSmokeTest(kernel_heap::HeapSmokeError),
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -176,13 +175,13 @@ pub(crate) fn init(boot: &'static BootInfo) -> Result<()> {
     add_reserved_range(
         &mut reserved_ranges,
         &mut reserved_count,
-        kernel_image_range(),
+        arch_kernel_image_range(),
         "kernel image",
     )?;
     add_reserved_range(
         &mut reserved_ranges,
         &mut reserved_count,
-        boot_stack_range(),
+        arch_boot_stack_range(),
         "boot stack",
     )?;
     if let Some(dtb_range) = dtb_range(boot)? {
@@ -268,13 +267,13 @@ pub(crate) fn init(boot: &'static BootInfo) -> Result<()> {
 
     crate::debug!("memory: initializing linked_list_allocator heap");
     let bootstrap_heap_va = phys_to_kernel_va(bootstrap_heap_range.start);
-    heap::init_heap(
+    kernel_heap::init_heap(
         bootstrap_heap_va,
         bootstrap_heap_range.end - bootstrap_heap_range.start,
     )
     .map_err(MemoryError::HeapInit)?;
     crate::debug!("memory: running heap smoke tests");
-    heap::run_heap_smoke_tests().map_err(MemoryError::HeapSmokeTest)?;
+    kernel_heap::run_heap_smoke_tests().map_err(MemoryError::HeapSmokeTest)?;
     crate::debug!("memory: heap smoke tests completed");
     MEMORY_METADATA
         .publish(metadata)
@@ -550,27 +549,8 @@ fn is_valid_usable_frame_range(usable_ranges: &[FrameRange], range: FrameRange) 
         .any(|usable| range.start >= usable.start && range.end <= usable.end)
 }
 
-fn kernel_image_range() -> PhysRange {
-    PhysRange {
-        start: unsafe { core::ptr::addr_of!(__kernel_image_phys_start_value).read_volatile() },
-        end: unsafe { core::ptr::addr_of!(__kernel_image_phys_end_value).read_volatile() },
-    }
-}
-
-fn boot_stack_range() -> PhysRange {
-    PhysRange {
-        start: unsafe { core::ptr::addr_of!(__boot_stack_bottom_value).read_volatile() },
-        end: unsafe { core::ptr::addr_of!(__boot_stack_top_value).read_volatile() },
-    }
-}
-
 fn dtb_range(boot: &BootInfo) -> Result<Option<PhysRange>> {
     phys_range_from_u64(boot.dtb_pa, boot.dtb_size)
-}
-
-#[inline(always)]
-fn phys_to_kernel_va(pa: PhysAddr) -> VirtAddr {
-    unsafe { arch_phys_to_virt(pa) }
 }
 
 #[inline(always)]
