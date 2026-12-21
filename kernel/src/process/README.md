@@ -11,7 +11,7 @@
 | `record` | Identity-independent `Process` aggregate and process metadata |
 | `table` | Generation-plus-process slots, global table, and O(1) `ThreadId` reverse index |
 | `resources` | Process-owned image/address-space bundle and `ProcessFileState` |
-| `files`, `image` | Process-local FD/cwd state and argv/envp/stack preparation |
+| `files`, `image` | Process-local FD/cwd state, ELF, argv/envp/stack preparation and heap access |
 | `access` | Current-process FD/cwd facade orchestration over the table |
 | operation modules | Existing spawn, fork, exec, wait, lifecycle, and fault paths |
 
@@ -22,6 +22,14 @@ main-thread relationships, terminal status, and process wait/consumer metadata.
 `ProcessFileState { FdTable, cwd, pending }`; it never contains a user stack. The
 corresponding `Thread` owns its `OwnedUserStack` and retains only a non-owning
 `AddressSpaceId`.
+
+The address space owns the [process heap](../memory/README.md#process-heap).
+`brk` and eager fork temporarily take just the heap under process-table
+ownership, leaving the ID available to affinity queries. They return it
+before the task window ends, including on failure. Successful exec replaces
+the entire image, including the break. Exit and fault detach the heap with
+the terminal status and release its frames outside the lock before the
+scheduler handoff. No waiting parent is required for heap reclamation.
 
 FD slots own references to VFS open descriptions or non-filesystem I/O objects.
 All slots, including initial UART descriptors 0 through 2, are replaceable.

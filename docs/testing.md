@@ -152,6 +152,18 @@ absolute sleeps, conversion errors, peer progress, and `/bin/sleep` argument
 handling. The SMP suite executes an absolute sleep on CPU2 and checks that
 wakeup preserves affinity.
 
+The SMP [userspace heap case](../tests/qemu/user/heap.h) queries the initial
+break, tests invalid increments, grows by one byte and then multiple pages,
+uses heap memory for usercopy and checks shrink/regrowth zeroing. A CPU2
+child checks eager copying, independent growth, rejection of a malformed
+ELF and reset on successful exec. Separate children must fault on heap
+execution and on reading a just-unmapped page. `kernel-contract` crosses
+an L3 boundary and `user-fault` terminates with live pages; both compare free
+frame counts before spawn and after reap. [Host VM tests](../kernel/src/memory/vm/brk/tests.rs)
+exhaust a small frame pool and grow into an occupied page. They check that
+rollback preserves data and existing mappings, and that fork copies the
+bytes into private frames. Only QEMU exercises the AArch64 page tables here.
+
 The public monotonic clock reads CNTPCT at EL0, without a syscall. Tests bracket
 raw clock observations with fast readings on CPU0 and CPU2, compare resolution,
 check normalized monotonic values, and isolate an invalid non-NULL fast-output

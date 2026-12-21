@@ -1,17 +1,23 @@
 # Memory subsystem
 
-The generic memory layer owns physical-resource policy and architecture-neutral
-VM contracts. AArch64 page-table encodings and register operations remain in
-`arch/aarch64`.
+The generic memory layer owns physical frames, mapping policy and address-space
+lifetimes. [vm.rs](vm.rs) and [vm/pages.rs](vm/pages.rs) call the
+[architecture C ABI](../../../arch/aarch64/src/mmu/abi.rs) directly.
+The [AArch64 backend](../../../arch/aarch64/src/mmu/hva.rs) owns page-table
+formats, register operations and invalidation.
 
 ## Bootstrap and physical map
 
 `memory::init` consumes `BootInfo`, normalizes DTB RAM ranges, and carves out the
-kernel image, boot stack, DTB, and initramfs loader window. Fixed-capacity arrays
-bound early range processing. The frame allocator manages page-aligned physical
+kernel image, bootstrap stacks, DTB, and initramfs loader window. The
+[boot hooks](../../../arch/aarch64/src/boot.rs) supply physical bounds for the
+kernel image and stack reservation without exposing linker symbols to the VM.
+Fixed-capacity arrays bound early range processing. The frame allocator
+manages page-aligned physical
 frames and stores free-list metadata through explicit high direct-map aliases.
 
-The bootstrap heap is one contiguous 16 MiB frame range. Once allocated, it is
+The kernel allocator in [kernel_heap.rs](kernel_heap.rs) uses one contiguous
+16 MiB bootstrap frame range. Once allocated, it is
 removed from the frame free list and initialized through its HVA. Allocation is
 allowed during bootstrap and thread context. The heap and runtime frame free list
 use SMP `SpinLock` ownership. IRQs remain enabled when permitted by the caller,
@@ -40,7 +46,7 @@ broadcast invalidation, and only reclaims table frames after invalidation.
 Address-space construction begins as a non-copyable
 `StagedUserAddressSpace`. ELF and stack mapping APIs accept only this unpublished
 mutable stage. Assigning a future logical CPU consumes it and yields the
-process-owned `OwnedUserAddressSpace`; published roots are immutable. Scheduler
+process-owned `OwnedUserAddressSpace`. Only its heap may change after publication. Scheduler
 handoff stores only a copyable, non-owning `AddressSpaceId` containing the same
 owner, which can activate the root but cannot map or destroy it.
 
@@ -58,7 +64,8 @@ The current one-thread-per-process lifetime is:
 Process owns OwnedUserAddressSpace
   -> Process, AddressSpaceId, and main Thread agree on one CPU owner
   -> Thread borrows identity as AddressSpaceId and owns OwnedUserStack
-  -> Thread exits and is reaped
+  -> Terminal thread releases the heap before switching out
+  -> Thread is reaped
   -> OwnedUserStack frames are released
   -> ELF frames and OwnedUserAddressSpace are released
 ```
@@ -67,13 +74,43 @@ Only the immutable owner CPU may activate a published TTBR0 root. The generic
 VM layer tracks each CPU's active root and rejects destruction while any CPU
 still records it. AArch64 performs local invalidation on TTBR0 activation and
 clear only when the actual root changes; staged mappings need no invalidation
-because they have never been active. Permanent idle retains an immutable user
+because they have never been active. Permanent idle retains the installed user
 root while executing only trusted high-half code, with no user-pointer access.
 The active record remains published during idle. Other kernel threads clear
 the root; user exit detaches before a retired join/reap can reclaim frames.
 Runtime TTBR1 mappings remain shared, mutable, and use their existing
 inner-shareable broadcast invalidation protocol. See
 [ADR-0054](../../../memory/decisions/ADR-0054-idle-user-root-retention-and-detach.md).
+
+## Process heap
+
+Each address space owns a [program break](vm/brk.rs). It starts at the end of
+the highest mapped `PT_LOAD` segment, rounded up to a page boundary. No heap
+frames are allocated at that point. The byte limit is the lower of
+`base + USER_HEAP_MAX` (currently 4 MiB) and one page below the user stack.
+The same ceiling bounds a single request. Mapped leaves from the base to the
+page-rounded break identify the exact owned frames; no duplicate list exists.
+This is the boundary of the process data segment, not a second object allocator.
+
+`ProgramBreak` decides which pages must change and when to commit the new
+byte boundary. [vm/pages.rs](vm/pages.rs) handles page operations. ELF and
+stack mappings borrow caller-owned frames. For the program break, `DataPages`
+maps fresh zeroed frames or private copies of parent pages and returns
+unmapped frames to the physical allocator.
+
+The current eligible root and CPU must match the process owner. A task
+window allows IRQs but excludes handoff and concurrent usercopy. Growth
+installs zeroed writable NX pages, rolling back only new mappings on failure.
+The VM synchronizes the live root once after installing the entire range.
+Growth inside an existing page needs no translation change.
+Shrink unmaps whole pages. EL0 can still write the unused end of a retained
+page, so growth clears newly exposed bytes there before committing the break.
+Local invalidation completes before any detached frame is reused.
+
+Fork eagerly copies the mapped prefix. Exec consumes a fresh staged heap
+only on success. Failed staging and retirement destroy any remaining heap
+before its tables. None of these operations is a hard real-time allocation
+path. See [ADR-0086](../../../memory/decisions/ADR-0086-process-heap-and-brk.md).
 
 ## User copies
 

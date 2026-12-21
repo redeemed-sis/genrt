@@ -9,7 +9,7 @@ hooks.
 | Module | Responsibility |
 | --- | --- |
 | `config` | Central architecture-neutral capacities, scheduler policy values, and ABI limits |
-| `memory` | Physical map, frame allocator, heap, kernel/user VM, user copies |
+| `memory` | Physical frames, kernel allocator, kernel/user VM, process break, user copies |
 | `dtb` | Shared borrowed runtime firmware reader, checked MMIO translation and generic boot-memory interpretation |
 | `cpu` | Typed logical CPU identity and bounded boot hardware registry |
 | `sched` | Per-CPU thread states, controlled scheduler calls, preemption, typed waits, and lifecycle |
@@ -143,7 +143,8 @@ The process layer creates TTBR0 roots, loads static ELF segments, prepares user
 stacks, and transfers each stack into a normal joinable user thread. `fork`
 performs bounded eager copying; `execve` stages a replacement before atomically
 swapping process and current-thread resources; process exit/fault wakes its
-registered waiter and then uses ordinary thread exit/join/reap. Reap releases
+registered waiter after releasing the [process heap](src/memory/README.md#process-heap)
+and then uses ordinary thread exit/join/reap. Reap releases
 the user stack before the process destroys its ELF frames and address space.
 
 Each process, main thread, and published TTBR0 root share one immutable logical

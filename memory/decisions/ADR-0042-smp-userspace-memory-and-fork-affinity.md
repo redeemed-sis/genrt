@@ -7,6 +7,8 @@ Accepted
 Superseded in part by
 [ADR-0054](ADR-0054-idle-user-root-retention-and-detach.md) for unconditional
 activation/clear invalidation and idle-root handoff only.
+Superseded in part by [ADR-0086](ADR-0086-process-heap-and-brk.md) for
+published heap mappings only. Immutable CPU ownership remains in force.
 
 ## Context
 

@@ -12,7 +12,11 @@ The shared include directory also owns the public `sched.h`, `time.h`,
 `unistd.h`, and `sys/reboot.h` interfaces. `unistd.h` contains declarations
 only and uses scalar types from `sys/types.h`, so formatted output does not
 pull syscall assembly into its translation unit. `common/unistd.c` implements
-the `sleep`/`usleep` conversions through the existing time API. Other syscall
+the `sleep`/`usleep` conversions through the time API and
+[`brk`/`sbrk`](../aarch64/README.md#process-heap) through `sys_brk`.
+`sbrk` checks signed increments without negating `INTPTR_MIN` and sends an
+absolute address to the kernel. It returns the previous break or `(void *)-1`
+without setting errno. Other syscall
 wrappers use `syscall.h` from the architecture include directory, rather than
 containing register or instruction details themselves.
 
@@ -111,9 +115,9 @@ See [ADR-0053](../../../memory/decisions/ADR-0053-el0-monotonic-counter-fast-pat
 
 ## Boundaries and tests
 
-The library has no heap, TLS, floating-point, locale, file streams, or hosted
-startup dependency. It is never linked into the kernel. Test defines, marker
-headers, and protocol strings are not archive inputs.
+The library has no `malloc` allocator, implicit heap use, TLS, locale, file
+streams, or hosted startup dependency. It is never linked into the kernel.
+Test defines, marker headers, and protocol strings are not archive inputs.
 
 Archive members use the same profile flags as their callers: `-O0` for debug
 and `-O2` for release, with freestanding, no-builtin, GP-register-only code.
@@ -124,8 +128,8 @@ call with the host linker's `--wrap=write` to exercise short writes, errors,
 and output spanning multiple staging buffers. Test diagnostics use
 `__real_write` so a simulated output failure cannot swallow its own report.
 The host suite covers the portable string, formatting, and parser modules;
-QEMU contracts cover syscall-backed `write`, `sleep`, and `usleep`. Both host
-and QEMU support tests cover u64 limits and preserve existing u32 behavior.
+QEMU contracts cover syscall-backed `write`, `sleep`, `usleep`, `brk` and `sbrk`.
+Both host and QEMU support tests cover u64 limits and preserve existing u32 behavior.
 Separate clock host tests substitute the counter adapter to check limits and
 rounding. Guest build verification inspects the complete clock object for
 counter reads, rejects SVC, and requires no undefined helper dependencies.

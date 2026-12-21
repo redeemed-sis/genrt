@@ -142,7 +142,7 @@ RR quantum. Multiple events or existing peers use the normal RR path. The idle
 context is still saved: idle entry is not contracted to be restartable. See
 [ADR-0055](../../../memory/decisions/ADR-0055-batched-timer-wakeup-and-idle-selection.md).
 
-Userspace-to-idle handoff retains the immutable TTBR0 root and active VM record;
+Userspace-to-idle handoff retains the installed TTBR0 root and active VM record;
 idle never uses user pointers. Resuming that root requires no write or TLBI.
 Other kernel threads detach, different user roots activate normally, and user
 exit clears a retained root before retired-thread reap. Context save/restore

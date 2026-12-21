@@ -23,13 +23,14 @@ a production-ready or latency-certified operating system.
 - High-half EL1 kernel with low-linked pre-MMU bootstrap and post-link autonomy
   verification.
 - DTB-driven RAM/platform discovery, physical frame allocation, runtime TTBR1
-  mappings, and a fixed bootstrap heap.
+  mappings, and a fixed kernel bootstrap heap.
 - Bounded secondary-CPU bring-up (PSCI on QEMU, spin tables on Pi) with private
   high-half stacks, CPU-local exception/timer setup, and scheduler idle contexts.
 - Preemptive IRQ-return scheduler with one-shot deadlines, bounded kernel
   threads, sleep, mailbox IPC, and targeted cross-CPU wakeup notifications.
-- Process-owned TTBR0 address spaces, static AArch64 ELF loading, lower-EL fault
-  isolation, and eager-copy `fork`/`execve`/`waitpid`.
+- Process-owned TTBR0 address spaces, static AArch64 ELF loading, dynamic
+  [user heaps](user/c/aarch64/README.md#process-heap), lower-EL fault
+  isolation, eager-copy `fork`, `execve` and `waitpid`.
 - Readonly CPIO root and optional [FAT32 storage](docs/storage.md) on QEMU
   virtio or Pi microSD. Programs can run from either filesystem; writable
   mounts support file creation, `mkdir`, `rm`, and `rmdir`.

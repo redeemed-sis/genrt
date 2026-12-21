@@ -97,6 +97,11 @@ KERNEL_HVA_OFFSET = 0xffff_0000_0000_0000
 HVA = PA + KERNEL_HVA_OFFSET
 ```
 
+After MMU enablement, [boot.rs](src/boot.rs) reads the physical bounds
+published by [kernel.ld](link/kernel.ld). The frame allocator reserves all
+bootstrap stack slots. Each CPU fills its own slot in [boot.s](src/boot.s),
+but the boot stack high-water measurement scans only CPU0's slot.
+
 All code and data reachable before MMU enable must remain in `.boot.text`,
 `.boot.rodata`, or `.boot.bss`. The post-link check rejects relocations, runtime
 helper thunks, high-VA instruction operands, and direct branches outside that
@@ -141,6 +146,11 @@ diagnostics; generic kernel code does not own platform constants.
   need no invalidation. Permanent high-half idle may retain that root without
   user-memory access. Exit detaches before reap, and other kernel threads clear
   it. There are no ASIDs or cross-CPU userspace shootdowns.
+- Live heap growth issues one local `VMALLE1` after installing all new leaves,
+  without rewriting TTBR0. Missing table branches are still built bottom-up
+  and ordered before publication. Each unmap (including rollback) clears the
+  leaf and detaches empty tables, then completes local invalidation before
+  freeing tables or returning the data frame for reuse.
 - Runtime TTBR1 mappings remain shared across CPUs and retain inner-shareable
   broadcast invalidation.
 - The generic VM layer requests architecture operations through narrow C ABI

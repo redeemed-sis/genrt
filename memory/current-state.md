@@ -93,17 +93,24 @@ accepted ADRs remain authoritative when details differ.
   expose references outside its guard.
 - Scheduler and timed-event containers allocate and reserve capacity before
   entering IRQ-sensitive operation.
+- [AArch64 boot code](../arch/aarch64/src/boot.rs) reads linker bounds and
+  measures CPU0 stack usage. [Generic VM](../kernel/src/memory/vm.rs) calls
+  the [MMU hooks](../arch/aarch64/src/mmu/abi.rs) directly.
 - Runtime TTBR1 APIs map, unmap, protect, and translate kernel regions after
   the boot tables have been replaced. The generic VM layer serializes writers;
   AArch64 reads live TTBR roots from registers, performs break-before-make and
   inner-shareable TLBI, and defers table-frame reclaim until invalidation
   completes.
 - User address spaces are mapped through an unpublished
-  `StagedUserAddressSpace`, then frozen into a process-owned
+  `StagedUserAddressSpace`, then published as a process-owned
   `OwnedUserAddressSpace` with one immutable logical CPU owner. ELF segments
   and thread-owned user stacks use 4 KiB mappings with user-specific
   permissions.
-- A published TTBR0 root is immutable and activates only on its owner CPU.
+- The only mutable part of a published root is its process heap. It starts
+  after the highest mapped ELF segment, grows on explicit request up to 4 MiB
+  with a stack guard, and uses writable NX pages. Live mapping changes perform
+  local TLB maintenance. See [ADR-0086](decisions/ADR-0086-process-heap-and-brk.md).
+- A published TTBR0 root activates only on its owner CPU.
   Per-CPU active-root tracking prevents destruction before detach. Reusing the
   same installed root avoids a register write and local invalidation. Permanent
   high-half idle retains it without accessing user pointers; ordinary kernel
@@ -331,8 +338,8 @@ accepted ADRs remain authoritative when details differ.
 - All userspace ELF programs statically link the common freestanding support
   library. Generic string/memory, integer formatting, short-option parsing,
   and checked decimal conversion are shared by products and tests; the write
-  syscall adapter remains architecture-owned. This adds no kernel syscall,
-  heap runtime, TLS, file streams, or dynamic linker.
+  syscall adapter remains architecture-owned. `brk` and `sbrk` manage the
+  process break; there is no `malloc`, TLS, file stream or dynamic linker.
   The common ELF builder applies `-O0` to debug and `-O2` to release programs,
   CRT0, and library members, retaining freestanding and GP-register-only flags.
 - `/bin/rtbench` uses the existing monotonic time/sleep ABI for absolute
@@ -384,14 +391,14 @@ accepted ADRs remain authoritative when details differ.
   Peak memory increases by the file buffer. Capture requires accurate regular-file
   metadata and is not atomic against writers. Initial `/init` remains an archive
   bootstrap policy. See [ADR-0075](decisions/ADR-0075-vfs-backed-executable-capture.md).
-- `process_join` and `waitpid` consume process-owned status, then use ordinary
-  thread join/reap before releasing stack, ELF, and address-space resources.
+- Exit and fault release the heap before switching out. `process_join` and
+  `waitpid` use ordinary thread join/reap to release the stack, ELF and root.
   `waitpid` supports a specific positive child PID with options `0`.
 - Lower-EL faults terminate the attributed user process and remain joinable;
   current-EL kernel faults stay fatal.
 - The syscall ABI supports `open`, `read`, `write`, `close`, `dup`, `dup2`,
   `fsync`, `lseek`, `genrt_uart_open`, `getdents64`, `mount`, `mkdir`, `unlink`, `rmdir`,
-  `chdir`, `getcwd`, `fork`, `execve`, `waitpid`, `sched_setforkaffinity`,
+  `chdir`, `getcwd`, `brk`, `fork`, `execve`, `waitpid`, `sched_setforkaffinity`,
   `sched_getaffinity`, `clock_gettime`, `clock_getres`, `clock_nanosleep`,
   Linux-shaped `reboot`, and `exit` with negative errno returns. Restart and
   power off use PSCI on QEMU and the watchdog/firmware backend on Pi. Both

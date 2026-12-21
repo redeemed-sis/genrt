@@ -93,13 +93,18 @@ Changes that invalidate one require architecture review and an ADR.
   the allocator guard.
 - TTBR1 owns kernel high-half mappings; a process-owned TTBR0 root owns its EL0
   mappings.
-- `StagedUserAddressSpace` is the only mutable TTBR0 mapping capability. Owner
-  assignment consumes it and publishes one immutable
+- `StagedUserAddressSpace` is the only general TTBR0 mapping capability. Owner
+  assignment consumes it and publishes one process-owned
   `OwnedUserAddressSpace`; scheduler state may retain only its non-owning
   `AddressSpaceId`, and the owner outlives every thread carrying that ID.
 - Every live process owner, main-thread `home_cpu`, and address-space owner are
-  the same `CpuId`. A published TTBR0 root is immutable, may be active only on
+  the same `CpuId`. A published TTBR0 root may be active only on
   that CPU, and cannot be destroyed while any CPU records it as active.
+- Only the current process may resize its published heap, synchronously on
+  its eligible owner CPU, outside process/scheduler locks and without handoff
+  or concurrent usercopy. Commit only complete growth. Preserve a stack guard,
+  zero newly exposed bytes and invalidate locally before reusing unmapped
+  frames. All other published mappings remain fixed.
 - Each user thread owns exactly one `OwnedUserStack`; the process table does not
   own user-stack frames.
 - Boot-owned page tables are never reclaimed through the runtime frame
@@ -269,9 +274,10 @@ Changes that invalidate one require architecture review and an ADR.
   promises one waiter.
 - Wake paths make runnable work visible to the ready queue and rearm scheduling
   when the idle thread is running.
-- Process cleanup reaps its main thread and releases `OwnedUserStack` before it
-  frees ELF frames or destroys `OwnedUserAddressSpace`. Heavy resource
-  destruction occurs after scheduler and local-IRQ exclusion.
+- Exit and fault reclaim the heap on the current CPU before switching out,
+  even without a waiter. Process cleanup reaps the main thread and releases
+  `OwnedUserStack` before freeing ELF frames or destroying the address space.
+  Heavy resource destruction occurs after scheduler and local-IRQ exclusion.
 
 ## Filesystem ownership
 

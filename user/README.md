@@ -231,6 +231,8 @@ does not set the userspace PC.
   0, 1, and 2, can be closed, reused, and replaced. Open/dup use the lowest free
   number; duplication shares the underlying VFS position or I/O endpoint.
 - Pathnames, argv/envp, I/O, and directory buffers are bounded.
+- [`brk` and `sbrk`](c/aarch64/README.md#process-heap) in `<unistd.h>`
+  adjust the process heap. There is no `malloc` or `free` yet.
 - `fork` eagerly copies process memory. `execve` captures a static AArch64 ELF
   from a regular VFS file (including FAT32) before replacing the process image.
 - [Runtime UART file transfer](../docs/uart-transfer.md) uses `send FILE` and

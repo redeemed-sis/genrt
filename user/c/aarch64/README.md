@@ -74,6 +74,32 @@ SPSR_EL1 EL0t
 The stub loads `argc` from `[sp]`, computes `argv = sp + 8`, calls `main`, then
 terminates the process with `SYS_EXIT`.
 
+## Process heap
+
+`sys_brk(uintptr_t requested_break)` uses `SYS_BRK=29` in x8 and an absolute
+byte address in x0. Zero queries the current break. An equal address is a
+no-op. Success returns the resulting address; an invalid address returns
+`-EINVAL` and frame exhaustion returns `-ENOMEM`, leaving the break unchanged.
+
+`<unistd.h>` exposes `brk(void *)` (zero or negative errno) and
+`sbrk(intptr_t)` (previous break or `(void *)-1`; no libc `errno`).
+`sbrk(0)` queries without allocating. The two-call increment operation relies
+on the single-thread process model.
+
+```c
+void *start = sbrk(4096);
+if (start != (void *)-1) {
+    ((unsigned char *)start)[0] = 42;
+    brk(start);  /* Return the page; start is no longer usable. */
+}
+```
+
+The heap starts after the highest mapped ELF segment and is limited to 4 MiB
+or less if needed to leave a page below the stack. Newly exposed bytes are
+zeroed. Protection is page-granular: shrinking may leave a partial page
+mapped. Fork copies the heap; successful exec resets it. Neither operation
+on the break is intended for hard real-time paths. There is no malloc API.
+
 ## Path and cwd syscall ABI
 
 The regular-file seek syscall (27) takes `fd`, signed LP64 byte displacement

@@ -28,7 +28,8 @@ remain uninstrumented and reject diagnostic kernel markers.
   counter without asserting scheduling jitter.
   `user-root-idle-retention` joins a sole EL0 probe over three process lifetimes.
   Each runs 32 sleeps with exactly 32 direct idle wakes and two actual TTBR0
-  writes (activation and exit detach), then verifies frame return after reap.
+  writes (activation and exit detach), grows and shrinks a heap across an
+  L3 boundary, then verifies frame return after reap.
   An SGI and raw clock syscalls must not add FP bank transfers to the 32
   saves and 33 restores expected from sleeping and initial dispatch.
   The same lifecycle checks VM usercopy eligibility against the selected
@@ -53,7 +54,7 @@ remain uninstrumented and reject diagnostic kernel markers.
   consume the private executable OFD's storage.
   No test backend or mount fixture is included in production artifacts.
 - `user-fault`: test-enabled kernel coordinator that joins a faulting EL0
-  process and verifies exact fault classification.
+  process and verifies exact fault classification and frame return with a live heap.
 - `storage-contract`: production kernel on four CPUs, with a controlled raw
   MBR/FAT32 fixture and a test-only supervisor. Checks mount paths, multi-cluster
   I/O, independent append/truncate coherence, fsync, shared fork offsets and
@@ -113,6 +114,8 @@ remain uninstrumented and reject diagnostic kernel markers.
   FP32/FP64 and NEON on all four CPUs. Its [assembly probe](user/fpsimd.s)
   captures state before C at entry and surrounds raw syscalls and competing
   CPU0 work with patterns spanning every V register, FPCR and FPSR.
+  [`userspace-heap`](user/heap.h) checks `brk`/`sbrk`, zeroing and protection,
+  eager fork to CPU2 and failed/successful exec.
 - `shell-contract`: production kernel and shell plus test-only helpers and a
   host nonce challenge for UART input and command behavior. Arrow/Tab input
   exercises the 16-entry history ring, editing and draft restoration,
