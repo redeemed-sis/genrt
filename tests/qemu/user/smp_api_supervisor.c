@@ -22,6 +22,7 @@ static pid_t fork_exit_child(size_t expected_cpu) {
 }
 
 #include "fpsimd.h"
+#include "heap.h"
 
 static int timespec_before(const struct timespec *lhs,
                            const struct timespec *rhs) {
@@ -304,6 +305,9 @@ static void secondary_rtbench(void) {
 }
 
 int smp_main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--heap-exec") == 0) {
+        return heap_after_exec();
+    }
     if (argc == 2 && strcmp(argv[1], "--fp-exec") == 0) {
         return memcmp(&entry_bank, &zero_bank, sizeof(entry_bank)) == 0 ? 0 : 97;
     }
@@ -324,6 +328,7 @@ int smp_main(int argc, char **argv) {
 
     gtrt_ready(producer, "smp-userspace-contract");
     fp_lifecycle("/init");
+    heap_lifecycle();
     explicit_placement();
     one_shot_placement();
     override_placement();

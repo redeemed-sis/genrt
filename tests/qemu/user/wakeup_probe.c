@@ -1,4 +1,5 @@
 #include <time.h>
+#include <unistd.h>
 
 /* The kernel coordinator is blocked on process_join. This is the only runnable
  * non-idle thread during each sleep: every wake must retain its immutable root.
@@ -16,5 +17,8 @@ int main(void) {
                 && after.tv_nsec - before.tv_nsec < duration.tv_nsec)
             || guard != 0x12345678) return 1;
     }
-    return 0;
+    // Cross an L3-table boundary, shrink and leave pages owned at exit.
+    // The coordinator checks the exact frame count after each reap.
+    void *base = sbrk(2 * 1024 * 1024);
+    return base == (void *)-1 || brk((char *)base + 4097) != 0;
 }

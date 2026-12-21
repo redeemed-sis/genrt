@@ -17,12 +17,16 @@ fn coordinator(_arg: ThreadArg) -> usize {
     crate::fs::initialize_namespace().expect("vfs: namespace initialization");
     protocol::ready(SUITE);
     protocol::case_start("null-data-abort");
+    let before = crate::memory::free_frame_count().expect("frame allocator");
     let pid = process::spawn_first_user_process()
         .unwrap_or_else(|_| protocol::fail("null-data-abort", "SPAWN"));
     match process::process_join(pid) {
         Ok(ProcessExitStatus::Faulted(fault))
             if fault.kind == UserFaultKind::DataTranslationFault =>
         {
+            if crate::memory::free_frame_count() != Some(before) {
+                protocol::fail("null-data-abort", "REAP_FRAME_LEAK");
+            }
             protocol::pass("null-data-abort");
         }
         _ => protocol::fail("null-data-abort", "WRONG_FAULT"),

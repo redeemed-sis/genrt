@@ -431,6 +431,7 @@ fn prepare_test_initramfs(
         cases::InitImage::SmpUserspaceContract => {
             let test_dir = test_namespace.join("bin");
             fs::create_dir_all(&test_dir)?;
+            fs::write(test_namespace.join("invalid-elf"), b"not an executable")?;
             let fault = workflow::build_user_program(profile, "fault_null", true)?;
             fs::copy(fault, test_dir.join("fault-null"))?;
             provenance.mark_prefix("init", crate::initramfs::Origin::TestSupervisor)?;

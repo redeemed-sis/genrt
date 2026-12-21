@@ -16,6 +16,11 @@ subject = "fpsimd-lifecycle"
 [[steps]]
 action = "expect_case"
 producer = "smp-api-supervisor"
+subject = "userspace-heap"
+
+[[steps]]
+action = "expect_case"
+producer = "smp-api-supervisor"
 subject = "explicit-placement"
 
 [[steps]]
