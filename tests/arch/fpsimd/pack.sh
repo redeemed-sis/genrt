@@ -17,12 +17,12 @@ build() {
         -fno-stack-protector -fno-pic -fno-unwind-tables -fno-asynchronous-unwind-tables \
         -Iuser/c/aarch64/include -Iuser/c/include -Itests/qemu/user -Wall -Wextra -Werror \
         "$3" -c "tests/arch/fpsimd/$1.c" -o "$tmp/$2.o"
-    ld.lld -T user/c/linker.ld --build-id=none -z max-page-size=0x1000 \
+    ld.lld -T user/c/linker.ld -e "$4" --build-id=none -z max-page-size=0x1000 \
         -z common-page-size=0x1000 -o "$tmp/tree/bin/$2" \
         "$user/echo.crt0.o" "$tmp/$2.o" "$user/support/libgenrt.a"
 }
-build latency latency -mgeneral-regs-only
-build check fpcheck -march=armv8-a+simd
+build latency latency -mgeneral-regs-only _start
+build check fpcheck -march=armv8-a+simd fp_entry
 # Use the repository writer: GNU cpio would encode directory nlink > 1.
 mkdir -p "$work/before/tools/xtask/examples"
 cp tests/arch/fpsimd/pack.rs "$work/before/tools/xtask/examples/fpsimd.rs"

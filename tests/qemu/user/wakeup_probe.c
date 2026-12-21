@@ -1,3 +1,4 @@
+#include <stdlib.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -17,8 +18,14 @@ int main(void) {
                 && after.tv_nsec - before.tv_nsec < duration.tv_nsec)
             || guard != 0x12345678) return 1;
     }
-    // Cross an L3-table boundary, shrink and leave pages owned at exit.
+    // Grow past the former 4 MiB cap, shrink and leave pages owned at exit.
     // The coordinator checks the exact frame count after each reap.
-    void *base = sbrk(2 * 1024 * 1024);
-    return base == (void *)-1 || brk((char *)base + 4097) != 0;
+    const intptr_t size = 5 * 1024 * 1024;
+    unsigned char *base = sbrk(size);
+    if (base == (void *)-1) return 1;
+    volatile unsigned char *last = base + size - 1;
+    if (*last != 0) return 1;
+    *last = 42;
+    if (*last != 42 || brk(base)) return 1;
+    return !malloc(65536); // Leave a second TLSF pool live for the reaper.
 }

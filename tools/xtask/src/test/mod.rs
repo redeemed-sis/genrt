@@ -432,6 +432,8 @@ fn prepare_test_initramfs(
             let test_dir = test_namespace.join("bin");
             fs::create_dir_all(&test_dir)?;
             fs::write(test_namespace.join("invalid-elf"), b"not an executable")?;
+            let failure = workflow::build_user_program(profile, "test_heap_failure", true)?;
+            fs::copy(failure, test_dir.join("heap-failure"))?;
             let fault = workflow::build_user_program(profile, "fault_null", true)?;
             fs::copy(fault, test_dir.join("fault-null"))?;
             provenance.mark_prefix("init", crate::initramfs::Origin::TestSupervisor)?;

@@ -41,6 +41,8 @@ SECTIONS
     *(COMMON)
   } :data
 
+  __image_end = ALIGN(0x1000);
+
   /DISCARD/ :
   {
     *(.comment)

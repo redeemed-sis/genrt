@@ -21,6 +21,16 @@ subject = "userspace-heap"
 [[steps]]
 action = "expect_case"
 producer = "smp-api-supervisor"
+subject = "userspace-allocator"
+
+[[steps]]
+action = "expect_case"
+producer = "smp-api-supervisor"
+subject = "exec-arguments"
+
+[[steps]]
+action = "expect_case"
+producer = "smp-api-supervisor"
 subject = "explicit-placement"
 
 [[steps]]

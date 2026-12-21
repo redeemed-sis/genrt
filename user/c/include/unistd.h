@@ -11,7 +11,9 @@
 
 typedef unsigned int useconds_t;
 
-/* Set the byte break; NULL queries without changing it. Return 0 or -errno. */
+/* Startup gives the allocator exclusive ownership of the break. Applications
+ * may query it, but must not change it via brk or sbrk.
+ * Set the byte break; NULL queries without changing it. Return 0 or -errno. */
 int brk(void *addr);
 
 /* Return the old break, querying with zero, or (void *)-1 on error.

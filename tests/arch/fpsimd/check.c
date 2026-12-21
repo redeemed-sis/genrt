@@ -6,7 +6,7 @@
 static const char *producer = "pi-fpsimd";
 #include "fpsimd.h"
 
-int smp_main(int argc, char **argv) {
+int main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "--fp-exec") == 0) {
         return memcmp(&entry_bank, &zero_bank, sizeof(entry_bank)) == 0 ? 0 : 97;
     }

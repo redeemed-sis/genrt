@@ -18,8 +18,18 @@ const AARCH64_INITRAMFS_IMAGE_MAX_SIZE: u64 = 4 * 1024 * 1024;
 const AARCH64_USER_CRT0: &str = "user/c/aarch64/crt0.S";
 const AARCH64_USER_INCLUDE_DIR: &str = "user/c/aarch64/include";
 const USER_COMMON_INCLUDE_DIR: &str = "user/c/include";
-const USER_SUPPORT_SOURCES: [&str; 8] = [
-    "string", "stdio", "getopt", "parse", "unistd", "write", "time", "path",
+const TLSF_SOURCE: &str = "user/c/third_party/tlsf/tlsf.c";
+const USER_SUPPORT_SOURCES: [&str; 10] = [
+    "user/c/common/string.c",
+    "user/c/common/stdio.c",
+    "user/c/common/getopt.c",
+    "user/c/common/parse.c",
+    "user/c/common/unistd.c",
+    "user/c/common/write.c",
+    "user/c/common/time.c",
+    "user/c/common/path.c",
+    "user/c/common/malloc.c",
+    TLSF_SOURCE,
 ];
 // Host tests omit syscall-backed modules and interpose write at link time.
 const USER_SUPPORT_HOST_TEST_SOURCES: [&str; 4] = ["string", "stdio", "getopt", "parse"];
@@ -281,6 +291,7 @@ fn check_user_support() -> Result<()> {
         ("init", false),
         ("rtbench", true),
         ("time", false),
+        ("malloc", false),
     ] {
         check_user_host_program(directory, name, wrap_write)?;
     }
@@ -289,7 +300,7 @@ fn check_user_support() -> Result<()> {
         "YMODEM host interoperability and error paths",
     )?;
     println!(
-        "userspace support, init/fstab, shell input/redirection, rtbench, and clock host tests passed"
+        "userspace support, init/fstab, shell input/redirection, rtbench, clock and allocator host tests passed"
     );
     Ok(())
 }
@@ -309,6 +320,17 @@ fn check_user_host_program(directory: &Path, name: &str, wrap_write: bool) -> Re
     ]);
     if wrap_write {
         compiler.arg("-Wl,--wrap=write");
+    }
+    if name == "malloc" {
+        // Keep host libc and sanitizer allocation separate from the mock break.
+        for symbol in ["malloc", "calloc", "realloc", "free", "brk", "sbrk"] {
+            compiler.arg(format!("-D{symbol}=genrt_{symbol}"));
+        }
+        compiler.args([
+            "-Wl,--wrap=tlsf_add_pool",
+            "user/c/common/malloc.c",
+            TLSF_SOURCE,
+        ]);
     }
     if name == "shell" {
         compiler.args(["-I", "tests/user/shell_host_include"]);
@@ -1058,6 +1080,13 @@ const USER_PROGRAMS: &[UserProgram] = &[
         test_artifact: true,
     },
     UserProgram {
+        name: "test_heap_failure",
+        source: "tests/qemu/user/heap_failure.c",
+        checked: false,
+        defines: &[],
+        test_artifact: true,
+    },
+    UserProgram {
         name: "test_smp_api_supervisor",
         source: "tests/qemu/user/smp_api_supervisor.c",
         checked: false,
@@ -1240,7 +1269,19 @@ fn build_aarch64_user_elf(
         bail!("clang failed to compile AArch64 user program {name}")
     }
 
-    let status = Command::new("ld.lld")
+    let mut linker = Command::new("ld.lld");
+    if test_artifact {
+        match name {
+            "test_smp_api_supervisor" => {
+                linker.args(["-e", "fp_entry"]);
+            }
+            "test_heap_failure" => {
+                linker.arg("--wrap=brk");
+            }
+            _ => {}
+        }
+    }
+    let status = linker
         .args([
             "-T",
             "user/c/linker.ld",
@@ -1307,9 +1348,10 @@ fn build_user_support(parent: &Path, profile: Profile) -> Result<PathBuf> {
     }
     fs::create_dir_all(&directory)?;
     let mut objects = Vec::new();
-    for name in USER_SUPPORT_SOURCES {
-        let source = PathBuf::from(format!("user/c/common/{name}.c"));
-        let object = directory.join(format!("{name}.o"));
+    for source in USER_SUPPORT_SOURCES {
+        let object = directory
+            .join(Path::new(source).file_name().unwrap())
+            .with_extension("o");
         run_checked(
             Command::new("clang")
                 .args(aarch64_user_compile_args(profile))
@@ -1319,7 +1361,7 @@ fn build_user_support(parent: &Path, profile: Profile) -> Result<PathBuf> {
                 .arg(&object),
             "userspace support compilation",
         )?;
-        if name == "time" {
+        if source == "user/c/common/time.c" {
             verify_user_clock_fast_path(&object)?;
         }
         objects.push(object);

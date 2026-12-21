@@ -304,7 +304,55 @@ static void secondary_rtbench(void) {
     gtrt_pass(producer, name);
 }
 
-int smp_main(int argc, char **argv) {
+// argc + three args + one env entry + two NULLs: seven 8-byte words,
+// padded to 64 bytes. All remaining bytes belong to terminated strings.
+#define EXEC_VALUE_BYTES (GENRT_ARG_MAX - 64 - sizeof("/init") - sizeof("--args") - sizeof("KEY=value"))
+
+static int check_exec_args(char **argv) {
+    char **envp = argv + 4;
+    if (strcmp(argv[0], "/init") || !envp[0] || strcmp(envp[0], "KEY=value") || envp[1]
+        || strlen(argv[2]) != EXEC_VALUE_BYTES - 1) return 90;
+
+    // The original SP points at argc, one word below argv. Exercise the
+    // bottom of the working stack and probe the guard without faulting.
+    uintptr_t sp = (uintptr_t)argv - sizeof(uintptr_t);
+    volatile char *bottom = (volatile char *)(sp - GENRT_USER_STACK_BYTES);
+    if (sp % HEAP_PAGE || getcwd((char *)bottom - HEAP_PAGE, HEAP_PAGE)) return 91;
+    *bottom = 's';
+    pid_t child = fork();
+    if (child == 0) {
+        if (*bottom != 's' || argv[2][0] != 'x' || envp[0][0] != 'K') exit(92);
+        *bottom = argv[2][0] = envp[0][0] = 'c';
+        exit(0);
+    }
+    if (child < 0 || !wait_for_exit(child, 0) || *bottom != 's'
+        || argv[2][0] != 'x' || envp[0][0] != 'K') return 93;
+    return 0;
+}
+
+static void exec_arguments(void) {
+    const char *name = "exec-arguments";
+    gtrt_case_start(producer, name);
+    pid_t child = fork();
+    if (child == 0) {
+        char *value = malloc(EXEC_VALUE_BYTES + 1);
+        if (!value) exit(94);
+        memset(value, 'x', EXEC_VALUE_BYTES);
+        value[EXEC_VALUE_BYTES] = 0;
+        char *argv[] = {"/init", "--args", value, NULL};
+        char *envp[] = {"KEY=value", NULL};
+        if (execve("/init", argv, envp) != -GENRT_E2BIG) exit(95);
+        value[EXEC_VALUE_BYTES - 1] = 0;
+        execve("/init", argv, envp);
+        exit(96);
+    }
+    if (child < 0 || !wait_for_exit(child, 0)) gtrt_fail(producer, name, "ARG_STACK");
+    gtrt_pass(producer, name);
+}
+
+int main(int argc, char **argv) {
+    if (!allocator_ready(argc, argv)) return 79;
+    if (argc == 3 && !strcmp(argv[1], "--args")) return check_exec_args(argv);
     if (argc == 2 && strcmp(argv[1], "--heap-exec") == 0) {
         return heap_after_exec();
     }
@@ -329,6 +377,8 @@ int smp_main(int argc, char **argv) {
     gtrt_ready(producer, "smp-userspace-contract");
     fp_lifecycle("/init");
     heap_lifecycle();
+    allocator_lifecycle();
+    exec_arguments();
     explicit_placement();
     one_shot_placement();
     override_placement();

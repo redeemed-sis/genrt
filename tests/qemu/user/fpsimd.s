@@ -1,4 +1,4 @@
-// The scalar crt0 calls main before C can use any caller-saved vector.
+// Capture the kernel's entry state before the C allocator can use SIMD.
 .text
 .macro vectors op, base
     .irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
@@ -14,14 +14,14 @@
     str x10, [x6, #520]
 .endm
 
-.global main
-.type main, %function
-main:
+.global fp_entry
+.type fp_entry, %function
+fp_entry:
     adrp x6, entry_bank
     add x6, x6, :lo12:entry_bank
     capture
-    b smp_main
-.size main, .-main
+    b _start
+.size fp_entry, .-fp_entry
 
 // x0..x3: syscall arguments, x4: number or -1 for a busy interval,
 // x5/x6: expected/observed banks. Keep C out of the measured interval.
