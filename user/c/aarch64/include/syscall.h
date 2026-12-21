@@ -1,5 +1,6 @@
 #pragma once
 
+#include <genrt/limits.h>
 #include <sys/types.h>
 #include <stdint.h>
 
@@ -37,7 +38,6 @@
 #define SYS_UART_OPEN 28
 #define SYS_BRK 29
 
-#define GENRT_PATH_MAX 4096
 #define PATH_MAX GENRT_PATH_MAX
 
 #define O_RDONLY 0
@@ -187,6 +187,8 @@ static inline int sched_setforkaffinity(int cpu) {
     return (int)genrt_syscall1(SYS_SCHED_SETFORKAFFINITY, cpu);
 }
 
+/* Returns -E2BIG if the argument table and strings exceed GENRT_ARG_MAX.
+ * Argument pages do not consume the working stack. Failed exec preserves the image. */
 static inline int execve(const char *path, char *const argv[], char *const envp[]) {
     return (int)genrt_syscall3(SYS_EXECVE, (long)path, (long)argv, (long)envp);
 }

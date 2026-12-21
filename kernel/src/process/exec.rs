@@ -1,7 +1,7 @@
 use crate::{
     arch::ActiveContext,
     errno,
-    loader::elf::{self, UserElfImage},
+    loader::elf::UserElfImage,
     memory::{
         user::OwnedUserStack,
         vm::{self, OwnedUserAddressSpace},
@@ -10,10 +10,9 @@ use crate::{
 };
 
 use super::{
-    USER_STACK_SIZE,
     error::{exec_elf_errno, vm_errno},
     id::ProcessId,
-    image::{ExecArgs, build_initial_user_stack, copy_exec_args_from_user as copy_args},
+    image::{ExecArgs, copy_exec_args_from_user as copy_args, load_user_image},
     resources::{ProcessImageResources, cleanup_process_image_resources},
     table::{current_process_id, process_owner_cpu, table_mut},
 };
@@ -34,7 +33,7 @@ struct StagedProcessImage {
 /// # Returns
 /// Owned arguments, allocating and copying outside shared owner locks.
 /// # Errors
-/// `EFAULT` for invalid user memory, `E2BIG` for the stack argument budget,
+/// `EFAULT` for invalid user memory, `E2BIG` for the argument block budget,
 /// or `ENOMEM` if argument storage cannot be reserved.
 pub(crate) fn copy_exec_args_from_user(
     path: &[u8],
@@ -88,39 +87,21 @@ fn stage_exec_image(
     args: &ExecArgs,
     owner_cpu: crate::cpu::CpuId,
 ) -> Result<StagedProcessImage, errno::Errno> {
-    let mut staged_address_space = Some(vm::create_user_address_space().map_err(vm_errno)?);
-    let mut stack = None;
-    let mut user_image = None;
-    let result = (|| {
-        let aspace = staged_address_space.as_mut().ok_or(errno::ENOMEM)?;
-        let loaded = super::image::load_user_image(image, aspace).map_err(exec_elf_errno)?;
-        let entry = loaded.entry;
-        user_image = Some(loaded);
-        stack = Some(OwnedUserStack::allocate(aspace, USER_STACK_SIZE).map_err(vm_errno)?);
-        let initial_sp = build_initial_user_stack(stack.as_ref().ok_or(errno::ENOMEM)?, args)
-            .ok_or(errno::E2BIG)?;
-        Ok(StagedProcessImage {
-            address_space: staged_address_space
-                .take()
-                .ok_or(errno::ENOMEM)?
-                .assign_owner(owner_cpu),
-            user_image: user_image.take().ok_or(errno::ENOMEM)?,
-            stack: stack.take().ok_or(errno::ENOMEM)?,
-            entry,
-            initial_sp,
-        })
-    })();
-    if result.is_err() {
-        if let Some(image) = user_image {
-            elf::free_loaded_segments(&image);
+    let mut staged = vm::create_user_address_space().map_err(vm_errno)?;
+    let (user_image, stack, initial_sp) = match load_user_image(image, &mut staged, args) {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            let _ = vm::destroy_staged_user_address_space(staged);
+            return Err(exec_elf_errno(error));
         }
-        drop(stack);
-        // SAFETY: staged exec was never published, so no thread can reference this root.
-        if let Some(address_space) = staged_address_space {
-            let _ = vm::destroy_staged_user_address_space(address_space);
-        }
-    }
-    result
+    };
+    Ok(StagedProcessImage {
+        address_space: staged.assign_owner(owner_cpu),
+        entry: user_image.entry,
+        user_image,
+        stack,
+        initial_sp,
+    })
 }
 
 fn commit_exec_image(

@@ -10,10 +10,9 @@ use crate::{
 };
 
 use super::{
-    USER_STACK_SIZE,
     error::ProcessError,
     id::ProcessId,
-    image::{ExecArgs, build_initial_user_stack},
+    image::{ExecArgs, ExecStringVector, load_user_image},
     table::{
         allocate_process_slot, attach_process_resources, bind_published_user_thread,
         free_process_slot, table_mut, take_process_image_resources,
@@ -37,19 +36,10 @@ pub(crate) fn spawn_first_user_process() -> Result<ProcessId, ProcessError> {
         let aspace = staged_address_space
             .as_mut()
             .ok_or(ProcessError::InvalidProcess)?;
-        let loaded = load_init_image(aspace)?;
+        let (loaded, initial_stack, initial_sp) = load_init_image(aspace)?;
         let entry = loaded.entry;
         user_image = Some(loaded);
-        stack = Some(OwnedUserStack::allocate(aspace, USER_STACK_SIZE).map_err(ProcessError::Vm)?);
-        let mut exec_args = ExecArgs::empty();
-        exec_args
-            .push(super::image::ExecStringVector::Argv, b"/init".to_vec())
-            .map_err(|_| ProcessError::OutOfFrames)?;
-        let initial_sp = build_initial_user_stack(
-            stack.as_ref().ok_or(ProcessError::InvalidProcess)?,
-            &exec_args,
-        )
-        .ok_or(ProcessError::OutOfFrames)?;
+        stack = Some(initial_stack);
         attach_process_resources(
             pid,
             staged_address_space
@@ -111,9 +101,12 @@ pub(crate) fn spawn_first_user_process() -> Result<ProcessId, ProcessError> {
 
 fn load_init_image(
     address_space: &mut StagedUserAddressSpace,
-) -> Result<UserElfImage, ProcessError> {
+) -> Result<(UserElfImage, OwnedUserStack, usize), ProcessError> {
     let image = initramfs::init_file().map_err(ProcessError::Initramfs)?;
     crate::info!("init: loading /init from initramfs");
     crate::info!("init: /init size={}", image.len());
-    super::image::load_user_image(image, address_space).map_err(ProcessError::Elf)
+    let mut args = ExecArgs::empty();
+    args.push(ExecStringVector::Argv, b"/init".to_vec())
+        .map_err(|_| ProcessError::OutOfFrames)?;
+    load_user_image(image, address_space, &args).map_err(ProcessError::Elf)
 }

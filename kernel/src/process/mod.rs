@@ -21,7 +21,7 @@ mod state;
 mod table;
 mod wait;
 
-/// Size of each thread-owned userspace stack mapping.
+/// Working space below the initial userspace SP, excluding the argument pages.
 ///
 /// The value is used only while constructing a user thread in normal thread
 /// context; it neither allocates nor changes scheduler state.

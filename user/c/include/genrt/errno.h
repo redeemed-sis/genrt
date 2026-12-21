@@ -4,6 +4,7 @@
 #define GENRT_EIO 5
 #define GENRT_EPERM 1
 #define GENRT_ENOENT 2
+#define GENRT_E2BIG 7
 #define GENRT_EBADF 9
 #define GENRT_ENOMEM 12
 #define GENRT_EFAULT 14

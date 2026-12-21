@@ -18,30 +18,24 @@ use super::{
     table::{current_process_id, table_mut},
 };
 
+// Bound capture independently of the working stack. The argument pages
+// include the aligned argc/argv/envp table and all NUL-terminated strings.
+const EXEC_ARG_MAX: usize = 64 * 1024;
 const EXEC_STACK_WORD_BYTES: usize = mem::size_of::<u64>();
-const EXEC_STACK_ARGC_WORDS: usize = 1;
-const EXEC_STACK_ARGV_NULL_WORDS: usize = 1;
-const EXEC_STACK_ENVP_NULL_WORDS: usize = 1;
 
 pub(super) fn load_user_image(
     bytes: &[u8],
     staged: &mut StagedUserAddressSpace,
-) -> Result<UserElfImage, ElfLoadError> {
+    args: &ExecArgs,
+) -> Result<(UserElfImage, OwnedUserStack, usize), ElfLoadError> {
     let image = elf::load_user_elf(bytes, staged)?;
-    if staged
-        .init_brk(
-            image
-                .segments()
-                .iter()
-                .map(|segment| (segment.va, segment.size)),
-            USER_STACK_TOP - USER_STACK_SIZE,
-        )
-        .is_err()
-    {
-        elf::free_loaded_segments(&image);
-        return Err(ElfLoadError::InvalidUserRange);
+    match build_initial_user_stack(staged, &image, args) {
+        Ok((stack, sp)) => Ok((image, stack, sp)),
+        Err(error) => {
+            elf::free_loaded_segments(&image);
+            Err(error)
+        }
     }
-    Ok(image)
 }
 
 // Both callers hold a TaskWindow, so the sole live thread cannot hand off,
@@ -88,8 +82,8 @@ pub(crate) fn brk_current(requested: usize) -> Result<usize, errno::Errno> {
 
 /// Kernel-owned argv/envp captured before staging or committing a process image.
 pub(crate) struct ExecArgs {
-    pub(super) argv: Vec<Vec<u8>>,
-    pub(super) envp: Vec<Vec<u8>>,
+    argv: Vec<Vec<u8>>,
+    envp: Vec<Vec<u8>>,
     string_bytes: usize,
 }
 
@@ -114,39 +108,29 @@ impl ExecArgs {
         value: Vec<u8>,
     ) -> Result<(), errno::Errno> {
         let bytes_with_nul = value.len().checked_add(1).ok_or(errno::E2BIG)?;
-        let next_argv =
-            self.argv.len() + exec_vector_slot_increment(vector, ExecStringVector::Argv);
-        let next_envp =
-            self.envp.len() + exec_vector_slot_increment(vector, ExecStringVector::Envp);
-        let budget = exec_arg_string_budget(next_argv, next_envp).ok_or(errno::E2BIG)?;
-        let next_bytes = self
-            .string_bytes
-            .checked_add(bytes_with_nul)
-            .ok_or(errno::E2BIG)?;
-        if next_bytes > budget {
+        if bytes_with_nul > self.remaining_for_next()? {
             return Err(errno::E2BIG);
         }
         match vector {
             ExecStringVector::Argv => {
-                self.argv.try_reserve_exact(1).map_err(|_| errno::ENOMEM)?;
+                self.argv.try_reserve(1).map_err(|_| errno::ENOMEM)?;
                 self.argv.push(value);
             }
             ExecStringVector::Envp => {
-                self.envp.try_reserve_exact(1).map_err(|_| errno::ENOMEM)?;
+                self.envp.try_reserve(1).map_err(|_| errno::ENOMEM)?;
                 self.envp.push(value);
             }
         }
-        self.string_bytes = next_bytes;
+        self.string_bytes += bytes_with_nul;
         Ok(())
     }
 
-    fn remaining_for_next(&self, vector: ExecStringVector) -> Result<usize, errno::Errno> {
-        let next_argv =
-            self.argv.len() + exec_vector_slot_increment(vector, ExecStringVector::Argv);
-        let next_envp =
-            self.envp.len() + exec_vector_slot_increment(vector, ExecStringVector::Envp);
-        let budget = exec_arg_string_budget(next_argv, next_envp).ok_or(errno::E2BIG)?;
-        budget.checked_sub(self.string_bytes).ok_or(errno::E2BIG)
+    fn remaining_for_next(&self) -> Result<usize, errno::Errno> {
+        let count = self.argv.len() + self.envp.len() + 1;
+        EXEC_ARG_MAX
+            .checked_sub(exec_table_bytes(count))
+            .and_then(|bytes| bytes.checked_sub(self.string_bytes))
+            .ok_or(errno::E2BIG)
     }
 }
 
@@ -167,127 +151,58 @@ pub(super) fn copy_exec_args_from_user(
     Ok(args)
 }
 
-pub(super) fn build_initial_user_stack(stack: &OwnedUserStack, args: &ExecArgs) -> Option<usize> {
-    let stack_base = stack.base();
-    let argc = args.argv.len();
-    let envc = args.envp.len();
-    let mut sp = USER_STACK_TOP;
-    let mut arg_ptrs = Vec::new();
-    let mut env_ptrs = Vec::new();
-    arg_ptrs.try_reserve_exact(argc).ok()?;
-    env_ptrs.try_reserve_exact(envc).ok()?;
-    for env in args.envp.iter().rev() {
-        env_ptrs.push(push_stack_cstr(stack, stack_base, &mut sp, env)? as u64);
-    }
-    env_ptrs.reverse();
-    for arg in args.argv.iter().rev() {
-        arg_ptrs.push(push_stack_cstr(stack, stack_base, &mut sp, arg)? as u64);
-    }
-    arg_ptrs.reverse();
-    sp &= !0xf;
-    let table_size = exec_stack_table_words(argc, envc)?.checked_mul(EXEC_STACK_WORD_BYTES)?;
-    sp = sp.checked_sub(table_size)? & !0xf;
-    if sp < stack_base {
-        return None;
-    }
-    write_stack_u64(stack, stack_base, sp, argc as u64)?;
-    let mut word = 1usize;
-    for ptr in arg_ptrs {
-        write_stack_u64(stack, stack_base, stack_word_addr(sp, word)?, ptr)?;
-        word += 1;
-    }
-    write_stack_u64(stack, stack_base, stack_word_addr(sp, word)?, 0)?;
-    word += 1;
-    for ptr in env_ptrs {
-        write_stack_u64(stack, stack_base, stack_word_addr(sp, word)?, ptr)?;
-        word += 1;
-    }
-    write_stack_u64(stack, stack_base, stack_word_addr(sp, word)?, 0)?;
-    Some(sp)
+// The capture budget bounds the count. Include argc and both NULL pointers.
+fn exec_table_bytes(count: usize) -> usize {
+    ((count + 3) * EXEC_STACK_WORD_BYTES).next_multiple_of(16)
 }
 
-fn push_stack_cstr(
-    stack: &OwnedUserStack,
-    stack_base: usize,
-    sp: &mut usize,
-    bytes: &[u8],
-) -> Option<usize> {
-    *sp = (*sp).checked_sub(bytes.len().checked_add(1)?)?;
-    if *sp < stack_base {
-        return None;
+fn build_initial_user_stack(
+    staged: &mut StagedUserAddressSpace,
+    image: &UserElfImage,
+    args: &ExecArgs,
+) -> Result<(OwnedUserStack, usize), ElfLoadError> {
+    let table_bytes = exec_table_bytes(args.argv.len() + args.envp.len());
+    let arg_bytes = (table_bytes + args.string_bytes).next_multiple_of(memory::PAGE_SIZE);
+    let mapping_size = USER_STACK_SIZE + arg_bytes;
+    staged
+        .init_brk(
+            image
+                .segments()
+                .iter()
+                .map(|segment| (segment.va, segment.size)),
+            USER_STACK_TOP - mapping_size,
+        )
+        .map_err(|_| ElfLoadError::InvalidUserRange)?;
+    let stack = OwnedUserStack::allocate(staged, mapping_size).map_err(|error| match error {
+        VmError::OutOfFrames => ElfLoadError::FrameAllocationFailed,
+        _ => ElfLoadError::MappingFailed,
+    })?;
+
+    // SP separates the downward-growing working stack from the entry data.
+    // The mapping is zeroed, including all string and vector terminators.
+    let sp = stack.base() + USER_STACK_SIZE;
+    let frames = stack.frames();
+    let write = |offset: usize, bytes: &[u8]| {
+        let destination = frames.start + USER_STACK_SIZE + offset;
+        if destination + bytes.len() > frames.end {
+            return Err(ElfLoadError::InvalidUserRange);
+        }
+        memory::copy_bytes_to_phys(destination, bytes);
+        Ok(())
+    };
+    write(0, &(args.argv.len() as u64).to_le_bytes())?;
+    let mut slot = EXEC_STACK_WORD_BYTES;
+    let mut string = table_bytes;
+    for vector in [&args.argv, &args.envp] {
+        for value in vector {
+            write(slot, &((sp + string) as u64).to_le_bytes())?;
+            write(string, value)?;
+            slot += EXEC_STACK_WORD_BYTES;
+            string += value.len() + 1;
+        }
+        slot += EXEC_STACK_WORD_BYTES;
     }
-    write_stack_bytes(stack, stack_base, *sp, bytes)?;
-    write_stack_byte(stack, stack_base, *sp + bytes.len(), 0)?;
-    Some(*sp)
-}
-
-fn write_stack_bytes(
-    stack: &OwnedUserStack,
-    stack_base: usize,
-    user_va: usize,
-    bytes: &[u8],
-) -> Option<()> {
-    if bytes.is_empty() {
-        return Some(());
-    }
-    let offset = user_va.checked_sub(stack_base)?;
-    if offset.checked_add(bytes.len())? > USER_STACK_SIZE {
-        return None;
-    }
-    memory::copy_bytes_to_phys(stack.frames().start + offset, bytes);
-    Some(())
-}
-
-fn write_stack_byte(
-    stack: &OwnedUserStack,
-    stack_base: usize,
-    user_va: usize,
-    byte: u8,
-) -> Option<()> {
-    let offset = user_va.checked_sub(stack_base)?;
-    if offset >= USER_STACK_SIZE {
-        return None;
-    }
-    memory::copy_bytes_to_phys(stack.frames().start + offset, &[byte]);
-    Some(())
-}
-
-fn write_stack_u64(
-    stack: &OwnedUserStack,
-    stack_base: usize,
-    user_va: usize,
-    value: u64,
-) -> Option<()> {
-    write_stack_bytes(stack, stack_base, user_va, &value.to_le_bytes())
-}
-
-fn exec_stack_table_words(argc: usize, envc: usize) -> Option<usize> {
-    EXEC_STACK_ARGC_WORDS
-        .checked_add(argc)?
-        .checked_add(EXEC_STACK_ARGV_NULL_WORDS)?
-        .checked_add(envc)?
-        .checked_add(EXEC_STACK_ENVP_NULL_WORDS)
-}
-
-fn exec_arg_string_budget(argc: usize, envc: usize) -> Option<usize> {
-    let table_bytes = exec_stack_table_words(argc, envc)?.checked_mul(EXEC_STACK_WORD_BYTES)?;
-    USER_STACK_SIZE.checked_sub(table_bytes)
-}
-
-fn exec_vector_slot_increment(vector: ExecStringVector, target: ExecStringVector) -> usize {
-    if matches!(
-        (vector, target),
-        (ExecStringVector::Argv, ExecStringVector::Argv)
-            | (ExecStringVector::Envp, ExecStringVector::Envp)
-    ) {
-        1
-    } else {
-        0
-    }
-}
-
-fn stack_word_addr(sp: usize, word: usize) -> Option<usize> {
-    sp.checked_add(word.checked_mul(EXEC_STACK_WORD_BYTES)?)
+    Ok((stack, sp))
 }
 
 fn read_user_usize(ptr: usize) -> Result<usize, errno::Errno> {
@@ -315,7 +230,7 @@ fn copy_exec_string_vector_from_user(
         if ptr == 0 {
             return Ok(());
         }
-        let remaining = args.remaining_for_next(vector)?;
+        let remaining = args.remaining_for_next()?;
         let max_string_len = remaining.checked_sub(1).ok_or(errno::E2BIG)?;
         let value = user::copy_cstr_from_user(ptr, max_string_len).map_err(exec_arg_copy_errno)?;
         args.push(vector, value)?;
