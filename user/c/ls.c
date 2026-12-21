@@ -1,23 +1,18 @@
-#include "syscall.h"
-#include <unistd.h>
 #include <stdio.h>
-#include <string.h>
+#include <stdlib.h>
+#include "file_io.h"
 
-#define LS_BUF_SIZE 512
-#define DIRENT64_HEADER_SIZE 19
-
-static int list_path(const char *path) {
+static int list_path(const char *path, char *buffer) {
     int fd = open(path, O_RDONLY | O_DIRECTORY);
     if (fd < 0) {
-        printf("ls: cannot open\n");
+        dprintf(STDERR_FILENO, "ls: cannot open\n");
         return 1;
     }
 
-    char buf[LS_BUF_SIZE] __attribute__((aligned(8)));
     for (;;) {
-        long n = getdents64(fd, buf, sizeof(buf));
-        if (n < 0) {
-            printf("ls: cannot read\n");
+        long n = getdents64(fd, buffer, FILE_IO_SIZE);
+        if (n < 0 || n > FILE_IO_SIZE) {
+            dprintf(STDERR_FILENO, "ls: cannot read\n");
             close(fd);
             return 1;
         }
@@ -28,33 +23,26 @@ static int list_path(const char *path) {
 
         size_t offset = 0;
         while (offset < (size_t)n) {
-            struct genrt_dirent64 *entry = (struct genrt_dirent64 *)(buf + offset);
-            if (entry->d_reclen < DIRENT64_HEADER_SIZE ||
-                offset + entry->d_reclen > (size_t)n) {
-                printf("ls: bad dirent\n");
+            const struct genrt_dirent64 *entry = next_dirent(buffer, (size_t)n, &offset);
+            if (!entry || printf("%s\n", entry->d_name) < 0) {
+                if (!entry) dprintf(STDERR_FILENO, "ls: bad dirent\n");
                 close(fd);
                 return 1;
             }
-
-            size_t name_len = strnlen(entry->d_name,
-                                      entry->d_reclen - DIRENT64_HEADER_SIZE);
-            write(STDOUT_FILENO, entry->d_name, name_len);
-            printf("\n");
-            offset += entry->d_reclen;
         }
     }
 }
 
 int main(int argc, char **argv) {
-    if (argc < 2) {
-        return list_path(".");
+    char *buffer = malloc(FILE_IO_SIZE);
+    if (!buffer) {
+        dprintf(STDERR_FILENO, "ls: out of memory\n");
+        return 1;
     }
-
-    int failed = 0;
+    int failed = argc < 2 ? list_path(".", buffer) : 0;
     for (int i = 1; i < argc; i++) {
-        if (list_path(argv[i]) != 0) {
-            failed = 1;
-        }
+        if (list_path(argv[i], buffer) != 0) failed = 1;
     }
+    free(buffer);
     return failed;
 }

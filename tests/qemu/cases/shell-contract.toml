@@ -258,17 +258,15 @@ action = "expect_case"
 producer = "history-incomplete"
 subject = "history-incomplete"
 
-# Stage 5: reject a word containing 260 x bytes, then reject 18 argv entries
-# (p, rejected, and 16 arg words). Neither may exec the rejection sentinel.
-# The limits probe afterward confirms command processing remains usable.
-
+# Stage 5: grow both the editable line and argv across their old limits.
 [[steps]]
 action = "send_line"
-value = "../../bin/p rejected xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+value = "../../bin/p expanded xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx arg arg arg arg arg arg arg arg arg arg arg arg arg arg arg arg"
 
 [[steps]]
-action = "send_line"
-value = "../../bin/p rejected arg arg arg arg arg arg arg arg arg arg arg arg arg arg arg arg"
+action = "expect_case"
+producer = "shell-growth"
+subject = "shell-growth"
 
 [[steps]]
 action = "send_line"

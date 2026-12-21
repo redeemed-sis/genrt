@@ -1,3 +1,4 @@
+#include <stdlib.h>
 #include "ymodem.h"
 
 static int wait_crc(int uart) {
@@ -26,27 +27,27 @@ static int exchange(int uart, const uint8_t *frame, size_t n, int expect_crc) {
     return -GENRT_ETIMEDOUT;
 }
 
-static int transfer(int uart, int source, const char *name, unsigned size) {
-    struct ym_packet pkt = {0};
-    uint8_t *data = pkt.bytes + 3;
+static int transfer(int uart, int source, const char *name, unsigned size,
+                    struct ym_packet *pkt) {
+    uint8_t *data = pkt->bytes + 3;
     size_t namesz = strlen(name);
     if (!namesz || namesz > 255) return -GENRT_EINVAL;
     memcpy(data, name, namesz);
     int digits = snprintf((char *)data + namesz + 1, YM_LONG - namesz - 1, "%u", size);
     if (digits <= 0) return -GENRT_EINVAL;
     size_t n = namesz + 2 + (size_t)digits <= YM_SHORT ? YM_SHORT : YM_LONG;
-    ym_frame(&pkt, 0, n);
+    ym_frame(pkt, 0, n);
     int r = wait_crc(uart);
     if (r < 0) return r;
-    r = exchange(uart, pkt.bytes, n+5, 1);
+    r = exchange(uart, pkt->bytes, n+5, 1);
     for (uint8_t seq = 1; r == 0 && size; ++seq) {
         n = size > YM_SHORT ? YM_LONG : YM_SHORT;
         size_t used = size > n ? n : size;
         r = ym_read(source, data, used);
         if (r < 0) return r;
         memset(data + used, YM_PAD, n - used);
-        ym_frame(&pkt, seq, n);
-        r = exchange(uart, pkt.bytes, n+5, 0);
+        ym_frame(pkt, seq, n);
+        r = exchange(uart, pkt->bytes, n+5, 0);
         size -= (unsigned)used;
     }
     if (r < 0) return r;
@@ -54,8 +55,8 @@ static int transfer(int uart, int source, const char *name, unsigned size) {
     r = exchange(uart, &end, 1, 1);
     if (r < 0) return r;
     memset(data, 0, YM_SHORT);
-    ym_frame(&pkt, 0, YM_SHORT);
-    return exchange(uart, pkt.bytes, YM_SHORT+5, 0);
+    ym_frame(pkt, 0, YM_SHORT);
+    return exchange(uart, pkt->bytes, YM_SHORT+5, 0);
 }
 
 int main(int argc, char **argv) {
@@ -67,14 +68,17 @@ int main(int argc, char **argv) {
     if (!r) {
         const char *name = argv[1];
         for (const char *p = name; *p; ++p) if (*p == '/') name = p+1;
+        struct ym_packet *pkt = calloc(1, sizeof(*pkt));
+        if (!pkt) { close(fd); dprintf(2, "send: out of memory\n"); return 1; }
         int uart = genrt_uart_open(YM_READ_MS, YM_WRITE_MS, YM_OPEN_MS);
         if (uart < 0) r = uart;
         else {
-            r = transfer(uart, fd, name, (unsigned)size);
+            r = transfer(uart, fd, name, (unsigned)size, pkt);
             if (r < 0) ym_cancel(uart);
             int closed = close(uart);
             if (!r) r = closed;
         }
+        free(pkt);
     }
     close(fd);
     if (r < 0) dprintf(2, "send: transfer failed (%d)\n", r);

@@ -1,3 +1,4 @@
+#include <stdlib.h>
 #include "ymodem.h"
 
 enum rx_state { HEADER, DATA, END_HEADER };
@@ -21,8 +22,7 @@ static int finish(int uart, struct ym_packet *pkt) {
 
 /* Count retries between advances, including duplicates. An ACK is emitted
  * only after the write succeeds; a duplicate never reaches the filesystem. */
-static int receive(int uart, const char *path, int *out) {
-    struct ym_packet pkt;
+static int receive(int uart, const char *path, int *out, struct ym_packet *pkt) {
     enum rx_state state = HEADER;
     unsigned left = 0, failures = 0;
     uint8_t seq = 1;
@@ -63,14 +63,14 @@ static int receive(int uart, const char *path, int *out) {
             continue;
         }
         if (c != YM_SOH && c != YM_STX) continue;
-        int n = ym_body(uart, &pkt, c);
+        int n = ym_body(uart, pkt, c);
         if (!n) {
             prompt = YM_NAK;
             continue;
         }
         if (n == -GENRT_ETIMEDOUT) continue;
         if (n < 0) return n;
-        uint8_t id = pkt.bytes[1], *data = pkt.bytes + 3;
+        uint8_t id = pkt->bytes[1], *data = pkt->bytes + 3;
         if (state == HEADER) {
             if (id || ym_size(data, (size_t)n, &left)) return -GENRT_EINVAL;
             int fd = open(path, O_WRONLY | O_CREAT | O_EXCL);
@@ -79,7 +79,7 @@ static int receive(int uart, const char *path, int *out) {
             state = DATA;
         } else if (state == END_HEADER) {
             if (id || data[0]) return -GENRT_ENOTSUP;
-            return finish(uart, &pkt);
+            return finish(uart, pkt);
         } else if (id == (uint8_t)(seq-1)) {
             int r = ym_put(uart, YM_ACK);
             if (r < 0) return r;
@@ -104,12 +104,15 @@ static int receive(int uart, const char *path, int *out) {
 
 int main(int argc, char **argv) {
     if (argc != 2) { dprintf(2, "usage: recv NEW_FILE\n"); return 1; }
+    struct ym_packet *pkt = malloc(sizeof(*pkt));
+    if (!pkt) { dprintf(2, "recv: out of memory\n"); return 1; }
     int uart = genrt_uart_open(YM_READ_MS, YM_WRITE_MS, YM_OPEN_MS);
-    if (uart < 0) { dprintf(2, "recv: UART unavailable (%d)\n", uart); return 1; }
+    if (uart < 0) { free(pkt); dprintf(2, "recv: UART unavailable (%d)\n", uart); return 1; }
     int out = -1;
-    int r = receive(uart, argv[1], &out);
+    int r = receive(uart, argv[1], &out, pkt);
     if (r < 0) ym_cancel(uart);
     int closed = close(uart);
+    free(pkt);
     if (!r) r = closed;
     /* Never unlink by name: it may no longer identify our file. */
     if (r < 0) {

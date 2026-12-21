@@ -1,19 +1,49 @@
 #include "syscall.h"
+#include <genrt/errno.h>
 #include <unistd.h>
 #include <stdio.h>
 #include <string.h>
+#include "file_io.h"
 #include "shell_input.h"
 #include "shell_command.h"
 
-#define SHELL_PATH_MAX 128
+struct shell_workspace {
+    struct shell_command command;
+    struct shell_completion completion;
+    char path[sizeof("/bin/") + GENRT_NAME_MAX];
+    _Alignas(8) char buffer[FILE_IO_SIZE];
+};
 
 static const char *const builtins[] = {"cd", "exit"};
 static struct shell_input input;
 static unsigned terminal_columns = 80;
 static int terminal_query;
-/* A maximum-length pathname also bounds an individual directory record.
- * Keep the scan buffer off the small userspace runtime stack. */
-static char directory_entries[PATH_MAX + 32] __attribute__((aligned(8)));
+static unsigned terminal_rows = 24;
+static size_t view_start;
+static struct shell_workspace *work;
+
+static int shell_init(void) {
+    work = calloc(1, sizeof(*work));
+    if (!work) return 0;
+    if (shell_input_init(&input)) return 1;
+    free(work);
+    return 0;
+}
+
+static void shell_destroy(void) {
+    shell_input_destroy(&input);
+    free(work->command.argv);
+    free(work);
+}
+
+/* Only bare names need a constructed path. Explicit paths stay in line. */
+static const char *bin_path(const char *name) {
+    size_t length = strlen(name);
+    if (length > GENRT_NAME_MAX) return NULL;
+    memcpy(work->path, "/bin/", 5);
+    memcpy(work->path + 5, name, length + 1);
+    return work->path;
+}
 
 static int is_builtin(const char *name) {
     for (size_t i = 0; i < sizeof(builtins) / sizeof(builtins[0]); i++) {
@@ -30,8 +60,8 @@ static int is_command_image(const char *name) {
     enum { ELF_IDENT_SIZE = 16, ELF_TYPE_BYTES = 2, ELF_DATA = 5,
            ELF_LITTLE_ENDIAN = 1, ELF_BIG_ENDIAN = 2, ELF_EXEC = 2 };
     unsigned char header[ELF_IDENT_SIZE + ELF_TYPE_BYTES];
-    char path[SHELL_PATH_MAX];
-    if (snprintf(path, sizeof(path), "/bin/%s", name) >= (int)sizeof(path)) return 0;
+    const char *path = bin_path(name);
+    if (!path) return 0;
     int fd = open(path, O_RDONLY);
     if (fd < 0) return 0;
     size_t used = 0;
@@ -67,34 +97,27 @@ static int scan_completion(const struct shell_completion *completion,
     if (fd < 0) return completion->commands ? 0 : -1;
     int result = 0;
     for (;;) {
-        long count = getdents64(fd, directory_entries, sizeof(directory_entries));
+        long count = getdents64(fd, work->buffer, sizeof(work->buffer));
         if (count == 0) break;
-        if (count < 0 || (size_t)count > sizeof(directory_entries)) {
+        if (count < 0 || (size_t)count > sizeof(work->buffer)) {
             result = -1;
             break;
         }
         size_t offset = 0;
         while (offset < (size_t)count) {
-            const size_t header = offsetof(struct genrt_dirent64, d_name);
-            if ((size_t)count - offset < header + 1) { result = -1; break; }
-            const struct genrt_dirent64 *entry =
-                (const struct genrt_dirent64 *)(directory_entries + offset);
-            if (entry->d_reclen < header + 1 || entry->d_reclen % 8 != 0
-                || entry->d_reclen > (size_t)count - offset) { result = -1; break; }
-            size_t capacity = entry->d_reclen - header;
-            size_t length = strnlen(entry->d_name, capacity);
-            if (length == capacity) { result = -1; break; }
+            const struct genrt_dirent64 *entry = next_dirent(work->buffer, (size_t)count, &offset);
+            if (!entry) { result = -1; break; }
             const char *name = entry->d_name;
+            size_t length = strlen(name);
             int directory = entry->d_type == DT_DIR;
-            int usable = length != 0 && length <= SHELL_LINE_MAX
+            int usable = length != 0 && length <= GENRT_NAME_MAX
                 && (directory || entry->d_type == DT_REG)
                 && strcmp(name, ".") != 0 && strcmp(name, "..") != 0;
             for (size_t i = 0; usable && i < length; i++) {
                 if (!shell_name_byte((unsigned char)name[i])) usable = 0;
             }
             if (usable && completion->commands) {
-                usable = !directory && length + sizeof("/bin/") <= SHELL_PATH_MAX
-                    && !is_builtin(name)
+                usable = !directory && !is_builtin(name)
                     && strncmp(name, completion->prefix, strlen(completion->prefix)) == 0
                     && is_command_image(name);
             }
@@ -102,7 +125,6 @@ static int scan_completion(const struct shell_completion *completion,
                 && visit) {
                 visit(name, directory);
             }
-            offset += entry->d_reclen;
         }
         if (result != 0) break;
     }
@@ -110,32 +132,58 @@ static int scan_completion(const struct shell_completion *completion,
     return result;
 }
 
-/* Replay a bounded prefix from the refreshed prompt origin. */
-static void position_input(size_t cursor) {
-    char prefix[SHELL_LINE_MAX + 1];
-    memcpy(prefix, input.line, cursor);
-    prefix[cursor] = '\0';
-    printf("\033[u> %s", prefix);
+/* Keep the prompt and cursor on screen even for a multi-screen command. */
+static size_t view_capacity(void) {
+    size_t cells = (size_t)terminal_rows * terminal_columns;
+    return cells > 3 ? cells - 3 : 1;
+}
+
+static void draw_through(size_t end) {
+    char saved = input.line[end];
+    input.line[end] = '\0';
+    printf("> %s", input.line + view_start);
+    input.line[end] = saved;
 }
 
 static void redraw_input(void) {
+    size_t capacity = view_capacity();
+    if (input.length <= capacity) view_start = 0;
+    else if (input.cursor < view_start || input.cursor > view_start + capacity) {
+        view_start = input.cursor > capacity / 2 ? input.cursor - capacity / 2 : 0;
+    }
+    size_t end = input.length;
+    if (end > view_start + capacity) end = view_start + capacity;
+
     // Reserve wrapped rows before drawing, then save the possibly scrolled
     // origin again. A saved screen coordinate alone does not track scrolling.
-    size_t rows = (2 + input.length) / terminal_columns;
+    size_t rows = (2 + end - view_start) / terminal_columns;
     printf("\033[u\r");
     for (size_t row = 0; row < rows; row++) printf("\r\n");
     if (rows) printf("\033[%zuA", rows);
-    printf("\r\033[s\033[J> %s", input.line);
-    if (input.cursor != input.length) position_input(input.cursor);
+    printf("\r\033[s\033[J");
+    draw_through(end);
+    if (input.cursor != end) {
+        printf("\033[u");
+        draw_through(input.cursor);
+    }
 }
 
 static void show_prompt(void) {
+    view_start = 0;
     printf("\r\033[s");
     redraw_input();
 }
 
 static void finish_input(void) {
-    position_input(input.length);
+    if (input.length > view_start + view_capacity()) {
+        size_t cursor = input.cursor;
+        input.cursor = input.length;
+        redraw_input();
+        input.cursor = cursor;
+    } else if (input.cursor != input.length) {
+        printf("\033[u");
+        draw_through(input.length);
+    }
     printf("%s", "\r\n");
 }
 
@@ -144,16 +192,16 @@ static void show_candidate(const char *name, int directory) {
 }
 
 static void complete_input(void) {
-    struct shell_completion completion;
-    if (!shell_input_completion(&input, &completion)) return;
+    struct shell_completion *completion = &work->completion;
+    if (!shell_input_completion(&input, completion)) return;
     struct shell_matches matches = {0};
-    if (scan_completion(&completion, &matches, NULL) != 0) return;
-    if (shell_input_complete(&input, &completion, &matches)) {
+    if (scan_completion(completion, &matches, NULL) != 0) return;
+    if (shell_input_complete(&input, completion, &matches)) {
         redraw_input();
     } else if (matches.count > 1) {
         finish_input();
         struct shell_matches displayed = {0};
-        scan_completion(&completion, &displayed, show_candidate);
+        scan_completion(completion, &displayed, show_candidate);
         printf("\n");
         show_prompt();
     }
@@ -166,40 +214,26 @@ static void print_file(const char *path) {
         return;
     }
 
-    char buf[64];
-    for (;;) {
-        ssize_t n = read(fd, buf, sizeof(buf));
-        if (n < 0) {
-            printf("%s", "read failed\n");
-            close(fd);
-            return;
-        }
-        if (n == 0) {
-            break;
-        }
-        write(STDOUT_FILENO, buf, (size_t)n);
-    }
-
+    if (copy_to_stdout(fd, work->buffer) != 0) printf("%s", "copy failed\n");
     close(fd);
 }
 
 static void run_command(char *line) {
-    struct shell_command command;
-    char path[SHELL_PATH_MAX];
-    enum shell_parse_result parsed = shell_parse(line, &command);
-    int argc = command.argc;
-    char **argv = command.argv;
+    struct shell_command *command = &work->command;
+    enum shell_parse_result parsed = shell_parse(line, command);
+    int argc = command->argc;
+    char **argv = command->argv;
 
     if (parsed != SHELL_PARSE_OK) {
-        dprintf(STDERR_FILENO, "%s", parsed == SHELL_PARSE_TOO_MANY_ARGS
-                ? "too many args\n" : "redirection: malformed or unsupported syntax\n");
+        dprintf(STDERR_FILENO, "%s", parsed == SHELL_PARSE_NO_MEMORY
+                ? "shell: out of memory\n" : "redirection: malformed or unsupported syntax\n");
         return;
     }
     if (argc == 0) {
         return;
     }
     int print_path = argv[0][0] == '/' && argc == 1 && strncmp(argv[0], "/bin/", 5) != 0;
-    if (command.output && (is_builtin(argv[0]) || print_path)) {
+    if (command->output && (is_builtin(argv[0]) || print_path)) {
         dprintf(STDERR_FILENO, "%s", "redirection: unsupported for built-in command\n");
         return;
     }
@@ -223,9 +257,8 @@ static void run_command(char *line) {
         return;
     }
 
-    if (strchr(argv[0], '/') != NULL) {
-        snprintf(path, sizeof(path), "%s", argv[0]);
-    } else if (snprintf(path, sizeof(path), "/bin/%s", argv[0]) >= (int)sizeof(path)) {
+    const char *path = strchr(argv[0], '/') ? argv[0] : bin_path(argv[0]);
+    if (!path || strlen(path) > PATH_MAX) {
         printf("%s", "command path too long\n");
         return;
     }
@@ -236,9 +269,9 @@ static void run_command(char *line) {
         return;
     }
     if (pid == 0) {
-        if (command.output) {
-            int flags = O_WRONLY | O_CREAT | (command.append ? O_APPEND : O_TRUNC);
-            int fd = open(command.output, flags);
+        if (command->output) {
+            int flags = O_WRONLY | O_CREAT | (command->append ? O_APPEND : O_TRUNC);
+            int fd = open(command->output, flags);
             if (fd < 0) {
                 dprintf(STDERR_FILENO, "redirection: open failed (%d)\n", fd);
                 exit(126);
@@ -250,8 +283,9 @@ static void run_command(char *line) {
                 exit(126);
             }
         }
-        execve(path, argv, NULL);
-        dprintf(STDERR_FILENO, "%s", "exec failed\n");
+        int result = execve(path, argv, NULL);
+        dprintf(STDERR_FILENO, "%s", result == -GENRT_E2BIG
+                ? "argument list too long\n" : "exec failed\n");
         exit(127);
     }
 
@@ -270,6 +304,10 @@ int main(int argc, char **argv) {
     (void)argc;
     (void)argv;
 
+    if (!shell_init()) {
+        dprintf(STDERR_FILENO, "shell: out of memory\n");
+        return 1;
+    }
     printf("%s", "genrt shell\n");
     // A raw UART needs no TTY ioctl. Standard ANSI terminals report the
     // clamped bottom-right position; headless/nonresponding peers use 80 cols.
@@ -284,6 +322,7 @@ int main(int argc, char **argv) {
             char ch;
             ssize_t n = read(STDIN_FILENO, &ch, 1);
             if (n < 0) {
+                shell_destroy();
                 printf("%s", "read failed\n");
                 return 1;
             }
@@ -295,6 +334,7 @@ int main(int argc, char **argv) {
             if (action == SHELL_INPUT_GEOMETRY) {
                 if (terminal_query) {
                     terminal_columns = input.terminal_columns;
+                    terminal_rows = input.terminal_rows;
                     terminal_query = 0;
                     redraw_input();
                 }
@@ -306,7 +346,8 @@ int main(int argc, char **argv) {
                 break;
             }
             if (action == SHELL_INPUT_APPEND) {
-                if ((2 + input.length) % terminal_columns == 0) redraw_input();
+                if (input.length > view_start + view_capacity()
+                    || (2 + input.length - view_start) % terminal_columns == 0) redraw_input();
                 else write(STDOUT_FILENO, &ch, 1);
             } else if (action == SHELL_INPUT_ERASE) {
                 redraw_input();
@@ -318,7 +359,8 @@ int main(int argc, char **argv) {
         }
 
         if (input.overflow) {
-            printf("%s", "line too long\n");
+            dprintf(STDERR_FILENO, "%s", input.overflow == SHELL_LINE_NO_MEMORY
+                    ? "shell: out of memory\n" : "line too long\n");
             continue;
         }
         if (input.length == 0) {

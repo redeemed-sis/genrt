@@ -150,6 +150,11 @@ static void sleep_cli_validation(void) {
 static void rtbench_cli_validation(void) {
     const char *name = "rtbench-cli-validation";
     char *valid[] = {"rtbench", "-p", "1000000", "-n", "3", "-o", "7", NULL};
+    // Exercise the production utility with a long but valid numeric argument.
+    memset(taskset_large_arg, '0', TASKSET_LARGE_ARG_BYTES);
+    taskset_large_arg[TASKSET_LARGE_ARG_BYTES] = '\0';
+    char *padded[] = {"rtbench", "-p1", "-n1", "-o", taskset_large_arg, NULL};
+    char *expanded[] = {"rtbench", "-p1", "-n10001", "-o0", NULL};
     char *verbose[] = {"rtbench", "-p", "1000000", "-n", "3", "-o", "7", "-v", NULL};
     char *invalid[][10] = {
         {"rtbench", NULL},
@@ -158,7 +163,7 @@ static void rtbench_cli_validation(void) {
         {"rtbench", "-p1x", "-n1", "-o0", NULL},
         {"rtbench", "-p18446744073709551616", "-n1", "-o0", NULL},
         {"rtbench", "-p1", "-n0", "-o0", NULL},
-        {"rtbench", "-p1", "-n10001", "-o0", NULL},
+        {"rtbench", "-p1", "-n4294967296", "-o0", NULL},
         {"rtbench", "-p1", "-n1", "-o4294967296", NULL},
         {"rtbench", "-p1", "-n1", "-o-1", NULL},
         {"rtbench", "-p1", "-n1", "-o0", "-p2", NULL},
@@ -171,6 +176,8 @@ static void rtbench_cli_validation(void) {
     char *overflow[] = {"rtbench", "-p18446744073709551615", "-n2", "-o0", NULL};
     gtrt_case_start(producer, name);
     if (!exec_and_wait("/bin/rtbench", valid, 0)
+        || !exec_and_wait("/bin/rtbench", padded, 0)
+        || !exec_and_wait("/bin/rtbench", expanded, 0)
         || !exec_and_wait("/bin/rtbench", verbose, 0)
         || !exec_and_wait("/bin/rtbench", overflow, 1)) {
         gtrt_fail(producer, name, "RESULT");

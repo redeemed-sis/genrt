@@ -36,10 +36,12 @@ int main(int argc, char **argv) {
         gtrt_pass(argv[2], argv[2]);
         return 0;
     }
-    // Negative inputs: p rejected <overlong word or too many arguments>.
-    // The shell must reject both before exec; reaching this branch is failure.
-    if (argc >= 2 && strcmp(argv[1], "rejected") == 0) {
-        gtrt_fail("shell-limit", "shell-limit", "INVALID_LINE_EXECUTED");
+    if (argc >= 2 && !strcmp(argv[1], "expanded")) {
+        gtrt_case_start("shell-growth", "shell-growth");
+        if (argc != 19 || strlen(argv[2]) != 260 || strcmp(argv[18], "arg") != 0)
+            gtrt_fail("shell-growth", "shell-growth", "TRUNCATED_ARGV");
+        gtrt_pass("shell-growth", "shell-growth");
+        return 0;
     }
     // After "cd<Tab>/.__genrt_test__/fixtures/directory", the host submits
     // "../../bin/p directory tab-builtin" (argc=3). Check inherited cwd.

@@ -106,7 +106,10 @@ static int profile_interval_add(struct profile_interval_stats *stats,
 }
 
 static int profile_report(uint64_t origin, uint64_t period, uint32_t steps,
-                           const struct profile_config *config) {
+                           const struct profile_config *config,
+                           const struct rtbench_sample *samples,
+                           const struct rtbench_return_sample *profile_returns,
+                           uint32_t profile_return_count) {
     const uint64_t all = (UINT64_C(1) << PROFILE_PHASE_COUNT) - 1;
     const uint64_t early_mask = (UINT64_C(1) << PROFILE_SVC_ENTRY)
                                | (UINT64_C(1) << PROFILE_DEADLINE_VALIDATED)
@@ -124,7 +127,7 @@ static int profile_report(uint64_t origin, uint64_t period, uint32_t steps,
         || h.start_phase >= h.end_phase || h.end_phase >= PROFILE_PHASE_COUNT
         || h.mode != config->mode || h.start_phase != config->start_phase
         || h.end_phase != config->end_phase || h.capacity != config->max_records
-        || h.capacity != steps || steps == 0 || steps > MAX_STEPS
+        || h.capacity != steps || steps == 0 || steps > GENRT_PROFILE_MAX_RECORDS
         || profile_return_count > steps
         || h.recorded > h.capacity || h.incomplete > h.recorded || h.early > h.recorded
         || h.lost > profile_return_count || h.recorded != profile_return_count - h.lost

@@ -1,9 +1,11 @@
 #pragma once
 
+#include <genrt/limits.h>
 #include <stddef.h>
+#include <stdlib.h>
 #include <string.h>
 
-#define SHELL_LINE_MAX 256
+#define SHELL_LINE_MAX (64u * 1024u)
 #define SHELL_HISTORY_CAPACITY 16
 #define SHELL_ESCAPE_MAX 16
 
@@ -27,13 +29,14 @@ enum shell_escape_state {
     SHELL_ESCAPE_STRING_END,
 };
 
-/* Shell-private, fixed storage; 0 <= cursor <= length <= SHELL_LINE_MAX.
+/* The line only grows, so it always fits a recalled command or draft; 0 <= cursor <= length <= SHELL_LINE_MAX.
  * History and the saved draft never alias line.
  * age == 0 selects the draft; age == 1 selects the newest ring entry. */
 struct shell_input {
-    char line[SHELL_LINE_MAX + 1];
-    char history[SHELL_HISTORY_CAPACITY][SHELL_LINE_MAX + 1];
-    char draft[SHELL_LINE_MAX + 1];
+    char *line;
+    size_t capacity;
+    char *history[SHELL_HISTORY_CAPACITY];
+    char *draft;
     size_t length;
     size_t cursor;
     size_t draft_cursor;
@@ -46,10 +49,35 @@ struct shell_input {
     int escape_parameters_valid;
     unsigned terminal_rows, terminal_columns;
     enum shell_escape_state escape;
-    int overflow;
-    int draft_overflow;
+    enum { SHELL_LINE_OK, SHELL_LINE_TOO_LONG, SHELL_LINE_NO_MEMORY } overflow, draft_overflow;
     int skip_lf;
 };
+
+static inline int shell_input_reserve(struct shell_input *input, size_t length) {
+    if (length < input->capacity) return 1;
+    if (length > SHELL_LINE_MAX) return 0;
+    size_t capacity = input->capacity ? input->capacity : 128;
+    while (capacity <= length) capacity *= 2;
+    if (capacity > SHELL_LINE_MAX + 1) capacity = SHELL_LINE_MAX + 1;
+    char *line = realloc(input->line, capacity);
+    if (!line) return 0;
+    input->line = line;
+    input->capacity = capacity;
+    return 1;
+}
+
+static inline int shell_input_init(struct shell_input *input) {
+    *input = (struct shell_input){0};
+    if (!shell_input_reserve(input, 0)) return 0;
+    input->line[0] = '\0';
+    return 1;
+}
+
+static inline void shell_input_destroy(struct shell_input *input) {
+    for (size_t i = 0; i < input->count; i++) free(input->history[i]);
+    free(input->draft);
+    free(input->line);
+}
 
 /* Start another line without losing history or the CRLF suppression state. */
 static inline void shell_input_reset(struct shell_input *input) {
@@ -71,7 +99,10 @@ static inline void shell_input_remember(struct shell_input *input) {
     if (input->line[first] == '\0') return;
     size_t newest = (input->next + SHELL_HISTORY_CAPACITY - 1) % SHELL_HISTORY_CAPACITY;
     if (input->count != 0 && strcmp(input->history[newest], input->line) == 0) return;
-    memcpy(input->history[input->next], input->line, input->length + 1);
+    char *entry = realloc(input->history[input->next], input->length + 1);
+    if (!entry) return; // History is optional; keep the old ring intact.
+    memcpy(entry, input->line, input->length + 1);
+    input->history[input->next] = entry;
     input->next = (input->next + 1) % SHELL_HISTORY_CAPACITY;
     if (input->count < SHELL_HISTORY_CAPACITY) input->count++;
 }
@@ -82,6 +113,9 @@ static inline enum shell_input_action shell_input_history(struct shell_input *in
     if (up) {
         if (input->age == input->count) return SHELL_INPUT_NONE;
         if (input->age == 0) {
+            char *draft = realloc(input->draft, input->length + 1);
+            if (!draft) return SHELL_INPUT_NONE;
+            input->draft = draft;
             memcpy(input->draft, input->line, input->length + 1);
             input->draft_overflow = input->overflow;
             input->draft_cursor = input->cursor;
@@ -220,8 +254,10 @@ static inline enum shell_input_action shell_input_feed(struct shell_input *input
         return SHELL_INPUT_NONE;
     }
     if (ch < ' ') return SHELL_INPUT_NONE;
-    if (input->length == SHELL_LINE_MAX) {
-        input->overflow = 1;
+    if (input->overflow) return SHELL_INPUT_NONE;
+    if (!shell_input_reserve(input, input->length + 1)) {
+        input->overflow = input->length == SHELL_LINE_MAX
+            ? SHELL_LINE_TOO_LONG : SHELL_LINE_NO_MEMORY;
         return SHELL_INPUT_NONE;
     }
     int append = input->cursor == input->length;
@@ -237,8 +273,8 @@ struct shell_completion {
     size_t end;
     size_t token_end;
     int commands;
-    char prefix[SHELL_LINE_MAX + 1];
-    char directory[SHELL_LINE_MAX + 1];
+    char prefix[GENRT_NAME_MAX + 1];
+    char directory[GENRT_PATH_MAX + 1];
 };
 
 static inline int shell_token_delimiter(char ch) {
@@ -274,6 +310,7 @@ static inline int shell_input_completion(const struct shell_input *input,
     completion->end = input->cursor;
     while (completion->end < end && input->line[completion->end] != '/') completion->end++;
     size_t length = input->cursor - component;
+    if (length > GENRT_NAME_MAX || component - token > GENRT_PATH_MAX) return 0;
     memcpy(completion->prefix, input->line + component, length);
     completion->prefix[length] = '\0';
     length = component - token;
@@ -287,18 +324,18 @@ static inline int shell_input_completion(const struct shell_input *input,
 }
 
 struct shell_matches {
-    char common[SHELL_LINE_MAX + 1];
+    char common[GENRT_NAME_MAX + 1];
     size_t length;
     unsigned count; /* Saturates at two: only none/one/many is needed. */
     int directory; /* Kind of the unique match, ignored for multiple matches. */
 };
 
 /* Accumulate a matching name without storing a candidate array. Names must
- * fit a shell line; the directory caller also enforces executable path bounds. */
+ * fit a VFS component; the directory caller also enforces executable path bounds. */
 static inline int shell_match_add(struct shell_matches *matches, const char *prefix,
                                  const char *name) {
-    size_t length = strnlen(name, SHELL_LINE_MAX + 1);
-    if (length == 0 || length > SHELL_LINE_MAX
+    size_t length = strnlen(name, GENRT_NAME_MAX + 1);
+    if (length == 0 || length > GENRT_NAME_MAX
         || strncmp(name, prefix, strlen(prefix)) != 0) return 0;
     for (size_t i = 0; i < length; i++) {
         if (!shell_name_byte((unsigned char)name[i])) return 0;
@@ -323,16 +360,16 @@ static inline int shell_completion_add(struct shell_matches *matches,
                                        const struct shell_input *input,
                                        const struct shell_completion *completion,
                                        const char *name, int directory) {
-    size_t length = strnlen(name, SHELL_LINE_MAX + 1);
+    size_t length = strnlen(name, GENRT_NAME_MAX + 1);
     size_t suffix = completion->end - input->cursor;
     size_t prefix = input->cursor - completion->start;
-    if (length > SHELL_LINE_MAX || length < prefix + suffix
+    if (length > GENRT_NAME_MAX || length < prefix + suffix
         || (completion->end < completion->token_end && !directory)
         || memcmp(name + length - suffix, input->line + input->cursor, suffix) != 0) return 0;
     for (size_t i = 0; i < length; i++) {
         if (!shell_name_byte((unsigned char)name[i])) return 0;
     }
-    char before_suffix[SHELL_LINE_MAX + 1];
+    char before_suffix[GENRT_NAME_MAX + 1];
     memcpy(before_suffix, name, length - suffix);
     before_suffix[length - suffix] = '\0';
     /* An empty prefix before an existing suffix is still a valid match. */
@@ -363,6 +400,10 @@ static inline int shell_input_complete(struct shell_input *input,
     }
     size_t total = added + (delimiter != '\0');
     if (!total) return 0;
+    if (!shell_input_reserve(input, input->length + total)) {
+        input->overflow = SHELL_LINE_NO_MEMORY;
+        return 0;
+    }
     memmove(input->line + input->cursor + total, input->line + input->cursor,
             input->length - input->cursor + 1);
     memcpy(input->line + input->cursor, matches->common + prefix, added);

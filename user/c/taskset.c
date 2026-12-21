@@ -1,6 +1,7 @@
 #include <sched.h>
 #include <genrt/parse.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -8,10 +9,6 @@
 #define TASKSET_CPU_MAX 2147483647U
 #define TASKSET_FAILURE 1
 #define TASKSET_USAGE 2
-
-// Keep pathname scratch space out of the initial stack. A valid exec argument
-// vector may already occupy nearly all of that fixed 64 KiB mapping.
-static char program_path[GENRT_PATH_MAX + 1];
 
 int main(int argc, char **argv) {
     if (argc < 3 || argv[2][0] == '\0') {
@@ -25,23 +22,32 @@ int main(int argc, char **argv) {
         return TASKSET_USAGE;
     }
 
+    char *program_path = NULL;
     const char *path = argv[2];
     if (strchr(path, '/') == NULL) {
-        int length = snprintf(program_path, sizeof(program_path), "%s%s",
-                              TASKSET_PATH_PREFIX, path);
-        if (length < 0 || (size_t)length >= sizeof(program_path)) {
+        size_t length = sizeof(TASKSET_PATH_PREFIX) + strlen(path);
+        if (length > GENRT_PATH_MAX + 1) {
             dprintf(STDERR_FILENO, "%s", "taskset: program path too long\n");
             return TASKSET_USAGE;
         }
+        program_path = malloc(length);
+        if (!program_path) {
+            dprintf(STDERR_FILENO, "%s", "taskset: out of memory\n");
+            return TASKSET_FAILURE;
+        }
+        memcpy(program_path, TASKSET_PATH_PREFIX, sizeof(TASKSET_PATH_PREFIX) - 1);
+        memcpy(program_path + sizeof(TASKSET_PATH_PREFIX) - 1, path, strlen(path) + 1);
         path = program_path;
     }
 
     if (sched_setforkaffinity((int)cpu) != 0) {
+        free(program_path);
         dprintf(STDERR_FILENO, "%s", "taskset: unavailable cpu\n");
         return TASKSET_FAILURE;
     }
 
     pid_t child = fork();
+    if (child != 0) free(program_path);
     if (child < 0) {
         dprintf(STDERR_FILENO, "%s", "taskset: fork failed\n");
         return TASKSET_FAILURE;

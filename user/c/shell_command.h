@@ -3,11 +3,9 @@
 #include <string.h>
 #include "shell_input.h"
 
-#define SHELL_ARG_MAX 16
-
 struct shell_command {
-    char words[SHELL_LINE_MAX + 1];
-    char *argv[SHELL_ARG_MAX + 1];
+    char **argv;
+    size_t capacity;
     const char *output;
     int append;
     int argc;
@@ -15,46 +13,53 @@ struct shell_command {
 
 enum shell_parse_result {
     SHELL_PARSE_OK,
-    SHELL_PARSE_TOO_MANY_ARGS,
+    SHELL_PARSE_NO_MEMORY,
     SHELL_PARSE_SYNTAX,
 };
 
-/* One stdout destination, with optional adjacent > or >>. The original line
- * stays intact for history. Unsupported shell operators are rejected before
- * fork/open, so an invalid command cannot truncate a destination. */
-static enum shell_parse_result shell_parse(const char *line, struct shell_command *command) {
-    *command = (struct shell_command){0};
-    const char *source = line;
-    char *out = command->words;
+/* History already owns its copy. Tokenize the line in place and reuse the
+ * pointer table across commands. Reject errors before opening a redirect. */
+static enum shell_parse_result shell_parse(char *source, struct shell_command *command) {
+    command->argc = 0;
+    command->output = NULL;
+    command->append = 0;
     int destination = 0;
     while (*source) {
         while (*source == ' ' || *source == '\t') source++;
         if (!*source) break;
-        if (*source == '>') {
-            if (destination || command->output || !command->argc) return SHELL_PARSE_SYNTAX;
-            source++;
-            if (*source == '>') { command->append = 1; source++; }
-            destination = 1;
-            continue;
+        if (*source != '>') {
+            char *word = source;
+            int digits = 1;
+            while (*source && *source != ' ' && *source != '\t' && *source != '>') {
+                if (strchr("<|&;\"'\\", *source)) return SHELL_PARSE_SYNTAX;
+                if (*source < '0' || *source > '9') digits = 0;
+                source++;
+            }
+            if (digits && *source == '>') return SHELL_PARSE_SYNTAX; // No fd redirects.
+            if (destination) {
+                command->output = word;
+                destination = 0;
+            } else {
+                if ((size_t)command->argc + 1 >= command->capacity) {
+                    size_t capacity = command->capacity ? command->capacity * 2 : 8;
+                    char **argv = realloc(command->argv, capacity * sizeof(*argv));
+                    if (!argv) return SHELL_PARSE_NO_MEMORY;
+                    command->argv = argv;
+                    command->capacity = capacity;
+                }
+                command->argv[command->argc++] = word;
+                command->argv[command->argc] = NULL;
+            }
+            if (!*source) break;
+            if (*source != '>') {
+                *source++ = '\0';
+                continue;
+            }
         }
-        char *word = out;
-        int digits = 1;
-        while (*source && *source != ' ' && *source != '\t' && *source != '>') {
-            if (strchr("<|&;\"'\\", *source)) return SHELL_PARSE_SYNTAX;
-            if (*source < '0' || *source > '9') digits = 0;
-            if ((size_t)(out - command->words) >= SHELL_LINE_MAX) return SHELL_PARSE_SYNTAX;
-            *out++ = *source++;
-        }
-        if (digits && *source == '>') return SHELL_PARSE_SYNTAX; // No fd redirects.
-        if ((size_t)(out - command->words) > SHELL_LINE_MAX) return SHELL_PARSE_SYNTAX;
-        *out++ = '\0';
-        if (destination) {
-            command->output = word;
-            destination = 0;
-        } else {
-            if (command->argc == SHELL_ARG_MAX) return SHELL_PARSE_TOO_MANY_ARGS;
-            command->argv[command->argc++] = word;
-        }
+        if (destination || command->output || !command->argc) return SHELL_PARSE_SYNTAX;
+        *source++ = '\0';
+        if (*source == '>') { command->append = 1; source++; }
+        destination = 1;
     }
     return destination ? SHELL_PARSE_SYNTAX : SHELL_PARSE_OK;
 }

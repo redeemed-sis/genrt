@@ -9,7 +9,8 @@ static uint64_t times[32];
 static size_t time_count;
 static size_t observed;
 static size_t slept;
-static uint64_t deadlines[MAX_STEPS];
+#define TEST_STEPS 10001U
+static uint64_t deadlines[TEST_STEPS];
 static size_t expected_observations;
 static size_t expected_sleeps;
 static size_t clock_fail_at;
@@ -57,7 +58,7 @@ static void reset(void) {
     stderr_error = adapter_error = early_output = 0;
     captured[0] = 0;
     captured_error[0] = 0;
-    profiler_available = profiler_state = profiler_error = profile_active = 0;
+    profiler_available = profiler_state = profiler_error = 0;
     memset(&export_header, 0, sizeof(export_header));
     memset(export_records, 0, sizeof(export_records));
     profile_read_limit = SIZE_MAX;
@@ -155,7 +156,7 @@ int clock_gettime(clockid_t clock, struct timespec *out) {
 long genrt_syscall4(long number, long clock, long flags, long request, long remaining) {
     size_t index = slept++;
     if (number != SYS_CLOCK_NANOSLEEP || clock != CLOCK_MONOTONIC
-        || flags != TIMER_ABSTIME || remaining != 0 || index >= MAX_STEPS
+        || flags != TIMER_ABSTIME || remaining != 0 || index >= TEST_STEPS
         || !rtbench_to_ns((const struct timespec *)request, &deadlines[index])) {
         adapter_error = 1;
         return -GENRT_EINVAL;
@@ -236,7 +237,7 @@ static int exact_samples(void) {
     script(boundary, 5, 2);
     CHECK(run_verbose("10", "2", "0") == 0);
     CHECK(deadlines[0] == 1000000005 && deadlines[1] == 1000000015);
-    CHECK(!adapter_error && !early_output && samples[1].latency == 1 && samples[1].tet == 1);
+    CHECK(!adapter_error && !early_output && contains("STEP 1 release_latency_ns=1 tet_ns=1 "));
 
     reset();
     const uint64_t origin[] = {0, 0, 4, 13, 18, 25, 37, 39, 44};
@@ -256,16 +257,15 @@ static int exact_samples(void) {
 
 static int capacity(void) {
     reset();
-    expected_observations = 2 * MAX_STEPS + 1;
-    expected_sleeps = MAX_STEPS;
-    CHECK(sizeof(samples) == 240000);
-    CHECK(run_verbose("1000", "10000", "1") == 0);
+    expected_observations = 2 * TEST_STEPS + 1;
+    expected_sleeps = TEST_STEPS;
+    CHECK(run_verbose("1000", "10001", "1") == 0);
     CHECK(stdout_calls <= captured_size / 4096 + 3);
-    CHECK(observed == expected_observations && slept == MAX_STEPS);
+    CHECK(observed == expected_observations && slept == TEST_STEPS);
     CHECK(!adapter_error && !early_output && stderr_size == 0);
     size_t offset = 0;
     char row[128];
-    for (uint32_t index = 0; index < MAX_STEPS; index++) {
+    for (uint32_t index = 0; index < TEST_STEPS; index++) {
         CHECK(deadlines[index] == 1000 + (uint64_t)(index + 1) * 1000);
         int count = snprintf(row, sizeof(row), "STEP %u release_latency_ns=10 tet_ns=10 overrun_ns=0\n", index);
         CHECK(count > 0 && (size_t)count < sizeof(row));
@@ -273,8 +273,8 @@ static int capacity(void) {
         offset += (size_t)count;
     }
     CHECK(strcmp(captured + offset,
-        "SUMMARY steps=10000 period_ns=1000 operations=1 release_latency_avg_ns=10 release_latency_max_ns=10 "
-        "tet_avg_ns=10 tet_max_ns=10 overrun_avg_ns=0 overrun_max_ns=0 overruns=0 result=10000\n") == 0);
+        "SUMMARY steps=10001 period_ns=1000 operations=1 release_latency_avg_ns=10 release_latency_max_ns=10 "
+        "tet_avg_ns=10 tet_max_ns=10 overrun_avg_ns=0 overrun_max_ns=0 overruns=0 result=10001\n") == 0);
     return 0;
 }
 
@@ -317,7 +317,7 @@ static int verbosity(void) {
 
 static int cli(void) {
     const char *bad_periods[] = {"", "0", "-1", "+1", " 1", "1 ", "1x", "0x10", "1.5", "18446744073709551616"};
-    const char *bad_steps[] = {"", "0", "10001", "4294967296", "-1", "1x"};
+    const char *bad_steps[] = {"", "0", "4294967296", "-1", "1x"};
     const char *bad_ops[] = {"", "4294967296", "-1", "+1", " 1", "1x"};
     for (size_t index = 0; index < sizeof(bad_periods) / sizeof(*bad_periods); index++) {
         reset();
@@ -472,7 +472,7 @@ static int profiling(void) {
     profile_read_limit = 3;
     expected_observations = 5; expected_sleeps = 2;
     CHECK(rtbench_main(5, argv) == 0);
-    CHECK(export_header.capacity == 2 && profile_return_count == 2);
+    CHECK(export_header.capacity == 2 && export_header.recorded == 2);
     CHECK(!early_output && !profiler_error && profiler_state == 0);
     CHECK(contains("Sleep profile: CPU0, full, counter=1000000000 Hz\n"));
     CHECK(contains("Cycles: recorded=2 complete=2 incomplete=0 lost=0 early=2\n"));
@@ -484,7 +484,7 @@ static int profiling(void) {
     expected_observations = 7; expected_sleeps = 3;
     char *focused[] = {"rtbench", "-F5:8", "-p1000", "-n3", "-o0", NULL};
     CHECK(rtbench_main(5, focused) == 0);
-    CHECK(export_header.capacity == 3 && profile_return_count == 3);
+    CHECK(export_header.capacity == 3 && export_header.recorded == 3);
     CHECK(!early_output && !profiler_error && profiler_state == 0);
     CHECK(contains("Sleep profile: CPU0, focused,"));
     CHECK(!contains("irq-entry -> scheduler-acquired"));
@@ -496,17 +496,21 @@ static int profiling(void) {
     CHECK(rtbench_main(6, verbose) == 0);
     CHECK(contains("STEP 0 ") && contains("STEP 1 ") && contains("Sleep profile:"));
     CHECK(!early_output && !profiler_error && profiler_state == 0);
-    /* The largest step count is also a valid profile capacity in both modes.
+    /* The kernel profile storage budget bounds both modes.
      * Fail the first clock read to avoid emitting the maximum-size export. */
     char *modes[] = {"-P", "-F5:8"};
     for (size_t index = 0; index < sizeof(modes) / sizeof(*modes); index++) {
         reset();
         profiler_available = 1;
         clock_fail_at = 0;
-        char *maximum[] = {"rtbench", "-p1000", "-n10000", "-o0", modes[index], NULL};
+        char count[16];
+        char *maximum[] = {"rtbench", "-p1000", count, "-o0", modes[index], NULL};
+        snprintf(count, sizeof(count), "-n%u", GENRT_PROFILE_MAX_RECORDS + 1);
+        CHECK(rtbench_main(5, maximum) == 2 && !observed && !profiler_state);
+        snprintf(count, sizeof(count), "-n%u", GENRT_PROFILE_MAX_RECORDS);
         CHECK(rtbench_main(5, maximum) == 1 && observed == 1);
-        CHECK(export_header.capacity == MAX_STEPS && profiler_state == 0);
-        CHECK(!profiler_error && profile_return_count == 0);
+        CHECK(export_header.capacity == GENRT_PROFILE_MAX_RECORDS && profiler_state == 0);
+        CHECK(!profiler_error && export_header.recorded == 0);
     }
     reset();
     CHECK(!profile_pair("2:2", &export_header.start_phase, &export_header.end_phase));
@@ -515,6 +519,10 @@ static int profiling(void) {
     CHECK(profile_pair("5:8", &export_header.start_phase, &export_header.end_phase));
     return 0;
 }
+
+static struct rtbench_sample samples[4];
+static struct rtbench_return_sample profile_returns[4];
+static uint32_t profile_return_count;
 
 /* One idle wake, one delayed generic wake, and one already-past deadline.
  * Generic IRQ completion precedes selection; final sleep has no next STEP. */
@@ -561,7 +569,7 @@ static struct profile_config report_fixture(uint32_t mode, uint32_t start, uint3
 static int profile_reports(void) {
     struct profile_config c = report_fixture(PROFILE_FULL, 0, 13);
     write_limit = profile_read_limit = 3;
-    CHECK(profile_report(1000, 1000, 4, &c));
+    CHECK(profile_report(1000, 1000, 4, &c, samples, profile_returns, profile_return_count));
     CHECK(contains("recorded=3 complete=3 incomplete=0 lost=0 early=1\n"));
     CHECK(contains("Wake path: idle (1 cycles)"));
     CHECK(contains("Wake path: generic (1 cycles)"));
@@ -572,18 +580,18 @@ static int profile_reports(void) {
     CHECK(!contains("PROFILE_") && !early_output && !profiler_error);
 
     c = report_fixture(PROFILE_FOCUSED, 9, 11);
-    CHECK(profile_report(1000, 1000, 4, &c));
+    CHECK(profile_report(1000, 1000, 4, &c, samples, profile_returns, profile_return_count));
     CHECK(contains("wake-selected -> timer-rearmed | 1 | -60 | -60\n"));
     CHECK(!contains("svc-entry -> validated"));
     c = report_fixture(PROFILE_FOCUSED, 5, 8);
-    CHECK(profile_report(1000, 1000, 4, &c));
+    CHECK(profile_report(1000, 1000, 4, &c, samples, profile_returns, profile_return_count));
     CHECK(contains("irq-entry -> scheduler-acquired | 1 | 30 | 30\n"));
 
     c = report_fixture(PROFILE_FULL, 0, 13);
     export_records[0].phase_present &= ~(UINT64_C(1) << PROFILE_TIMER_PUBLISHED);
     export_records[0].counters[PROFILE_TIMER_PUBLISHED] = 0;
     export_header.incomplete = 1;
-    CHECK(profile_report(1000, 1000, 4, &c));
+    CHECK(profile_report(1000, 1000, 4, &c, samples, profile_returns, profile_return_count));
     CHECK(contains("complete=2 incomplete=1"));
     CHECK(!contains("validated -> timer-published | 1 | 0 | 0"));
 
@@ -603,11 +611,11 @@ static int profile_reports(void) {
         case 10: export_records[2].phase_present |= UINT64_C(1) << PROFILE_IRQ_ENTRY; break;
         case 11: export_header.recorded = 5; break;
         }
-        CHECK(!profile_report(1000, 1000, 4, &c) && captured_size == 0);
+        CHECK(!profile_report(1000, 1000, 4, &c, samples, profile_returns, profile_return_count) && captured_size == 0);
     }
     c = report_fixture(PROFILE_FULL, 0, 13);
     stdout_fail_after = 0;
-    CHECK(!profile_report(1000, 1000, 4, &c));
+    CHECK(!profile_report(1000, 1000, 4, &c, samples, profile_returns, profile_return_count));
 
     uint64_t ns, ticks;
     CHECK(profile_ticks_ns(1, 19200000, &ns) && ns == 52);
@@ -632,7 +640,7 @@ static int profile_reports(void) {
 
 static int profile_report_groups(void) {
     struct profile_config c = report_fixture(PROFILE_FULL, 0, 13);
-    CHECK(profile_report(1000, 1000, 4, &c));
+    CHECK(profile_report(1000, 1000, 4, &c, samples, profile_returns, profile_return_count));
     const char *idle = find_text(captured, "Wake path: idle");
     const char *generic = find_text(captured, "Wake path: generic");
     const char *early = find_text(captured, "Wake path: early return");
@@ -668,7 +676,7 @@ static int profile_report_groups(void) {
     CHECK(contains("IRQ completion and resume selection are separate branches"));
 
     c = report_fixture(PROFILE_FOCUSED, 9, 11);
-    CHECK(profile_report(1000, 1000, 4, &c));
+    CHECK(profile_report(1000, 1000, 4, &c, samples, profile_returns, profile_return_count));
     CHECK(contains("1. Selected phase pair\n"));
     CHECK(contains("2. Return to EL0 / next STEP\n"));
     CHECK(contains("3. Totals and deadline references"));

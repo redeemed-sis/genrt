@@ -11,14 +11,14 @@ static jmp_buf child_exit;
 static int fork_result, open_result, dup_result, forks, opens, duplicates, closes, executions, waits;
 static int exit_code, opened_flags, closed_fd, source_fd, target_fd, error_fd;
 static int exec_result;
-static char opened_path[PATH_MAX], executed_path[128], argument[128];
+static char opened_path[PATH_MAX], executed_path[PATH_MAX + 1], argument[128];
 static char output[32768];
 static size_t output_length;
 
 /* One record per getdents call forces streaming. The fixture stays bounded,
  * while allowing enough entries to catch a candidate-table truncation. */
 static struct {
-    char name[SHELL_LINE_MAX + 2];
+    char name[GENRT_NAME_MAX + 2];
     unsigned char kind;
     int image;
 } entries[128];
@@ -207,6 +207,23 @@ static int commands(void) {
         CHECK(forks == 0 && opens == 0 && executions == 0 && error_fd == STDERR_FILENO);
     }
     reset();
+    // Argument size is decided by exec, not by the command parser.
+    char large[62000];
+    memset(large, 'x', sizeof(large));
+    memcpy(large, "echo ", 5);
+    large[sizeof(large) - 1] = '\0';
+    exec_result = -GENRT_E2BIG;
+    command(large);
+    CHECK(executions == 1 && exit_code == 127 && error_fd == STDERR_FILENO);
+    reset();
+    char explicit_path[200];
+    memset(explicit_path, 'a', sizeof(explicit_path));
+    explicit_path[0] = '/';
+    memcpy(explicit_path + 195, " arg", 5);
+    command(explicit_path);
+    explicit_path[195] = '\0';
+    CHECK(executions == 1 && !strcmp(executed_path, explicit_path));
+    reset();
     fork_result = -12;
     command("echo child >file");
     CHECK(forks == 1 && opens == 0 && waits == 0);
@@ -227,7 +244,8 @@ static void add_entry(const char *name, unsigned char kind, int image) {
 }
 
 static void edit_line(const char *text, size_t cursor) {
-    input = (struct shell_input){0};
+    shell_input_reset(&input);
+    if (!shell_input_reserve(&input, strlen(text))) __builtin_trap();
     input.length = strlen(text);
     memcpy(input.line, text, input.length + 1);
     input.cursor = cursor;
@@ -288,7 +306,7 @@ static int paths(void) {
     CHECK(opens == closes && !fd_violation);
 
     fixture(".");
-    char oversized[SHELL_LINE_MAX + 2];
+    char oversized[GENRT_NAME_MAX + 2];
     memset(oversized, 'x', sizeof(oversized) - 1);
     oversized[sizeof(oversized) - 1] = '\0';
     add_entry(oversized, DT_REG, 0);
@@ -518,6 +536,18 @@ static int rendering(void) {
         CHECK(terminal.cursor + terminal.pending_wrap == terminal.saved + 2 + input.cursor);
         CHECK(memcmp(terminal.cells + terminal.saved + 2, input.line, input.length) == 0);
         CHECK(!fd_violation && opens == closes);
+
+        char pages[2200];
+        memset(pages, 'x', sizeof(pages));
+        pages[sizeof(pages) - 1] = '\0';
+        edit_line(pages, strlen(pages));
+        show_prompt();
+        CHECK(render(&terminal) == 0 && view_start > 0);
+        CHECK(terminal.cursor + terminal.pending_wrap == terminal.saved + 2 + input.length - view_start);
+        input.cursor = 1;
+        redraw_input();
+        CHECK(render(&terminal) == 0 && view_start == 0);
+        CHECK(terminal.cursor == terminal.saved + 3 && !strcmp(input.line, pages));
       }
     }
     return 0;
@@ -525,11 +555,13 @@ static int rendering(void) {
 
 #undef dprintf
 int main(void) {
+    CHECK(shell_init());
     int line = commands();
     if (!line) line = paths();
     if (!line) line = command_completion();
     if (!line) line = scan_errors();
     if (!line) line = rendering();
+    shell_destroy();
     if (line) dprintf(STDERR_FILENO, "shell failed at line %d\n", line);
     return line != 0;
 }

@@ -4,7 +4,6 @@
 #include <stdint.h>
 #include <time.h>
 
-#define MAX_STEPS 10000U
 #define RTBENCH_NS_PER_SEC 1000000000ULL
 
 struct rtbench_sample {
