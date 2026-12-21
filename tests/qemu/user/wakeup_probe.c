@@ -8,7 +8,7 @@ int main(void) {
     const struct timespec duration = {.tv_sec = 0, .tv_nsec = 1000000};
     for (unsigned i = 0; i < 32; i++) {
         struct timespec before, after;
-        if (clock_gettime(CLOCK_MONOTONIC, &before) != 0
+        if (genrt_syscall2(SYS_CLOCK_GETTIME, CLOCK_MONOTONIC, (long)&before) != 0
             || nanosleep(&duration, 0) != 0
             || clock_gettime(CLOCK_MONOTONIC, &after) != 0
             || after.tv_sec < before.tv_sec

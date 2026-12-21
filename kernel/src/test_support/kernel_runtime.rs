@@ -321,6 +321,10 @@ fn coordinator(_arg: ThreadArg) -> usize {
 /// each timer wake must select directly from idle and all frame resources must
 /// return before the next process reuses storage.
 fn user_root_idle_retention() -> super::scenario::ScenarioResult {
+    unsafe extern "C" {
+        fn arch_user_transfers_for_test(save: bool) -> usize;
+        fn arch_user_irqs_for_test() -> usize;
+    }
     if memory::vm::current_user_address_space().is_some() {
         return Err("KERNEL_USERCOPY_ELIGIBLE");
     }
@@ -332,7 +336,19 @@ fn user_root_idle_retention() -> super::scenario::ScenarioResult {
         let irq = LocalIrqGuard::save_and_disable();
         let before = memory::vm::user_root_writes_for_test();
         let wakes_before = sched::direct_timed_wakes_for_test();
+        // SAFETY: single-CPU test hooks only read cumulative atomic counters.
+        let counts = || unsafe {
+            (
+                arch_user_transfers_for_test(true),
+                arch_user_transfers_for_test(false),
+                arch_user_irqs_for_test(),
+            )
+        };
+        let (saves, restores, irqs) = counts();
         let pid = crate::process::spawn_first_user_process().map_err(|_| "SPAWN")?;
+        // With IRQs masked until the join hands off, the sole user thread
+        // receives a real SGI with no runnable peer and no switch.
+        crate::cpu::notify_scheduler(crate::cpu::current_id().map_err(|_| "CPU")?);
         if crate::process::process_join(pid) != Ok(crate::process::ProcessExitStatus::Exited(0)) {
             return Err("USER_PROBE");
         }
@@ -341,6 +357,15 @@ fn user_root_idle_retention() -> super::scenario::ScenarioResult {
         }
         if sched::direct_timed_wakes_for_test() - wakes_before != 32 {
             return Err("IDLE_WAKE_NOT_DIRECT");
+        }
+        let (after_saves, after_restores, after_irqs) = counts();
+        if after_irqs == irqs {
+            return Err("NO_USER_IRQ");
+        }
+        // Initial restore + 32 sleep/wake pairs. Neither the SGI, raw clock
+        // SVCs, kernel/idle endpoints nor terminal exit transfer a bank.
+        if after_saves - saves != 32 || after_restores - restores != 33 {
+            return Err("USER_REGISTER_TRANSFERS");
         }
         drop(irq);
         if memory::vm::current_user_address_space().is_some() {

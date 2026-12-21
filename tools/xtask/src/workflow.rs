@@ -549,7 +549,7 @@ pub(crate) fn build_aarch64_with_disk(
     let link_status = Command::new("ld.lld")
         .args(["-T", "arch/aarch64/link/kernel.ld", "-e", "_start", "-o"])
         .arg(&final_elf)
-        .args(["--whole-archive"])
+        .args(["--gc-sections", "--whole-archive"])
         .arg(&staticlib)
         .args(["--no-whole-archive"])
         .status()
@@ -559,7 +559,7 @@ pub(crate) fn build_aarch64_with_disk(
         bail!("ld.lld failed to produce final AArch64 ELF")
     }
 
-    verify_aarch64_boot_text_autonomy(&final_elf)?;
+    verify_aarch64_kernel(&final_elf)?;
     println!("built {}", final_elf.display());
     Ok(artifacts)
 }
@@ -1372,7 +1372,7 @@ fn aarch64_user_compile_args(profile: Profile) -> [&'static str; 16] {
         "-fno-pic",
         "-fno-unwind-tables",
         "-fno-asynchronous-unwind-tables",
-        "-mgeneral-regs-only",
+        "-march=armv8-a+simd",
         "-nostdlib",
         "-I",
         AARCH64_USER_INCLUDE_DIR,
@@ -1549,7 +1549,7 @@ fn locate_staticlib(artifacts: &Aarch64Artifacts) -> Result<PathBuf> {
     bail!("unable to locate libgenrt_arch_aarch64.a after cargo build")
 }
 
-/// Check that pre-MMU boot instructions stay inside their low-linked world.
+/// Check pre-MMU boot autonomy and the kernel's FP/AdvSIMD boundary.
 ///
 /// # Arguments
 ///
@@ -1562,9 +1562,63 @@ fn locate_staticlib(artifacts: &Aarch64Artifacts) -> Result<PathBuf> {
 ///
 /// # Errors
 ///
-/// Returns an error on tool/ELF inspection failures or boot relocations,
-/// runtime helpers, high-VA operands, or direct branches outside boot sections.
-pub(crate) fn verify_aarch64_boot_text_autonomy(elf: &Path) -> Result<()> {
+/// Returns an error on inspection failure, FP register use outside the two
+/// transfer routines, missing transfers, or a forbidden boot dependency.
+pub(crate) fn verify_aarch64_kernel(elf: &Path) -> Result<()> {
+    verify_aarch64_boot_text_autonomy(elf)?;
+    let disassembly = command_stdout(
+        Command::new("llvm-objdump")
+            .args(["-d", "--no-show-raw-insn"])
+            .arg(elf),
+        "failed to disassemble AArch64 kernel",
+    )?;
+    verify_kernel_fp_registers(&disassembly)
+}
+
+fn verify_kernel_fp_registers(disassembly: &str) -> Result<()> {
+    let mut symbol = "";
+    let mut save = false;
+    let mut restore = false;
+    for line in disassembly.lines() {
+        if let Some(label) = line.strip_suffix(">:") {
+            symbol = label.split_once('<').map_or("", |(_, name)| name);
+            continue;
+        }
+        let Some((_, instruction)) = line.split_once(':') else {
+            continue;
+        };
+        // Literal pools still include raw bytes (e.g. b0) even with
+        // --no-show-raw-insn. A directive is not a register access.
+        if instruction.contains("\t.") {
+            continue;
+        }
+        // Ignore branch target symbols and comments. Scalar aliases of Vn
+        // count even on integer-looking loads, stores and moves.
+        let operands = instruction.split(['<', '/']).next().unwrap_or_default();
+        let uses_fp = operands
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| {
+                word.eq_ignore_ascii_case("fpcr")
+                    || word.eq_ignore_ascii_case("fpsr")
+                    || word
+                        .strip_prefix(['b', 'h', 's', 'd', 'q', 'v'])
+                        .is_some_and(|n| n.parse::<u8>().is_ok_and(|reg| reg < 32))
+            });
+        if uses_fp {
+            match symbol {
+                "arch_user_registers_save" => save = true,
+                "arch_user_registers_restore" => restore = true,
+                _ => bail!("unexpected kernel FP/AdvSIMD in {symbol}: {line}"),
+            }
+        }
+    }
+    if !save || !restore {
+        bail!("missing kernel FP/AdvSIMD register transfers")
+    }
+    Ok(())
+}
+
+fn verify_aarch64_boot_text_autonomy(elf: &Path) -> Result<()> {
     let sections = read_elf_sections(elf)?;
     let allowed_ranges = [".boot.text", ".boot.rodata", ".boot.bss", ".boot_stack"]
         .into_iter()
@@ -1826,6 +1880,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn kernel_fp_registers_are_confined_to_transfers() {
+        let allowed = "10 <arch_user_registers_save>:\n10: stp q0, q1, [x0]\n\
+                       20 <arch_user_registers_restore>:\n20: msr FPCR, x1\n\
+                       30 <irq_entry>:\n30: bl 0x40 <v1>\n\
+                       34: 00 b0 0b 40  \t.word\t0x400bb000\n";
+        verify_kernel_fp_registers(allowed).unwrap();
+        for op in [
+            "str q31, [x0]",
+            "fmov d8, x0",
+            "mrs x0, FPSR",
+            "add v2.4s, v3.4s, v4.4s",
+        ] {
+            assert!(verify_kernel_fp_registers(&format!("{allowed}34: {op}")).is_err());
+        }
+        assert!(verify_kernel_fp_registers("").is_err());
+    }
+
+    #[test]
     fn userspace_optimization_follows_profile_without_changing_abi_flags() {
         let debug = aarch64_user_compile_args(Profile::Debug);
         let release = aarch64_user_compile_args(Profile::Release);
@@ -1839,10 +1911,11 @@ mod tests {
         for flag in [
             "-ffreestanding",
             "-fno-builtin",
-            "-mgeneral-regs-only",
+            "-march=armv8-a+simd",
             "-nostdlib",
         ] {
             assert!(release.contains(&flag));
         }
+        assert!(!release.contains(&"-mgeneral-regs-only"));
     }
 }

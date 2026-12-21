@@ -318,7 +318,7 @@ trap_lower_el_aarch32_serror:
 .type arch_enter_saved_context, %function
 arch_enter_saved_context:
     mov sp, x0
-    // Inline SavedContext has only 280 bytes and is not a live exception stack.
+    // Only the 280-byte frame prefix is a TrapFrame, not a live exception stack.
     // Never call Rust using it as a stack or read exception padding from it.
     .if GENRT_WAKE_PROFILE
     b trap_restore_frame

@@ -18,8 +18,19 @@ pub extern "C" fn irq_entry(frame: *mut TrapFrame) {
     interrupts::dispatch(&mut active);
 }
 
+#[cfg(feature = "qemu-test-kernel-runtime")]
+static USER_IRQS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(feature = "qemu-test-kernel-runtime")]
+#[unsafe(no_mangle)]
+extern "C" fn arch_user_irqs_for_test() -> usize {
+    USER_IRQS.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn lower_el_irq_entry(frame: *mut TrapFrame) {
+    #[cfg(feature = "qemu-test-kernel-runtime")]
+    USER_IRQS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     // Lower-EL IRQ frames have the same GPR/ELR/SPSR shape as current-EL
     // frames, but `TrapFrame.sp` contains the saved user `SP_EL0` and
     // `TrapFrame.kernel_sp` contains the EL1 stack to reinstall on return.
@@ -121,7 +132,7 @@ pub extern "C" fn lower_el_sync_entry(vector: u64, frame: *mut TrapFrame) {
 fn live_profile_entry(frame: *const TrapFrame) -> u64 {
     // SAFETY: called only by live IRQ/lower-EL SVC entry before frame handoff.
     // Assembly allocated 288 bytes and initialized the +280 padding probe;
-    // saved 280-byte contexts and first-entry frames never reach this helper.
+    // saved contexts use +280 for the owner tag and never reach this helper.
     unsafe { frame.cast::<u8>().add(280).cast::<u64>().read() }
 }
 

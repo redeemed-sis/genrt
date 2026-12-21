@@ -1,9 +1,9 @@
 use core::{ffi::c_void, marker::PhantomData, ptr::NonNull};
 
 const SAVED_CONTEXT_PAYLOAD_BYTES: usize = 280;
-const SAVED_CONTEXT_PADDING_BYTES: usize = 8;
-const SAVED_CONTEXT_STORAGE_BYTES: usize =
-    SAVED_CONTEXT_PAYLOAD_BYTES + SAVED_CONTEXT_PADDING_BYTES;
+// The persistent context includes architecture-owned state not present in
+// the exception stack frame. The adapter checks both sizes independently.
+const SAVED_CONTEXT_STORAGE_BYTES: usize = 816;
 const SAVED_CONTEXT_STORAGE_ALIGN: usize = 16;
 
 unsafe extern "C" {
@@ -136,20 +136,19 @@ impl<'a> ActiveContext<'a> {
 /// operations are bounded and allocation-free.
 #[repr(C, align(16))]
 pub struct SavedContext {
-    payload: [u8; SAVED_CONTEXT_PAYLOAD_BYTES],
-    alignment_tail: [u8; SAVED_CONTEXT_PADDING_BYTES],
+    storage: [u8; SAVED_CONTEXT_STORAGE_BYTES],
 }
 
 impl SavedContext {
-    /// Number of architecture payload bytes available at offset zero.
+    /// Number of live frame bytes available at offset zero.
     ///
     /// # Returns
     ///
-    /// This associated constant is the exact payload size that an architecture
-    /// adapter must match with its saved frame.
+    /// This is the size of the shared frame prefix, not any additional
+    /// persistent register state held by the architecture adapter.
     pub const PAYLOAD_BYTES: usize = SAVED_CONTEXT_PAYLOAD_BYTES;
 
-    /// Total inline storage footprint, including explicit alignment tail bytes.
+    /// Total inline storage footprint, including the user register extension.
     ///
     /// # Returns
     ///
@@ -222,7 +221,8 @@ impl SavedContext {
         saved
     }
 
-    /// Derive a fork child's saved userspace context from the live parent.
+    /// Derive a fork child's saved userspace context from the live parent,
+    /// including CPU-local user registers, before publishing the child.
     ///
     /// # Arguments
     ///
@@ -243,7 +243,7 @@ impl SavedContext {
         saved
     }
 
-    /// Save one live exception context into this scheduler-owned context.
+    /// Save the live frame and any user register bank on a committed switch.
     ///
     /// # Arguments
     ///
@@ -259,7 +259,7 @@ impl SavedContext {
         unsafe { arch_saved_context_save(self, active.frame.as_ptr()) }
     }
 
-    /// Restore this scheduler-owned context into a live exception context.
+    /// Install the selected frame and any user register bank before return.
     ///
     /// # Arguments
     ///
@@ -289,8 +289,7 @@ impl SavedContext {
 
     const fn zeroed() -> Self {
         Self {
-            payload: [0; SAVED_CONTEXT_PAYLOAD_BYTES],
-            alignment_tail: [0; SAVED_CONTEXT_PADDING_BYTES],
+            storage: [0; SAVED_CONTEXT_STORAGE_BYTES],
         }
     }
 }
@@ -298,7 +297,7 @@ impl SavedContext {
 const _: () = {
     assert!(core::mem::size_of::<SavedContext>() == SAVED_CONTEXT_STORAGE_BYTES);
     assert!(core::mem::align_of::<SavedContext>() == SAVED_CONTEXT_STORAGE_ALIGN);
-    assert!(core::mem::offset_of!(SavedContext, payload) == 0);
+    assert!(core::mem::offset_of!(SavedContext, storage) == 0);
 };
 
 /// Architecture-neutral decoded userspace syscall request.

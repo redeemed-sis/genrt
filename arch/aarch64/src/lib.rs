@@ -14,6 +14,7 @@ mod console;
 mod context;
 mod esr;
 mod exception;
+mod fpsimd;
 mod interrupts;
 mod mmio;
 mod mmu;
@@ -153,8 +154,8 @@ pub extern "C" fn rust_entry(boot_mmu_params_pa: usize, bootstrap_slot: usize) -
     let bootinfo = unsafe {
         platform::bootstrap::init_early(platform_info, dtb_pa, dtb, arch_current_cpu_hardware_id())
     };
-    if !init_current_cpu_interrupt_state() {
-        panic!("arch: failed to initialize CPU0 interrupt state");
+    if !init_current_cpu() {
+        panic!("arch: failed to initialize CPU0 FP/AdvSIMD or interrupt state");
     }
     kernel::kernel_main(bootinfo)
 }
@@ -169,7 +170,7 @@ pub extern "C" fn rust_entry(boot_mmu_params_pa: usize, bootstrap_slot: usize) -
 ///
 /// # Returns
 ///
-/// This function never returns. It completes CPU-local vector, interrupt, and
+/// This function never returns. It completes CPU-local FP, vector, interrupt and
 /// timer setup before delegating registration, scheduler initialization, and
 /// first saved-context entry to one generic kernel entry point.
 ///
@@ -192,19 +193,19 @@ pub extern "C" fn secondary_rust_entry(_boot_mmu_params_pa: usize, bootstrap_slo
         install_vectors();
         clear_local_ttbr0();
     }
-    if !init_current_cpu_interrupt_state() {
+    if !init_current_cpu() {
         kernel::kernel_fail_secondary_cpu_startup();
         hard_park_current_cpu()
     }
     kernel::kernel_secondary_main(bootstrap_slot)
 }
 
-/// Initialize CPU-local GIC, PPI, and physical timer state.
+/// Initialize CPU-local FP/AdvSIMD, interrupt and physical timer state.
 ///
 /// Returns `true` after local register readback succeeds. Shared GIC state must
 /// already be configured and IRQ must remain masked until generic time state is
 /// available. This architecture-owned operation is bounded and allocation-free.
-fn init_current_cpu_interrupt_state() -> bool {
+fn init_current_cpu() -> bool {
     // SAFETY: the executing CPU exclusively owns CNTP_* and its banked
     // GICC/PPI view. Both architecture entries install and verify VBAR_EL1
     // before reaching this helper. Masking IRQ closes the publication window
@@ -215,7 +216,7 @@ fn init_current_cpu_interrupt_state() -> bool {
             "isb",
             options(nomem, nostack, preserves_flags)
         );
-        timer::init_current_cpu()
+        fpsimd::init_local() && timer::init_current_cpu()
     } && interrupts::init_local()
         && vectors_installed();
 

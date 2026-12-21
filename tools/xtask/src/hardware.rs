@@ -40,7 +40,7 @@ pub(crate) struct Artifacts {
 /// # Returns
 ///
 /// Returns `Ok(())` after building the release staticlib in a separate Cargo
-/// target directory, linking without section GC, verifying boot autonomy, and
+/// target directory, discarding unused code, verifying kernel instructions, and
 /// packaging kernel, board DTB, and production initramfs in one deterministic
 /// FIT. Writes its SHA-256 sidecar and prints the upload path and boot
 /// command. No serial port is opened and no board/storage
@@ -108,10 +108,10 @@ fn build_inner(wake_profile: bool, prebuilt_initramfs: Option<&Path>) -> Result<
         ))
         .args(["-T", "arch/aarch64/link/kernel.ld", "-e", "_start", "-o"])
         .arg(&elf)
-        .arg("--whole-archive")
+        .args(["--gc-sections", "--whole-archive"])
         .arg(&library)
         .arg("--no-whole-archive"))?;
-    crate::workflow::verify_aarch64_boot_text_autonomy(&elf)?;
+    crate::workflow::verify_aarch64_kernel(&elf)?;
     verify_kernel_composition(&elf, wake_profile)?;
     let symbols = output(
         Command::new("llvm-nm")

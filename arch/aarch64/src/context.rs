@@ -2,7 +2,24 @@ use core::{arch::asm, ffi::c_void, ptr::NonNull};
 
 use kernel::arch::{ActiveContext, SavedContext, SyscallRequest};
 
-use crate::trap_frame::TrapFrame;
+use crate::{fpsimd::Bank, trap_frame::TrapFrame};
+
+// All byte patterns are valid. The immutable owner tag is separate from
+// SPSR: a user thread can block in a nested EL1 scheduler call (waitpid).
+#[repr(C)]
+struct SavedFrame {
+    frame: TrapFrame,
+    user: u64,
+    bank: Bank,
+}
+
+impl SavedFrame {
+    fn restore_bank(&self) {
+        if self.user != 0 {
+            self.bank.restore();
+        }
+    }
+}
 
 const SYSCALL_NUMBER_REGISTER: usize = 8;
 const SYSCALL_ARGUMENT_REGISTERS: core::ops::Range<usize> = 0..6;
@@ -79,6 +96,9 @@ unsafe extern "C" fn arch_active_context_replace_user(
     let frame = unsafe { active_frame_from_raw(frame) };
     let kernel_sp = frame.kernel_sp as usize;
     frame.init_user_el0(user_entry, user_sp, kernel_sp, 0);
+    // Only the infallible exec commit reaches here. The next switch-out
+    // refreshes the saved copy from the new image's live state.
+    Bank::reset_live();
 }
 
 #[unsafe(no_mangle)]
@@ -91,8 +111,10 @@ unsafe extern "C" fn arch_saved_context_init_kernel(
 ) {
     // SAFETY: the kernel facade supplies exclusive SavedContext storage whose
     // size and alignment are checked below.
-    let frame = unsafe { saved_frame_from_raw_mut(saved) };
-    frame.init_kernel_el1(bootstrap_pc, stack_top, entry_addr, arg);
+    let saved = unsafe { saved_frame_from_raw_mut(saved) };
+    saved
+        .frame
+        .init_kernel_el1(bootstrap_pc, stack_top, entry_addr, arg);
 }
 
 #[unsafe(no_mangle)]
@@ -105,8 +127,12 @@ unsafe extern "C" fn arch_saved_context_init_user(
 ) {
     // SAFETY: the kernel facade supplies exclusive SavedContext storage whose
     // size and alignment are checked below.
-    let frame = unsafe { saved_frame_from_raw_mut(saved) };
-    frame.init_user_el0(user_entry, user_sp, kernel_sp, arg0);
+    let saved = unsafe { saved_frame_from_raw_mut(saved) };
+    // Fresh SavedContext storage, including the bank, is zero-initialized.
+    saved.user = 1;
+    saved
+        .frame
+        .init_user_el0(user_entry, user_sp, kernel_sp, arg0);
 }
 
 #[unsafe(no_mangle)]
@@ -120,9 +146,13 @@ unsafe extern "C" fn arch_saved_context_init_fork_child(
     let dst = unsafe { saved_frame_from_raw_mut(saved) };
     let src = unsafe { active_frame_from_raw_const(active) };
     // SAFETY: parent live frame and child saved storage are distinct and valid.
-    unsafe { copy_frame(dst, src) };
-    dst.x[0] = 0;
-    dst.kernel_sp = child_kernel_sp as u64 & !0xf;
+    unsafe { copy_frame(&mut dst.frame, src) };
+    dst.frame.x[0] = 0;
+    dst.frame.kernel_sp = child_kernel_sp as u64 & !0xf;
+    dst.user = 1;
+    // The parent's saved bank may be stale. Snapshot live state before
+    // local ready publication or remote ingress on the child's CPU.
+    dst.bank.save();
 }
 
 #[unsafe(no_mangle)]
@@ -131,7 +161,10 @@ unsafe extern "C" fn arch_saved_context_save(saved: *mut SavedContext, active: *
     let dst = unsafe { saved_frame_from_raw_mut(saved) };
     let src = unsafe { active_frame_from_raw_const(active) };
     // SAFETY: the facade guarantees disjoint complete frame storage.
-    unsafe { copy_frame(dst, src) };
+    unsafe { copy_frame(&mut dst.frame, src) };
+    if dst.user != 0 {
+        dst.bank.save();
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -141,7 +174,8 @@ unsafe extern "C" fn arch_saved_context_restore(saved: *const SavedContext, acti
     let src = unsafe { saved_frame_from_raw(saved) };
     let dst = unsafe { active_frame_from_raw(active) };
     // SAFETY: the facade guarantees disjoint complete frame storage.
-    unsafe { copy_frame(dst, src) };
+    unsafe { copy_frame(dst, &src.frame) };
+    src.restore_bank();
 }
 
 // Copy exactly the 280-byte payload, never the exception padding at +280.
@@ -172,7 +206,7 @@ unsafe fn copy_frame(dst: &mut TrapFrame, src: &TrapFrame) {
 ///
 /// # Returns
 ///
-/// Returns `true` when every payload word round-trips and the alignment tail,
+/// Returns `true` when every payload word round-trips and the owner tag,
 /// exception padding, and surrounding guards remain unchanged. This bounded,
 /// test-only probe uses stack storage, allocates nothing, does not block, and
 /// does not alter IRQ state or enter the saved context.
@@ -220,21 +254,16 @@ pub extern "C" fn arch_context_copy_for_test() -> bool {
         live.frame = TrapFrame::zeroed();
         arch_saved_context_restore(&saved.frame, (&raw mut live.frame).cast());
     }
-    // SAFETY: the checked SavedContext layout includes these eight initialized
-    // tail bytes after its payload. They must not be copied from a live frame.
-    let tail = unsafe {
-        ((&raw const saved.frame)
-            .cast::<u8>()
-            .add(SavedContext::PAYLOAD_BYTES) as *const u64)
-            .read()
-    };
+    // SAFETY: this initialized probe represents a kernel thread.
+    let stored = unsafe { saved_frame_from_raw(&saved.frame) };
     live.frame.x == expected.x
         && live.frame.sp == expected.sp
         && live.frame.elr == expected.elr
         && live.frame.spsr == expected.spsr
         && live.frame.kernel_sp == expected.kernel_sp
         && live.padding == 0xa5a5_a5a5_a5a5_a5a5
-        && tail == 0
+        && stored.user == 0
+        && stored.bank.vectors_are_zero_for_test()
         && live.before == guard
         && live.after == guard
         && saved.before == guard
@@ -245,8 +274,9 @@ pub extern "C" fn arch_context_copy_for_test() -> bool {
 unsafe extern "C" fn arch_saved_context_enter(saved: *const SavedContext) -> ! {
     // SAFETY: the facade supplies stable initialized SavedContext storage. The
     // assembly routine reads the TrapFrame prefix and transfers control by eret.
-    let frame = unsafe { saved_frame_from_raw(saved) };
-    unsafe { arch_enter_saved_context(frame) }
+    let saved = unsafe { saved_frame_from_raw(saved) };
+    saved.restore_bank();
+    unsafe { arch_enter_saved_context(&saved.frame) }
 }
 
 unsafe fn active_frame_from_raw<'a>(frame: *mut c_void) -> &'a mut TrapFrame {
@@ -265,25 +295,29 @@ unsafe fn active_frame_from_raw_const<'a>(frame: *const c_void) -> &'a TrapFrame
     unsafe { &*frame.cast::<TrapFrame>().as_ptr() }
 }
 
-unsafe fn saved_frame_from_raw<'a>(saved: *const SavedContext) -> &'a TrapFrame {
+unsafe fn saved_frame_from_raw<'a>(saved: *const SavedContext) -> &'a SavedFrame {
     let saved = NonNull::new(saved.cast_mut())
         .unwrap_or_else(|| panic!("arch: saved context hook received null storage"));
     // SAFETY: SavedContext is repr(C), its initialized byte storage starts at
     // offset zero, and the compile-time checks below guarantee fit/alignment.
-    unsafe { &*saved.cast::<TrapFrame>().as_ptr() }
+    unsafe { &*saved.cast::<SavedFrame>().as_ptr() }
 }
 
-unsafe fn saved_frame_from_raw_mut<'a>(saved: *mut SavedContext) -> &'a mut TrapFrame {
+unsafe fn saved_frame_from_raw_mut<'a>(saved: *mut SavedContext) -> &'a mut SavedFrame {
     let saved = NonNull::new(saved)
         .unwrap_or_else(|| panic!("arch: saved context hook received null storage"));
     // SAFETY: the caller holds the unique mutable SavedContext borrow and the
     // compile-time checks below guarantee fit/alignment.
-    unsafe { &mut *saved.cast::<TrapFrame>().as_ptr() }
+    unsafe { &mut *saved.cast::<SavedFrame>().as_ptr() }
 }
 
 const _: [(); SavedContext::PAYLOAD_BYTES] = [(); core::mem::size_of::<TrapFrame>()];
 const _: [(); SavedContext::STORAGE_BYTES] = [(); core::mem::size_of::<SavedContext>()];
-const _: [(); SavedContext::STORAGE_BYTES] = [(); TrapFrame::STACK_SIZE_BYTES];
+const _: [(); SavedContext::STORAGE_BYTES] = [(); size_of::<SavedFrame>()];
+const _: [(); SavedContext::STORAGE_ALIGN] = [(); align_of::<SavedFrame>()];
+const _: () = assert!(core::mem::offset_of!(SavedFrame, frame) == 0);
+const _: () = assert!(core::mem::offset_of!(SavedFrame, user) == TrapFrame::SIZE_BYTES);
+const _: () = assert!(core::mem::offset_of!(SavedFrame, bank) == TrapFrame::STACK_SIZE_BYTES);
 const _: [(); SavedContext::STORAGE_ALIGN] = [(); core::mem::align_of::<SavedContext>()];
 const _: () = assert!(core::mem::align_of::<SavedContext>() >= core::mem::align_of::<TrapFrame>());
 const _: () = assert!(TrapFrame::SIZE_BYTES == 280);
