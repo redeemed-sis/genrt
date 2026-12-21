@@ -2,6 +2,7 @@
 #include "protocol.h"
 #include "product_contracts.h"
 #include <string.h>
+#include <time.h>
 
 #define TASKSET_LARGE_ARG_BYTES 62000
 
@@ -115,21 +116,30 @@ static void taskset_cli_validation(void) {
 static void sleep_cli_validation(void) {
     const char *name = "sleep-cli-validation";
     char *zero[] = {"sleep", "0", NULL};
-    char *one[] = {"sleep", "1", NULL};
+    char *fractional[] = {"sleep", "1.125", NULL};
     char *missing[] = {"sleep", NULL};
     char *extra[] = {"sleep", "0", "extra", NULL};
     char *negative[] = {"sleep", "-1", NULL};
-    char *fractional[] = {"sleep", "1.5", NULL};
+    char *malformed[] = {"sleep", "1..5", NULL};
+    char *too_precise[] = {"sleep", "0.0000000001", NULL};
     char *non_decimal[] = {"sleep", "one", NULL};
     char *overflow[] = {"sleep", "4294967296", NULL};
 
     gtrt_case_start(producer, name);
+    struct timespec start, end;
+    if (clock_gettime(CLOCK_MONOTONIC, &start) != 0
+        || !exec_and_wait("/bin/sleep", fractional, 0)
+        || clock_gettime(CLOCK_MONOTONIC, &end) != 0
+        || (end.tv_sec - start.tv_sec) * 1000000000L + end.tv_nsec - start.tv_nsec
+               < 1125000000L) {
+        gtrt_fail(producer, name, "FRACTIONAL_SLEEP");
+    }
     if (!exec_and_wait("/bin/sleep", zero, 0)
-        || !exec_and_wait("/bin/sleep", one, 0)
         || !exec_and_wait("/bin/sleep", missing, 2)
         || !exec_and_wait("/bin/sleep", extra, 2)
         || !exec_and_wait("/bin/sleep", negative, 2)
-        || !exec_and_wait("/bin/sleep", fractional, 2)
+        || !exec_and_wait("/bin/sleep", malformed, 2)
+        || !exec_and_wait("/bin/sleep", too_precise, 2)
         || !exec_and_wait("/bin/sleep", non_decimal, 2)
         || !exec_and_wait("/bin/sleep", overflow, 2)) {
         gtrt_fail(producer, name, "RESULT");

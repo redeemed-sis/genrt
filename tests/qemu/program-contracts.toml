@@ -53,7 +53,7 @@ expected_exit = 0
 program = "sleep"
 case = "production-sleep-exec-smoke"
 path = "/bin/sleep"
-args = ["sleep", "0"]
+args = ["sleep", ".001"]
 expected_exit = 0
 
 [[invocation]]

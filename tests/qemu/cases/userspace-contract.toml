@@ -80,6 +80,7 @@ subject = "taskset-cli-validation"
 [[steps]]
 action = "expect_case"
 producer = "api-supervisor"
+# Includes a monotonic lower-bound check for a fractional duration.
 subject = "sleep-cli-validation"
 
 [[steps]]
