@@ -3,10 +3,7 @@
 
 use super::pages::DataPages;
 use super::{OwnedUserAddressSpace, StagedUserAddressSpace, VmError, current_user_address_space};
-use crate::{
-    config::USER_HEAP_MAX,
-    memory::{PAGE_SIZE, align_up},
-};
+use crate::memory::{PAGE_SIZE, align_up};
 
 /// Exclusive heap capability. Kept in the image except during a synchronous
 /// operation on its sole running thread. Like the root, it is released explicitly.
@@ -14,7 +11,7 @@ pub(crate) struct ProgramBreak {
     pages: DataPages,
     base: usize,
     current: usize,
-    limit: usize,
+    stack_guard: usize,
 }
 
 impl StagedUserAddressSpace {
@@ -39,21 +36,17 @@ impl StagedUserAddressSpace {
             end = end.max(start.checked_add(size).ok_or(VmError::InvalidRange)?);
         }
         let base = align_up(end, PAGE_SIZE).ok_or(VmError::InvalidRange)?;
-        let guard = stack_base
+        let stack_guard = stack_base
             .checked_sub(PAGE_SIZE)
             .ok_or(VmError::InvalidRange)?;
-        if base == 0 || base > guard || !stack_base.is_multiple_of(PAGE_SIZE) {
+        if base == 0 || base > stack_guard || !stack_base.is_multiple_of(PAGE_SIZE) {
             return Err(VmError::InvalidRange);
         }
-        let limit = base
-            .checked_add(USER_HEAP_MAX)
-            .ok_or(VmError::InvalidRange)?
-            .min(guard);
         self.program_break = Some(ProgramBreak {
             pages: DataPages::new(self.root_pa),
             base,
             current: base,
-            limit,
+            stack_guard,
         });
         Ok(())
     }
@@ -73,7 +66,7 @@ impl StagedUserAddressSpace {
             pages: DataPages::new(self.root_pa),
             base: parent.base,
             current: parent.base,
-            limit: parent.limit,
+            stack_guard: parent.stack_guard,
         };
         child.resize(parent.current, Some(&parent.pages))?;
         self.program_break = Some(child);
@@ -115,7 +108,7 @@ impl ProgramBreak {
     /// # Arguments
     /// * `requested` - Absolute byte address, or zero to query.
     /// # Returns
-    /// Committed break. Work is bounded by the configured heap, not hard RT.
+    /// Committed break. Work scales with the pages changed, not hard RT.
     /// # Errors
     /// Invalid range, frame exhaustion or mapping failure leaves the old heap intact.
     pub(crate) fn set(&mut self, requested: usize) -> Result<usize, VmError> {
@@ -126,7 +119,7 @@ impl ProgramBreak {
         if requested == 0 || requested == self.current {
             return Ok(self.current);
         }
-        if !(self.base..=self.limit).contains(&requested) {
+        if !(self.base..=self.stack_guard).contains(&requested) {
             return Err(VmError::InvalidRange);
         }
         let old_end = align_up(self.current, PAGE_SIZE).ok_or(VmError::InvalidRange)?;
@@ -148,7 +141,7 @@ impl ProgramBreak {
 
     /// Consume every mapped frame of a terminal or discarded image.
     /// # Returns
-    /// Nothing. Bounded by the heap ceiling; call outside locks, in task
+    /// Nothing. Work scales with the mapped pages. Call outside locks in task
     /// context, only for an inactive root or the current thread at exit.
     pub(crate) fn release(mut self) {
         self.pages.remove(self.base..self.current);

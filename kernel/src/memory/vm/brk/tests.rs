@@ -9,6 +9,7 @@ use crate::{
 };
 
 const BASE: usize = 6 * PAGE_SIZE;
+const STACK_BASE: usize = BASE + 8 * PAGE_SIZE;
 
 fn stage(root_pa: usize) -> StagedUserAddressSpace {
     StagedUserAddressSpace {
@@ -22,7 +23,7 @@ fn image() -> OwnedUserAddressSpace {
     image
         .init_brk(
             [(BASE - PAGE_SIZE, 37), (PAGE_SIZE, 2 * PAGE_SIZE)].into_iter(),
-            BASE + USER_HEAP_MAX + PAGE_SIZE * 2,
+            STACK_BASE,
         )
         .unwrap();
     image.assign_owner(CpuId::from_index(1).unwrap())
@@ -33,7 +34,7 @@ fn break_starts_after_the_highest_segment_and_stops_before_the_guard() {
     let mut owner = image();
     let mut brk = owner.take_brk_for(Some(owner.id())).unwrap();
     assert_eq!(brk.set(0), Ok(BASE));
-    for bad in [BASE - 1, BASE + USER_HEAP_MAX + 1, usize::MAX] {
+    for bad in [BASE - 1, STACK_BASE, usize::MAX] {
         assert_eq!(brk.set(bad), Err(VmError::InvalidRange));
     }
     assert_eq!(brk.set(0), Ok(BASE));
@@ -70,7 +71,7 @@ fn failed_growth_preserves_old_bytes_and_unrelated_mappings() {
     // The last page remains writable beyond the byte break.
     copy_bytes_to_phys(first, &[42, 99]);
 
-    assert_eq!(brk.set(BASE + USER_HEAP_MAX), Err(VmError::OutOfFrames));
+    assert_eq!(brk.set(STACK_BASE - PAGE_SIZE), Err(VmError::OutOfFrames));
     assert_eq!(brk.set(0), Ok(BASE + 1));
     assert_eq!(host::allocated(), 1);
     assert_eq!(translate_user_va(id, BASE + PAGE_SIZE), None);

@@ -6,9 +6,6 @@
 /// It is part of the current genrt userspace ABI.
 pub const GENRT_PATH_MAX: usize = 4096;
 
-/// Per-process heap ceiling, also bounding a single growth or eager fork.
-pub(crate) const USER_HEAP_MAX: usize = 4 * 1024 * 1024;
-
 /// Round-robin scheduler quantum in milliseconds.
 pub(crate) const SCHED_RR_QUANTUM_MS: u64 = 10;
 
