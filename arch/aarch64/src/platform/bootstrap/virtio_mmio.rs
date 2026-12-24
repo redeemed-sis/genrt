@@ -66,6 +66,15 @@ pub(super) fn discover(
         .enabled_nodes()
         .filter(|node| node.compatibles().any(|name| name == "virtio,mmio"))
     {
+        if node.level() != 1
+            || !node
+                .find_property("dma-coherent")
+                .is_some_and(|p| p.is_empty())
+            || node.find_property("iommus").is_some()
+            || node.find_property("dma-ranges").is_some()
+        {
+            return Err(DiscoveryError::Unsupported);
+        }
         let range = tree.mmio_reg(&node, 0).map_err(resource_error)?;
         let base = usize::try_from(range.start).map_err(|_| DiscoveryError::Malformed)?;
         let size = usize::try_from(range.size).map_err(|_| DiscoveryError::Malformed)?;

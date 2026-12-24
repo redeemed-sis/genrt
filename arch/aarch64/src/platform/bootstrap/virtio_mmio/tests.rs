@@ -76,6 +76,7 @@ impl Blob {
     }
     fn transport(&mut self, base: u64, size: u64, interrupts: &[u32], status: Option<&str>) {
         self.begin("storage@100000200");
+        self.prop("dma-coherent", &[]);
         self.prop("compatible", b"vendor,extra\0virtio,mmio\0");
         self.cells(
             "reg",

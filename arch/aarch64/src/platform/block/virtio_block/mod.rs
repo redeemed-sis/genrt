@@ -1,6 +1,15 @@
 //! Modern virtio-mmio block controller with QEMU-coherent DMA backing.
 
 mod dma;
+
+/// Bind the shared coherent aperture once before probing QEMU transports.
+/// # Arguments
+/// * `device` - Validated DTB RAM mapping shared by all transports.
+/// # Returns
+/// After bounded publication; no allocation or hardware access.
+pub(crate) fn configure_dma(device: kernel::dma::DmaDevice) {
+    dma::Dma::configure(device);
+}
 mod queue;
 
 use alloc::boxed::Box;

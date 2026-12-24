@@ -33,6 +33,12 @@ pub(super) fn init(tree: &RuntimeDtb<'_>) -> Result<i32, ()> {
     let interrupts = super::gic_domain(tree, platform).ok_or(())?;
     let candidates = virtio_mmio::discover(tree, &interrupts).map_err(|_| ())?;
     prepare_mmio(&candidates, platform)?;
+    // SAFETY: root-level QEMU transports have coherent direct access to
+    // DTB-described guest RAM, without an intervening DMA translator.
+    let ram = platform.ram;
+    let device = unsafe { kernel::dma::DmaDevice::new(ram.start, ram.start, ram.size, None) }
+        .map_err(|_| ())?;
+    virtio_block::configure_dma(device);
     let mut count = 0;
     for candidate in candidates.as_slice() {
         let base = NonNull::new(vm::phys_to_virt(candidate.base) as *mut u8).ok_or(())?;
