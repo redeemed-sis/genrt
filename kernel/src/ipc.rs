@@ -1,17 +1,5 @@
-use alloc::{collections::VecDeque, vec::Vec};
-use core::cell::UnsafeCell;
-
-use crate::{
-    arch::ActiveContext,
-    sched::{
-        self, CommitResult, CompletionResult, WaitCause, WaitToken, call::SchedCallWaitOutput,
-    },
-    sync::{IrqSpinLock, LocalIrqGuard},
-    time::TimedEvent,
-};
-
-const MAILBOX_WAIT_SEND: u64 = 1;
-const MAILBOX_WAIT_RECV: u64 = 2;
+use crate::sync::{IrqSpinLock, WaitQueue};
+use alloc::collections::VecDeque;
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum SendError<T> {
@@ -30,135 +18,143 @@ pub enum RecvTimeoutError {
     Timeout,
 }
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-enum MailboxWaitKind {
-    Send,
-    Recv,
-}
-
-impl MailboxWaitKind {
-    fn from_raw(raw: u64) -> Option<Self> {
-        match raw {
-            MAILBOX_WAIT_SEND => Some(Self::Send),
-            MAILBOX_WAIT_RECV => Some(Self::Recv),
-            _ => None,
-        }
-    }
-    const fn raw(self) -> u64 {
-        match self {
-            Self::Send => MAILBOX_WAIT_SEND,
-            Self::Recv => MAILBOX_WAIT_RECV,
-        }
-    }
-}
-
-/// Bounded mailbox with exact-token waiter registrations.
-///
-/// The mailbox owns messages and wait queues. Scheduler state owns only each
-/// wait token's lifecycle; no mailbox payload crosses that boundary. All
-/// runtime storage is reserved at construction, and send/receive paths do not
-/// allocate while the scheduler is active.
+/// Bounded mailbox. The lock protects only the ring; readiness is advisory.
 pub struct Mailbox<T> {
-    control: IrqSpinLock<MailboxControl>,
-    buffer: UnsafeCell<Vec<Option<T>>>,
+    capacity: usize,
+    buffer: IrqSpinLock<VecDeque<T>>,
+    readable: WaitQueue,
+    writable: WaitQueue,
 }
-
-// SAFETY: `control` is an IRQ-safe SMP lock that serializes buffer indices and
-// slots; generic payload ownership never escapes the critical section.
-unsafe impl<T: Send> Sync for Mailbox<T> {}
 
 impl<T> Mailbox<T> {
-    pub fn with_capacity(capacity: usize, waiter_capacity: usize) -> Self {
+    /// Preallocate the ring in task or bootstrap context.
+    /// # Arguments
+    /// * `capacity` - Maximum number of messages; waiters are bounded by thread capacity.
+    /// # Returns
+    /// An empty mailbox with two independent condition queues. Does not block.
+    /// # Panics
+    /// On zero capacity or an unrepresentable allocation.
+    pub fn with_capacity(capacity: usize) -> Self {
         if capacity == 0 {
             panic!("ipc: mailbox capacity must be non-zero");
         }
-        let mut buffer = Vec::new();
-        buffer.reserve_exact(capacity);
-        for _ in 0..capacity {
-            buffer.push(None);
-        }
         Self {
-            control: IrqSpinLock::new(MailboxControl::with_capacity(capacity, waiter_capacity)),
-            buffer: UnsafeCell::new(buffer),
+            capacity,
+            buffer: IrqSpinLock::new(VecDeque::with_capacity(capacity)),
+            readable: WaitQueue::new(),
+            writable: WaitQueue::new(),
         }
     }
 
+    /// Inspect the fixed ring size.
+    /// # Returns
+    /// Message capacity without locking, allocation or blocking.
     pub fn capacity(&self) -> usize {
-        self.control.lock().capacity
+        self.capacity
     }
+
+    /// Inspect current occupancy.
+    /// # Returns
+    /// A snapshot under brief IRQ exclusion, without allocation or blocking.
     pub fn len(&self) -> usize {
-        self.control.lock().len
+        self.buffer.lock().len()
     }
+
+    /// Observe readability without claiming a message.
+    /// # Returns
+    /// True if empty at observation time. No allocation or blocking.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    /// Observe writability without reserving a slot.
+    /// # Returns
+    /// True if full at observation time. No allocation or blocking.
     pub fn is_full(&self) -> bool {
         self.len() == self.capacity()
     }
 
+    /// Publish a message before notifying a reader outside the ring lock.
+    /// # Arguments
+    /// * `msg` - Value to transfer.
+    /// # Returns
+    /// On insertion. IRQ-safe, allocation-free and nonblocking.
+    /// # Errors
+    /// Returns the original value in `Full` if no slot was available.
     pub fn try_send(&self, msg: T) -> Result<(), SendError<T>> {
-        let (len, waiter) = {
-            let mut control = self.control.lock();
-            if control.is_full() {
+        let len = {
+            let mut buffer = self.buffer.lock();
+            // The configured limit may be smaller than the reserved capacity.
+            if buffer.len() == self.capacity {
                 return Err(SendError::Full(msg));
             }
-            // SAFETY: `control` serializes the buffer indices and slots.
-            let buffer = unsafe { &mut *self.buffer.get() };
-            buffer[control.tail] = Some(msg);
-            control.tail = (control.tail + 1) % control.capacity;
-            control.len += 1;
-            (control.len, control.claim_waiter(MailboxWaitKind::Recv))
+            buffer.push_back(msg);
+            buffer.len()
         };
-        self.complete_claimed_waiters(MailboxWaitKind::Recv, waiter);
+        self.readable.wake_one();
         crate::trace!("ipc: send success len={len}");
         Ok(())
     }
 
+    /// Remove the oldest message before notifying a writer outside the ring lock.
+    /// # Returns
+    /// The value claimed. IRQ-safe, allocation-free and nonblocking.
+    /// # Errors
+    /// Returns `Empty` if there was no message.
     pub fn try_recv(&self) -> Result<T, RecvError> {
-        let (msg, len, waiter) = {
-            let mut control = self.control.lock();
-            if control.is_empty() {
-                return Err(RecvError::Empty);
-            }
-            // SAFETY: `control` serializes the buffer indices and slots.
-            let buffer = unsafe { &mut *self.buffer.get() };
-            let msg = buffer[control.head]
-                .take()
-                .unwrap_or_else(|| panic!("ipc: mailbox slot empty while len > 0"));
-            control.head = (control.head + 1) % control.capacity;
-            control.len -= 1;
-            (
-                msg,
-                control.len,
-                control.claim_waiter(MailboxWaitKind::Send),
-            )
+        let (msg, len) = {
+            let mut buffer = self.buffer.lock();
+            let msg = buffer.pop_front().ok_or(RecvError::Empty)?;
+            (msg, buffer.len())
         };
-        self.complete_claimed_waiters(MailboxWaitKind::Send, waiter);
+        self.writable.wake_one();
         crate::trace!("ipc: recv success len={len}");
         Ok(msg)
     }
 
+    /// Send from task context, retrying after competing writers.
+    /// # Arguments
+    /// * `msg` - Message to transfer.
+    /// # Returns
+    /// On publication. May block without allocation.
+    /// # Panics
+    /// On blocking from IRQ or under preemption exclusion.
     pub fn send(&self, mut msg: T) {
         loop {
             match self.try_send(msg) {
                 Ok(()) => return,
                 Err(SendError::Full(value)) => {
                     msg = value;
-                    self.wait(MailboxWaitKind::Send);
+                    self.writable.wait_until(|| !self.is_full());
                 }
             }
         }
     }
 
+    /// Receive in task context, retrying after competing readers.
+    /// # Returns
+    /// The oldest message claimed. May block without allocation.
+    /// # Panics
+    /// On blocking from IRQ or under preemption exclusion.
     pub fn recv(&self) -> T {
         loop {
             if let Ok(msg) = self.try_recv() {
                 return msg;
             }
-            self.wait(MailboxWaitKind::Recv);
+            self.readable.wait_until(|| !self.is_empty());
         }
     }
 
+    /// Send from task context, retrying after competing writers.
+    /// # Arguments
+    /// * `msg` - Message to transfer.
+    /// * `deadline` - Absolute counter deadline, not renewed on retry.
+    /// # Returns
+    /// On publication. May block without allocation.
+    /// # Errors
+    /// Returns `Timeout` with the unsent value if the deadline wins.
+    /// # Panics
+    /// On blocking from IRQ or under preemption exclusion.
     pub fn send_until_counter(&self, mut msg: T, deadline: u64) -> Result<(), SendTimeoutError<T>> {
         loop {
             match self.try_send(msg) {
@@ -168,13 +164,24 @@ impl<T> Mailbox<T> {
             if deadline <= crate::time::now_counter() {
                 return Err(SendTimeoutError::Timeout(msg));
             }
-            if self.wait_until_counter(MailboxWaitKind::Send, deadline) == Some(WaitCause::Timeout)
+            if !self
+                .writable
+                .wait_until_counter(deadline, || !self.is_full())
             {
                 return Err(SendTimeoutError::Timeout(msg));
             }
         }
     }
 
+    /// Receive in task context, retrying after competing readers.
+    /// # Arguments
+    /// * `deadline` - Absolute counter deadline, not renewed on retry.
+    /// # Returns
+    /// The oldest message claimed. May block without allocation.
+    /// # Errors
+    /// Returns `Timeout` if the deadline wins.
+    /// # Panics
+    /// On blocking from IRQ or under preemption exclusion.
     pub fn recv_until_counter(&self, deadline: u64) -> Result<T, RecvTimeoutError> {
         loop {
             if let Ok(msg) = self.try_recv() {
@@ -183,13 +190,25 @@ impl<T> Mailbox<T> {
             if deadline <= crate::time::now_counter() {
                 return Err(RecvTimeoutError::Timeout);
             }
-            if self.wait_until_counter(MailboxWaitKind::Recv, deadline) == Some(WaitCause::Timeout)
+            if !self
+                .readable
+                .wait_until_counter(deadline, || !self.is_empty())
             {
                 return Err(RecvTimeoutError::Timeout);
             }
         }
     }
 
+    /// Send from task context, retrying after competing writers.
+    /// # Arguments
+    /// * `msg` - Message to transfer.
+    /// * `timeout_ticks` - Timeout in counter ticks, not renewed on retry.
+    /// # Returns
+    /// On publication. May block without allocation.
+    /// # Errors
+    /// Returns `Timeout` with the unsent value if the deadline wins.
+    /// # Panics
+    /// On blocking from IRQ or under preemption exclusion.
     pub fn send_timeout_ticks(
         &self,
         msg: T,
@@ -197,208 +216,80 @@ impl<T> Mailbox<T> {
     ) -> Result<(), SendTimeoutError<T>> {
         self.send_until_counter(msg, crate::time::now_counter().wrapping_add(timeout_ticks))
     }
+
+    /// Receive in task context, retrying after competing readers.
+    /// # Arguments
+    /// * `timeout_ticks` - Timeout in counter ticks, not renewed on retry.
+    /// # Returns
+    /// The oldest message claimed. May block without allocation.
+    /// # Errors
+    /// Returns `Timeout` if the deadline wins.
+    /// # Panics
+    /// On blocking from IRQ or under preemption exclusion.
     pub fn recv_timeout_ticks(&self, timeout_ticks: u64) -> Result<T, RecvTimeoutError> {
         self.recv_until_counter(crate::time::now_counter().wrapping_add(timeout_ticks))
     }
+
+    /// Send from task context, retrying after competing writers.
+    /// # Arguments
+    /// * `msg` - Message to transfer.
+    /// * `timeout_ms` - Timeout in milliseconds, not renewed on retry.
+    /// # Returns
+    /// On publication. May block without allocation.
+    /// # Errors
+    /// Returns `Timeout` with the unsent value if the deadline wins.
+    /// # Panics
+    /// On blocking from IRQ or under preemption exclusion.
     pub fn send_timeout_ms(&self, msg: T, timeout_ms: u64) -> Result<(), SendTimeoutError<T>> {
         self.send_timeout_ticks(msg, crate::time::ms_to_counts(timeout_ms))
     }
+
+    /// Receive in task context, retrying after competing readers.
+    /// # Arguments
+    /// * `timeout_ms` - Timeout in milliseconds, not renewed on retry.
+    /// # Returns
+    /// The oldest message claimed. May block without allocation.
+    /// # Errors
+    /// Returns `Timeout` if the deadline wins.
+    /// # Panics
+    /// On blocking from IRQ or under preemption exclusion.
     pub fn recv_timeout_ms(&self, timeout_ms: u64) -> Result<T, RecvTimeoutError> {
         self.recv_timeout_ticks(crate::time::ms_to_counts(timeout_ms))
     }
+
+    /// Send from task context, retrying after competing writers.
+    /// # Arguments
+    /// * `msg` - Message to transfer.
+    /// * `timeout_us` - Timeout in microseconds, not renewed on retry.
+    /// # Returns
+    /// On publication. May block without allocation.
+    /// # Errors
+    /// Returns `Timeout` with the unsent value if the deadline wins.
+    /// # Panics
+    /// On blocking from IRQ or under preemption exclusion.
     pub fn send_timeout_us(&self, msg: T, timeout_us: u64) -> Result<(), SendTimeoutError<T>> {
         self.send_timeout_ticks(msg, crate::time::us_to_counts(timeout_us))
     }
+
+    /// Receive in task context, retrying after competing readers.
+    /// # Arguments
+    /// * `timeout_us` - Timeout in microseconds, not renewed on retry.
+    /// # Returns
+    /// The oldest message claimed. May block without allocation.
+    /// # Errors
+    /// Returns `Timeout` if the deadline wins.
+    /// # Panics
+    /// On blocking from IRQ or under preemption exclusion.
     pub fn recv_timeout_us(&self, timeout_us: u64) -> Result<T, RecvTimeoutError> {
         self.recv_timeout_ticks(crate::time::us_to_counts(timeout_us))
     }
 
-    fn wait(&self, kind: MailboxWaitKind) {
-        if let Some(completion) = crate::sched::call::mailbox_wait(self.control_ptr(), kind.raw()) {
-            self.remove_waiter(kind, completion.token());
-        }
-    }
-
-    fn wait_until_counter(&self, kind: MailboxWaitKind, deadline: u64) -> Option<WaitCause> {
-        let completion = crate::sched::call::mailbox_wait_until_counter(
-            self.control_ptr(),
-            kind.raw(),
-            deadline,
-        )?;
-        self.remove_waiter(kind, completion.token());
-        Some(completion.cause())
-    }
-
-    fn control_ptr(&self) -> *const core::ffi::c_void {
-        &self.control as *const IrqSpinLock<MailboxControl> as *const core::ffi::c_void
-    }
-
-    fn remove_waiter(&self, kind: MailboxWaitKind, token: WaitToken) -> bool {
-        self.control.lock().remove_waiter(kind, token)
-    }
-
-    fn complete_claimed_waiters(&self, kind: MailboxWaitKind, mut token: Option<WaitToken>) {
-        while let Some(wait) = token {
-            crate::time::cancel_event(TimedEvent::wait_deadline(wait));
-            match sched::complete_wait(wait, WaitCause::Notified) {
-                CompletionResult::WokeBlocked | CompletionResult::CompletedPrepared => return,
-                CompletionResult::AlreadyCompleted | CompletionResult::Stale => {
-                    token = self.control.lock().claim_waiter(kind);
-                }
-            }
-        }
-    }
-
-    /// Return the total number of mailbox-owned wait registrations.
-    ///
-    /// This QEMU-test-only observation takes the mailbox owner lock, performs
-    /// no allocation, and does not inspect scheduler wait metadata.
-    ///
-    /// # Returns
-    ///
-    /// Returns the bounded sum of send and receive waiter queue lengths.
     #[cfg(any(feature = "qemu-test-kernel-runtime", feature = "qemu-test-smp-boot"))]
+    /// Sample both condition queues for test coordination.
+    /// # Returns
+    /// Combined registration count without allocation or blocking.
     pub(crate) fn waiter_count_for_test(&self) -> usize {
-        let control = self.control.lock();
-        control.recv_waiters.len() + control.send_waiters.len()
-    }
-}
-
-struct MailboxControl {
-    capacity: usize,
-    head: usize,
-    tail: usize,
-    len: usize,
-    recv_waiters: VecDeque<WaitToken>,
-    send_waiters: VecDeque<WaitToken>,
-}
-
-impl MailboxControl {
-    fn with_capacity(capacity: usize, waiter_capacity: usize) -> Self {
-        let mut recv_waiters = VecDeque::new();
-        recv_waiters.reserve_exact(waiter_capacity);
-        let mut send_waiters = VecDeque::new();
-        send_waiters.reserve_exact(waiter_capacity);
-        Self {
-            capacity,
-            head: 0,
-            tail: 0,
-            len: 0,
-            recv_waiters,
-            send_waiters,
-        }
-    }
-    fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-    fn is_full(&self) -> bool {
-        self.len == self.capacity
-    }
-    fn should_wait(&self, kind: MailboxWaitKind) -> bool {
-        match kind {
-            MailboxWaitKind::Send => self.is_full(),
-            MailboxWaitKind::Recv => self.is_empty(),
-        }
-    }
-    fn enqueue_waiter(&mut self, kind: MailboxWaitKind, token: WaitToken) {
-        let queue = self.waiters_mut(kind);
-        if queue.iter().any(|queued| *queued == token) {
-            panic!("ipc: wait token already queued");
-        }
-        if queue.len() == queue.capacity() {
-            panic!("ipc: mailbox waiter queue capacity exhausted");
-        }
-        queue.push_back(token);
-    }
-    fn claim_waiter(&mut self, kind: MailboxWaitKind) -> Option<WaitToken> {
-        self.waiters_mut(kind).pop_front()
-    }
-    fn remove_waiter(&mut self, kind: MailboxWaitKind, token: WaitToken) -> bool {
-        let queue = self.waiters_mut(kind);
-        let Some(index) = queue.iter().position(|queued| *queued == token) else {
-            return false;
-        };
-        queue.remove(index);
-        true
-    }
-    fn waiters_mut(&mut self, kind: MailboxWaitKind) -> &mut VecDeque<WaitToken> {
-        match kind {
-            MailboxWaitKind::Send => &mut self.send_waiters,
-            MailboxWaitKind::Recv => &mut self.recv_waiters,
-        }
-    }
-}
-
-/// Publish and commit one mailbox wait from the private sched-call path.
-///
-/// The mailbox lock covers condition check, scheduler preparation, queue token,
-/// and optional deadline publication. It is dropped before commit, while the
-/// controlled exception entry remains IRQ-masked. This allocation-free path
-/// therefore has no lost-wakeup interval and never holds an owner lock over a
-/// scheduler handoff.
-///
-/// # Arguments
-///
-/// * `context` - Exclusive live sched-call context used if wait commit blocks.
-/// * `control` - Opaque pointer to the mailbox's stable control lock.
-/// * `raw_wait_kind` - Mailbox-private send/receive condition selector.
-/// * `timeout_deadline` - Optional absolute architecture counter deadline for
-///   the exact registration.
-/// * `output` - Stack-owned sched-call output retaining the exact token and an
-///   optional completion observed before commit.
-///
-/// # Returns
-///
-/// Returns without registration if the condition is already available or the
-/// deadline already expired. Otherwise returns after early completion or after
-/// the blocked thread resumes. The operation is bounded and allocation-free.
-///
-/// # Panics
-///
-/// Panics for a null or invalid control pointer, an unknown `raw_wait_kind`,
-/// waiter/deadline capacity exhaustion, or a scheduler wait invariant failure.
-///
-/// # Safety
-///
-/// `control` must point to the live `IrqSpinLock<MailboxControl>` owned by the
-/// calling mailbox and remain valid across a blocked sched-call interval.
-pub(crate) fn on_mailbox_wait_sync(
-    context: &mut ActiveContext<'_>,
-    control: *mut core::ffi::c_void,
-    raw_wait_kind: u64,
-    timeout_deadline: Option<u64>,
-    output: &mut SchedCallWaitOutput,
-) {
-    if control.is_null() {
-        panic!("ipc: mailbox wait with null control block");
-    }
-    let kind = MailboxWaitKind::from_raw(raw_wait_kind)
-        .unwrap_or_else(|| panic!("ipc: invalid mailbox wait kind {raw_wait_kind}"));
-    let _irq_guard = LocalIrqGuard::save_and_disable();
-    // SAFETY: sched-call users pass the stable control lock of their mailbox.
-    let owner = unsafe { &*(control.cast::<IrqSpinLock<MailboxControl>>()) };
-    let prepared = {
-        let mut state = owner.lock();
-        if !state.should_wait(kind) {
-            return;
-        }
-        if timeout_deadline.is_some_and(|deadline| deadline <= crate::time::now_counter()) {
-            return;
-        }
-        crate::sync::preempt::assert_preemption_enabled("mailbox waiter publication");
-        let prepared = sched::prepare_wait();
-        let token = prepared.token();
-        output.record_token(token);
-        state.enqueue_waiter(kind, token);
-        if let Some(deadline) = timeout_deadline {
-            crate::time::schedule_event(deadline, TimedEvent::wait_deadline(token));
-        }
-        prepared
-    };
-    match sched::commit_wait(context, prepared) {
-        CommitResult::Blocked(_) => {}
-        CommitResult::Early(cause) => output.record_early(cause),
-        CommitResult::Stale => panic!("ipc: mailbox wait became stale before commit"),
+        self.readable.len_for_test() + self.writable.len_for_test()
     }
 }
 
@@ -410,7 +301,7 @@ mod tests {
     #[test]
     fn mailbox_buffer_survives_host_contention() {
         const ITEMS: usize = 2_000;
-        let mailbox = Arc::new(Mailbox::with_capacity(8, 0));
+        let mailbox = Arc::new(Mailbox::with_capacity(8));
         let producer_mailbox = Arc::clone(&mailbox);
         let producer = thread::spawn(move || {
             for value in 0..ITEMS {

@@ -4,7 +4,7 @@
 //! The transition layer consumes this module's inline state machine while it owns
 //! lifecycle state and ready-queue membership.
 
-use crate::{arch::ActiveContext, cpu::CpuId, sched::ThreadId, sync::LocalIrqGuard};
+use crate::{cpu::CpuId, sched::Handoff, sched::ThreadId, sync::LocalIrqGuard};
 
 use super::{scheduler_mut, transition::SwitchOutcome};
 
@@ -371,8 +371,8 @@ impl WaitMetadata {
 /// Prepare the current running thread for an externally owned wait condition.
 ///
 /// Callers publish [`PreparedWait::token`] while holding their owner lock, then
-/// drop that lock before calling [`commit_wait`]. The controlled sched-call
-/// entry already masks IRQs; this function allocates nothing and does not
+/// drop that lock before calling [`commit_wait`]. Keep local IRQs masked until
+/// commit or cancellation; this function allocates nothing and does not
 /// block.
 ///
 /// # Returns
@@ -385,19 +385,19 @@ impl WaitMetadata {
 /// Panics when no current thread is running, a prior wait is unfinished, or the
 /// per-slot sequence would overflow before publication.
 pub(crate) fn prepare_wait() -> PreparedWait {
+    super::assert_task();
     let cpu = super::current_cpu();
     scheduler_mut().on_cpu(cpu).transition_prepare_wait()
 }
 
 /// Commit a published wait registration and apply its mandatory handoff.
 ///
-/// The external owner lock must already be dropped. This function either saves
-/// and replaces the live context for a bounded mandatory switch or consumes an
+/// The external owner lock must already be dropped. This function either suspends
+/// this stack until the thread runs again or consumes an
 /// early completion without switching. It allocates nothing.
 ///
 /// # Arguments
 ///
-/// * `context` - Exclusive sched-call context saved if the prepared thread blocks.
 /// * `prepared` - Single-use registration returned by [`prepare_wait`].
 ///
 /// # Returns
@@ -410,11 +410,14 @@ pub(crate) fn prepare_wait() -> PreparedWait {
 ///
 /// Panics when blocking is attempted under a preemption guard or a required
 /// scheduler handoff invariant is absent.
-pub(crate) fn commit_wait(context: &mut ActiveContext<'_>, prepared: PreparedWait) -> CommitResult {
+pub(crate) fn commit_wait(prepared: PreparedWait) -> CommitResult {
     let cpu = super::current_cpu();
-    scheduler_mut()
+    let mut handoff = Handoff::new();
+    let result = scheduler_mut()
         .on_cpu(cpu)
-        .commit_prepared_wait(context, prepared)
+        .commit_prepared_wait(&mut handoff, prepared);
+    handoff.run();
+    result
 }
 
 /// Attempt first-wins completion of one exact external wait token.
@@ -439,13 +442,13 @@ pub(crate) fn complete_wait(token: WaitToken, cause: WaitCause) -> CompletionRes
 
 /// Consume the completion retained for the current running thread's exact token.
 ///
-/// This is called by sched-call wrappers after their saved context resumes. It
+/// Called by the waiting task once its own stack resumes. It
 /// takes local IRQ exclusion, allocates nothing, and cannot consume another
 /// wait's result.
 ///
 /// # Arguments
 ///
-/// * `token` - Exact token published by the operation before its sched call.
+/// * `token` - Exact token published by the operation before blocking.
 ///
 /// # Returns
 ///
@@ -478,7 +481,7 @@ pub(crate) fn cancel_wait(prepared: PreparedWait) -> CancelResult {
 impl super::CpuScheduler<'_> {
     pub(super) fn commit_prepared_wait(
         &mut self,
-        context: &mut ActiveContext<'_>,
+        context: &mut Handoff,
         prepared: PreparedWait,
     ) -> CommitResult {
         self.commit_wait_with(context, prepared, Self::finish_block_current)
@@ -486,7 +489,7 @@ impl super::CpuScheduler<'_> {
 
     /// Commit an EL0 sleep after time publication removed its old quantum.
     /// # Arguments
-    /// * `context` - Exclusive live exception return context.
+    /// * `context` - Pending switch, dispatched once scheduler ownership ends.
     /// * `prepared` - Exact automatic wait published by the sleep owner.
     /// # Returns
     /// Returns Blocked after handoff, Early after consuming a winning cause,
@@ -496,7 +499,7 @@ impl super::CpuScheduler<'_> {
     /// Panics for malformed transitions or architecture handoff failure.
     pub(super) fn commit_prepared_sleep(
         &mut self,
-        context: &mut ActiveContext<'_>,
+        context: &mut Handoff,
         prepared: PreparedWait,
     ) -> CommitResult {
         self.commit_wait_with(context, prepared, Self::finish_block_after_quantum_cancel)
@@ -504,7 +507,7 @@ impl super::CpuScheduler<'_> {
 
     fn commit_wait_with(
         &mut self,
-        context: &mut ActiveContext<'_>,
+        context: &mut Handoff,
         prepared: PreparedWait,
         finish: impl FnOnce(&mut Self, ThreadId, ThreadId),
     ) -> CommitResult {
@@ -515,8 +518,7 @@ impl super::CpuScheduler<'_> {
             (CommitState::Block(_), Some(switch_outcome @ SwitchOutcome::Switch { from, to })) => {
                 #[cfg(feature = "wake-profile")]
                 crate::profile::sleep_committed(from);
-                self.saved_context_mut(from).save_from(context);
-                self.saved_context(to).restore_into(context);
+                context.select(self, Some(from), to);
                 self.activate_thread_address_space(to);
                 #[cfg(feature = "wake-profile")]
                 crate::profile::context_restored(to);
@@ -538,9 +540,7 @@ impl super::CpuScheduler<'_> {
 ///
 /// # Arguments
 ///
-/// * `context` - Exclusive private sched-call context for a possible handoff.
 /// * `mode` - Fixture-selected bounded completion ordering.
-/// * `output` - Stack-owned sched-call output that preserves the exact token.
 ///
 /// # Returns
 ///
@@ -551,11 +551,8 @@ impl super::CpuScheduler<'_> {
 ///
 /// Panics for an unknown mode or a controlled completion mismatch.
 #[cfg(feature = "qemu-test-kernel-runtime")]
-pub(crate) fn on_test_wait_sync(
-    context: &mut ActiveContext<'_>,
-    mode: u64,
-    output: &mut crate::sched::call::SchedCallWaitOutput,
-) {
+pub(crate) fn test_wait(mode: u64) -> WaitCause {
+    let _irq = LocalIrqGuard::save_and_disable();
     fn complete_prepared(token: WaitToken, first: WaitCause, second: Option<WaitCause>) {
         if complete_wait(token, first) != CompletionResult::CompletedPrepared {
             panic!("sched test: first completion did not complete prepared token");
@@ -569,7 +566,7 @@ pub(crate) fn on_test_wait_sync(
 
     let prepared = prepare_wait();
     let token = prepared.token();
-    output.record_token(token);
+
     match mode {
         0 => complete_prepared(token, WaitCause::Notified, None),
         1 => complete_prepared(token, WaitCause::Notified, Some(WaitCause::Notified)),
@@ -577,7 +574,7 @@ pub(crate) fn on_test_wait_sync(
         3 => complete_prepared(token, WaitCause::Timeout, Some(WaitCause::Notified)),
         4 => {
             complete_prepared(token, WaitCause::Notified, None);
-            let cause = match commit_wait(context, prepared) {
+            let cause = match commit_wait(prepared) {
                 CommitResult::Early(cause) => cause,
                 _ => panic!("sched test: first token did not complete early"),
             };
@@ -586,30 +583,28 @@ pub(crate) fn on_test_wait_sync(
             }
             let next = prepare_wait();
             let next_token = next.token();
-            output.record_token(next_token);
+
             if complete_wait(token, WaitCause::Timeout) != CompletionResult::Stale {
                 panic!("sched test: late token affected next wait");
             }
             complete_prepared(next_token, WaitCause::Notified, None);
-            match commit_wait(context, next) {
-                CommitResult::Early(cause) => output.record_early(cause),
+            match commit_wait(next) {
+                CommitResult::Early(cause) => return cause,
                 _ => panic!("sched test: next token did not complete early"),
             }
-            return;
         }
         5 => {
             crate::test_support::kernel_runtime::publish_wait_token(token);
-            match commit_wait(context, prepared) {
-                CommitResult::Blocked(_) => {}
-                CommitResult::Early(cause) => output.record_early(cause),
+            match commit_wait(prepared) {
+                CommitResult::Blocked(_) => return finish_wait(token).expect("resumed wait"),
+                CommitResult::Early(cause) => return cause,
                 CommitResult::Stale => panic!("sched test: blocking token became stale"),
             }
-            return;
         }
         _ => panic!("sched test: unknown wait mode {mode}"),
     }
-    match commit_wait(context, prepared) {
-        CommitResult::Early(cause) => output.record_early(cause),
+    match commit_wait(prepared) {
+        CommitResult::Early(cause) => cause,
         _ => panic!("sched test: completion unexpectedly blocked"),
     }
 }

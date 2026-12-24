@@ -8,7 +8,7 @@ use crate::{
 use super::LocalIrqGuard;
 
 unsafe extern "C" {
-    fn arch_irq_state_allows_sched_call(saved_irq_state: u64) -> bool;
+    fn arch_irq_state_allows_preemption(saved_irq_state: u64) -> bool;
 }
 
 /// CPU-local thread-preemption bookkeeping stored outside scheduler state.
@@ -194,7 +194,7 @@ pub(crate) fn assert_pre_scheduler_state_quiescent(cpu: CpuId) {
 /// This primitive is for bootstrap or ordinary thread context only and must not
 /// be used from an interrupt handler. Entry and drop mutate the executing CPU's
 /// fixed local state under a short local-IRQ guard; neither operation allocates
-/// nor blocks. An outermost drop may enter the private sched-call checkpoint.
+/// nor blocks. An outermost drop may enter a direct task checkpoint.
 pub(crate) struct PreemptGuard {
     cpu: CpuId,
     _not_send: PhantomData<*mut ()>,
@@ -230,22 +230,22 @@ impl Drop for PreemptGuard {
             panic!("preempt: guard dropped on a different CPU");
         }
         let irq_guard = LocalIrqGuard::save_and_disable();
-        let prior_irq_allows_sched_call = {
+        let prior_irq_allows_preemption = {
             // SAFETY: the saved IRQ state belongs to this guard on the current
             // core. The architecture hook owns DAIF encoding details.
-            unsafe { arch_irq_state_allows_sched_call(irq_guard.saved_state()) }
+            unsafe { arch_irq_state_allows_preemption(irq_guard.saved_state()) }
         };
         let pending_at_depth_zero = with_state(self.cpu, PreemptionState::leave);
         let checkpoint = pending_at_depth_zero
             && crate::sched::scheduler_online(self.cpu)
-            && prior_irq_allows_sched_call;
+            && prior_irq_allows_preemption;
         drop(irq_guard);
 
         if checkpoint {
             // The checkpoint owns pending acknowledgement and can replace the
             // active thread context. Keep no live context or raw frame pointer in
             // the guard itself.
-            crate::sched::call::preempt_checkpoint();
+            crate::sched::preempt_checkpoint();
         }
     }
 }

@@ -2,20 +2,12 @@ use core::arch::asm;
 
 use crate::{context, esr, interrupts, trap_frame::TrapFrame};
 
-const VECTOR_CURRENT_EL_SPX_SYNC: u64 = 4;
-const ISS_SVC_SCHED_CALL: u32 = 0;
-
 #[unsafe(no_mangle)]
-pub extern "C" fn irq_entry(frame: *mut TrapFrame) {
+pub extern "C" fn irq_entry(_frame: *mut TrapFrame) {
     #[cfg(feature = "wake-profile")]
-    kernel::profile::irq_entry(live_profile_entry(frame));
-    // SAFETY: exception assembly supplies the live frame for this entry.
-    let frame = unsafe { live_trap_frame(frame) };
-    // SAFETY: exception assembly owns this one live frame for the complete IRQ
-    // entry and no other ActiveContext is created before return.
-    let mut active = unsafe { context::active_context(frame) };
-
-    interrupts::dispatch(&mut active);
+    kernel::profile::irq_entry(live_profile_entry(_frame));
+    // SAFETY: the IRQ vector masked interrupts; dispatch returns after EOI.
+    unsafe { kernel::sched::interrupt(interrupts::dispatch) };
 }
 
 #[cfg(feature = "qemu-test-kernel-runtime")]
@@ -38,43 +30,11 @@ pub extern "C" fn lower_el_irq_entry(frame: *mut TrapFrame) {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sync_entry(vector: u64, frame: *mut TrapFrame) {
-    let raw_esr = read_esr_el1();
-    let ec = esr::ec(raw_esr);
-    let iss = esr::iss(raw_esr);
-
-    // `sync_entry` is the narrow Rust-side dispatcher for controlled synchronous
-    // traps that originate from kernel thread code. We currently accept
-    // scheduler-controlled `svc` calls from the current EL1 thread path;
-    // any other synchronous exception remains fatal and goes through
-    // `exception_entry()` for diagnostics + halt.
-    if vector == VECTOR_CURRENT_EL_SPX_SYNC
-        && ec == esr::EC_SVC_AARCH64
-        && iss == ISS_SVC_SCHED_CALL
-    {
-        // SAFETY: exception assembly supplies the live frame for this entry.
-        let frame = unsafe { live_trap_frame(frame) };
-        // SAFETY: `exceptions.s` saved a live trap frame for the current EL1 thread before
-        // calling into Rust. `x0` carries a pointer to the typed sched-call request
-        // from `arch_sched_call()`.
-        let request = frame.x[0] as *const core::ffi::c_void;
-        // SAFETY: this controlled current-EL SVC owns one live frame until the
-        // sched-call dispatcher returns or replaces it through the scheduler.
-        let mut active = unsafe { context::active_context(frame) };
-        kernel::sched::call::on_arch_sched_call(&mut active, request);
-        return;
-    }
-
-    exception_entry(vector, frame as *const TrapFrame)
-}
-
-#[unsafe(no_mangle)]
 /// Handle a lower-EL syscall or synchronous fault using its exclusive frame.
 ///
 /// Known syscalls take an allocation-free dispatch path without a diagnostic
 /// frame copy or FAR read. Handlers may allocate or block under their existing
-/// contracts. Fault diagnostics run before process termination replaces the
-/// live return context.
+/// contracts. Fault diagnostics precede the terminal switch.
 ///
 /// # Arguments
 ///
@@ -83,8 +43,8 @@ pub extern "C" fn sync_entry(vector: u64, frame: *mut TrapFrame) {
 ///
 /// # Returns
 ///
-/// Returns after handling the syscall or replacing the faulting process's
-/// return context. An unattributed fault enters the non-returning fatal path.
+/// Returns after a nonterminal syscall. A fault terminates the process
+/// or enters the non-returning fatal path if attribution failed.
 ///
 /// # Panics
 ///
@@ -102,9 +62,7 @@ pub extern "C" fn lower_el_sync_entry(vector: u64, frame: *mut TrapFrame) {
     #[cfg(feature = "wake-profile")]
     let profile_entry = live_profile_entry(frame);
 
-    // This is the userspace syscall/fault boundary. It is deliberately separate
-    // from `sync_entry()`, whose SVC #0 ABI is reserved for controlled EL1 thread
-    // calls such as sleep, mailbox wait, exit, and join.
+    // Only lower-EL SVC dispatches syscalls. Scheduling uses direct switches.
     // SAFETY: exception assembly supplies the live frame for this entry.
     let frame = unsafe { live_trap_frame(frame) };
     let fault = if ec == esr::EC_SVC_AARCH64 {
@@ -132,7 +90,7 @@ pub extern "C" fn lower_el_sync_entry(vector: u64, frame: *mut TrapFrame) {
 fn live_profile_entry(frame: *const TrapFrame) -> u64 {
     // SAFETY: called only by live IRQ/lower-EL SVC entry before frame handoff.
     // Assembly allocated 288 bytes and initialized the +280 padding probe;
-    // saved contexts use +280 for the owner tag and never reach this helper.
+    // initial frames and kernel continuations never reach this helper.
     unsafe { frame.cast::<u8>().add(280).cast::<u64>().read() }
 }
 
@@ -148,17 +106,10 @@ fn handle_lower_el_user_fault(
         kernel::process::UserFaultKind::UnknownSyscall(_) => "unknown syscall",
         _ => "sync fault",
     };
-    // Diagnose the original frame before process termination can replace it.
+    // Diagnose the original frame before the terminal switch.
     // Successful SVC entry needs neither FAR nor a diagnostic frame copy.
     log_lower_el_user_fault(label, &fault, raw_esr, read_far_el1(), frame);
-    let frame_ptr = frame as *const TrapFrame;
-    // SAFETY: this cold path owns the same exception frame after syscall
-    // dispatch (if any) has released its exclusive active-context borrow.
-    let mut active = unsafe { context::active_context(frame) };
-    if kernel::process::kill_current_process_on_user_fault(&mut active, fault).is_ok() {
-        return;
-    }
-
+    let Err(_) = kernel::process::kill_current_process_on_user_fault(fault);
     match fault.kind {
         kernel::process::UserFaultKind::UnknownSyscall(nr) => {
             kernel::error!("exception: lower EL syscall fault without current process nr={nr}");
@@ -172,8 +123,7 @@ fn handle_lower_el_user_fault(
             );
         }
     }
-    drop(active);
-    exception_entry(vector, frame_ptr)
+    exception_entry(vector, frame)
 }
 
 /// Borrow the frame supplied by exception assembly for one entry invocation.

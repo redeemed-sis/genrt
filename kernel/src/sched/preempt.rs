@@ -1,5 +1,5 @@
 use crate::{
-    arch::ActiveContext,
+    sched::Handoff,
     time::{ExpiredEvents, QuantumUpdate, TimedEvent},
 };
 
@@ -23,16 +23,15 @@ pub(crate) fn direct_timed_wakes_for_test() -> usize {
     DIRECT_TIMED_WAKES.load(core::sync::atomic::Ordering::Relaxed)
 }
 
-/// Finish one bounded timer IRQ and optionally replace its return context.
+/// Finish one bounded timer IRQ and optionally select a thread.
 ///
 /// The time subsystem calls this after releasing the executing CPU's deadline
-/// queue. The operation may consume one deferred reschedule request and replace
-/// the live IRQ-return context, but it does not allocate.
+/// queue. The operation may consume one deferred reschedule request and prepare
+/// a switch after interrupt completion, but it does not allocate.
 ///
 /// # Arguments
 ///
-/// * `context` - Exclusive live timer IRQ context available for an optional
-///   scheduler handoff.
+/// * `context` - Deferred switch for the IRQ exit checkpoint.
 /// * `now` - Counter value sampled by the time subsystem for this interrupt.
 /// * `expired` - Fixed batch collected after releasing the local time owner.
 ///
@@ -46,7 +45,7 @@ pub(crate) fn direct_timed_wakes_for_test() -> usize {
 /// Panics if current CPU resolution, scheduler ownership, or a context-switch
 /// invariant is invalid.
 pub(crate) fn finish_timer_interrupt(
-    context: &mut ActiveContext<'_>,
+    context: &mut Handoff,
     now: u64,
     expired: &ExpiredEvents,
 ) -> QuantumUpdate {
@@ -59,7 +58,7 @@ pub(crate) fn finish_timer_interrupt(
         .finish_timer_interrupt(context, now, expired)
 }
 
-/// Finish one scheduler IPI and optionally replace its IRQ-return context.
+/// Finish one scheduler IPI and optionally select a thread.
 ///
 /// The target CPU consumes its coalesced notification, drains all published
 /// remote-ready work into the owner-local ready queue, and requests one normal
@@ -68,19 +67,18 @@ pub(crate) fn finish_timer_interrupt(
 ///
 /// # Arguments
 ///
-/// * `context` - Exclusive live scheduler-SGI context available for an
-///   optional existing scheduler handoff.
+/// * `context` - Deferred switch for the IRQ exit checkpoint.
 ///
 /// # Returns
 ///
-/// Returns after retaining the interrupted thread or installing the selected
-/// thread's saved context into `context`. GIC EOI remains architecture-owned.
+/// Returns after retaining the interrupted thread or recording a switch
+/// in `context`. GIC EOI remains architecture-owned.
 ///
 /// # Panics
 ///
 /// Panics if current CPU resolution, scheduler ownership, remote ingress, or a
 /// context-switch invariant is invalid.
-pub fn finish_scheduler_ipi(context: &mut ActiveContext<'_>) {
+pub fn finish_scheduler_ipi(context: &mut Handoff) {
     let cpu = current_cpu();
     scheduler_mut().on_cpu(cpu).finish_scheduler_ipi(context);
 }
@@ -108,8 +106,8 @@ pub(crate) fn validate_invariants_for_test() {
 
 /// Request one cooperative scheduler checkpoint.
 ///
-/// This requests, but does not itself require, a thread switch. The controlled
-/// sched-call checkpoint services the request when preemption is enabled; under
+/// This requests, but does not itself require, a thread switch. The direct
+/// checkpoint services the request when preemption is enabled; under
 /// `crate::sync::preempt::PreemptGuard` it returns with the request pending for the
 /// outermost guard drop. This operation allocates nothing and does not block.
 ///
@@ -119,7 +117,7 @@ pub(crate) fn validate_invariants_for_test() {
 /// pending because preemption remains disabled.
 pub fn yield_now() {
     crate::sync::preempt::request_reschedule();
-    crate::sched::call::preempt_checkpoint();
+    preempt_checkpoint();
 }
 
 /// Enter the currently selected scheduler thread context.
@@ -138,52 +136,27 @@ pub fn yield_now() {
 /// address-space activation fails.
 pub(crate) fn enter_running_thread() -> ! {
     let cpu = current_cpu();
-    let context = {
-        let mut scheduler = scheduler_mut();
-        scheduler.on_cpu(cpu).prepare_running_thread_entry()
-    };
-
-    // SAFETY: the scheduler lock above published this thread as the sole
-    // running owner and returned a pointer into preallocated thread storage.
-    // No scheduler operation can release or replace that running slot before
-    // the first context starts executing. The lock must be dropped before the
-    // diverging architecture entry, otherwise it would remain held forever.
-    unsafe { (&*context).enter() }
+    let mut handoff = Handoff::new();
+    scheduler_mut()
+        .on_cpu(cpu)
+        .prepare_running_thread_entry(&mut handoff);
+    handoff.run();
+    unreachable!("sched: bootstrap resumed")
 }
 
-/// Service one private EL1 preemption checkpoint against the active context.
-///
-/// This is a bounded, allocation-free scheduler safe point. It may replace
-/// `context` only after consuming a pending request at depth zero.
-///
-/// # Arguments
-///
-/// * `context` - Exclusive live EL1 sched-call context available for optional
-///   saved-context handoff.
-///
+/// Consume a pending task checkpoint unless excluded by a guard.
 /// # Returns
-///
-/// Returns after retaining the current context or replacing it with the next
-/// ready thread. It does not create a new reschedule request.
-pub(crate) fn on_preempt_checkpoint(context: &mut ActiveContext<'_>) {
-    let cpu = current_cpu();
-    scheduler_mut().on_cpu(cpu).preempt_checkpoint(context);
+/// On the original stack, with the original IRQ state. Allocation-free.
+pub(crate) fn preempt_checkpoint() {
+    let _irq = crate::sync::LocalIrqGuard::save_and_disable();
+    super::assert_task();
+    let mut handoff = Handoff::new();
+    scheduler_mut()
+        .on_cpu(current_cpu())
+        .preempt_checkpoint(&mut handoff);
+    handoff.run();
 }
 
-/// Validate that a sole current thread has no polling quantum event.
-///
-/// This QEMU-only check resolves the current CPU, takes bounded scheduler/time
-/// ownership, and confirms that remote-work liveness does not depend on a
-/// periodic scheduler deadline. It does not allocate or change scheduler state.
-///
-/// # Returns
-///
-/// Returns after validating the current thread's quantum-event absence.
-///
-/// # Panics
-///
-/// Panics when no thread is running or a quantum remains armed without a local
-/// runnable peer.
 #[cfg(feature = "qemu-test-smp-boot")]
 pub(crate) fn validate_no_polling_quantum_for_test() {
     let cpu = current_cpu();
@@ -201,7 +174,7 @@ pub(crate) fn validate_no_polling_quantum_for_test() {
 }
 
 impl CpuScheduler<'_> {
-    fn finish_scheduler_ipi(&mut self, context: &mut ActiveContext<'_>) {
+    fn finish_scheduler_ipi(&mut self, context: &mut Handoff) {
         self.transition_finalize_retired();
         if !self.state().online {
             return;
@@ -223,7 +196,7 @@ impl CpuScheduler<'_> {
 
     pub(super) fn finish_timer_interrupt(
         &mut self,
-        context: &mut ActiveContext<'_>,
+        context: &mut Handoff,
         now: u64,
         expired: &ExpiredEvents,
     ) -> QuantumUpdate {
@@ -304,9 +277,9 @@ impl CpuScheduler<'_> {
         }
     }
 
-    fn preempt_checkpoint(&mut self, context: &mut ActiveContext<'_>) {
+    fn preempt_checkpoint(&mut self, context: &mut Handoff) {
         self.transition_finalize_retired();
-        // Safe point: the private EL1 sched-call checkpoint owns the optional
+        // Safe point: the task checkpoint owns the optional
         // thread-context handoff. It acknowledges only an existing request.
         let online = self.state().online;
         if !crate::sync::preempt::consume_checkpoint_on(self.cpu(), online) {
@@ -345,16 +318,12 @@ impl CpuScheduler<'_> {
         }
     }
 
-    /// Publish first-entry state and return the stable saved context to enter.
-    ///
-    /// The caller must release scheduler ownership before invoking the
-    /// non-returning architecture entry on the returned pointer.
-    ///
+    /// Publish first-entry state before releasing scheduler ownership.
+    /// # Arguments
+    /// * `context` - Deferred first switch, with no outgoing thread to save.
     /// # Returns
-    ///
-    /// Returns a stable pointer into the preallocated running thread slot.
-    /// This bounded preparation does not allocate or perform the context entry.
-    pub(super) fn prepare_running_thread_entry(&mut self) -> *const crate::arch::SavedContext {
+    /// With the initial thread selected, without allocation or blocking.
+    pub(super) fn prepare_running_thread_entry(&mut self, context: &mut Handoff) {
         let running = self
             .running_thread()
             .unwrap_or_else(|| panic!("scheduler has no running thread"));
@@ -366,7 +335,7 @@ impl CpuScheduler<'_> {
         debug_assert_eq!(self.thread_state(running.index()), ThreadState::Running);
         self.activate_thread_address_space(running);
         self.state_mut().online = true;
-        self.saved_context(running) as *const crate::arch::SavedContext
+        context.select(self, None, running);
     }
 
     pub(super) fn running_thread(&self) -> Option<super::ThreadId> {
@@ -463,17 +432,16 @@ impl CpuScheduler<'_> {
         self.ensure_quantum_event(crate::time::now_counter);
     }
 
-    fn handoff_optional(&mut self, context: &mut ActiveContext<'_>) {
+    fn handoff_optional(&mut self, context: &mut Handoff) {
         let outcome = self.transition_optional_switch();
         self.handoff_selected(context, outcome);
     }
 
-    fn handoff_selected(&mut self, context: &mut ActiveContext<'_>, outcome: SwitchOutcome) {
+    fn handoff_selected(&mut self, context: &mut Handoff, outcome: SwitchOutcome) {
         let SwitchOutcome::Switch { from, to } = outcome else {
             return;
         };
-        self.saved_context_mut(from).save_from(context);
-        self.saved_context(to).restore_into(context);
+        context.select(self, Some(from), to);
         self.activate_thread_address_space(to);
         #[cfg(feature = "wake-profile")]
         crate::profile::context_restored(to);

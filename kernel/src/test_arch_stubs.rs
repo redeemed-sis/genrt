@@ -189,7 +189,7 @@ extern "C" fn arch_local_irq_restore(saved: u64) {
     IRQ_MASK_STATE.with(|state| state.set(saved as usize));
 }
 #[unsafe(no_mangle)]
-extern "C" fn arch_irq_state_allows_sched_call(_saved: u64) -> bool {
+extern "C" fn arch_irq_state_allows_preemption(_saved: u64) -> bool {
     true
 }
 #[unsafe(no_mangle)]
@@ -283,13 +283,8 @@ extern "C" fn arch_timer_disarm() {
     });
 }
 #[unsafe(no_mangle)]
-extern "C" fn arch_sched_call(_request: *const c_void) {
-    panic!("host test invoked private scheduler call")
-}
-
-#[unsafe(no_mangle)]
-extern "C" fn arch_saved_context_init_kernel(
-    _saved: *mut crate::arch::SavedContext,
+extern "C" fn arch_kernel_context_init_kernel(
+    _saved: *mut crate::arch::KernelContext,
     _stack_top: usize,
     _entry: usize,
     _arg: usize,
@@ -297,8 +292,8 @@ extern "C" fn arch_saved_context_init_kernel(
 ) {
 }
 #[unsafe(no_mangle)]
-extern "C" fn arch_saved_context_init_user(
-    _saved: *mut crate::arch::SavedContext,
+extern "C" fn arch_kernel_context_init_user(
+    _saved: *mut crate::arch::KernelContext,
     _entry: usize,
     _sp: usize,
     _kernel_sp: usize,
@@ -306,8 +301,8 @@ extern "C" fn arch_saved_context_init_user(
 ) {
 }
 #[unsafe(no_mangle)]
-extern "C" fn arch_saved_context_init_fork_child(
-    _saved: *mut crate::arch::SavedContext,
+extern "C" fn arch_kernel_context_init_fork_child(
+    _saved: *mut crate::arch::KernelContext,
     _active: *const c_void,
     _kernel_sp: usize,
 ) {
@@ -319,18 +314,25 @@ extern "C" fn arch_active_context_restart_syscall(_frame: *mut c_void) {}
 #[unsafe(no_mangle)]
 extern "C" fn arch_active_context_replace_user(_frame: *mut c_void, _entry: usize, _sp: usize) {}
 #[unsafe(no_mangle)]
-extern "C" fn arch_saved_context_save(
-    _saved: *mut crate::arch::SavedContext,
-    _active: *const c_void,
+extern "C" fn arch_switch_to(
+    _previous: *mut crate::arch::KernelContext,
+    _next: *const crate::arch::KernelContext,
 ) {
+    panic!("host test attempted a physical stack switch")
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn arch_activate_user_address_space(_root_pa: usize) -> u64 {
+    0
 }
 #[unsafe(no_mangle)]
-extern "C" fn arch_saved_context_restore(
-    _saved: *const crate::arch::SavedContext,
-    _active: *mut c_void,
-) {
+extern "C" fn arch_clear_user_address_space() -> u64 {
+    0
 }
+
 #[unsafe(no_mangle)]
-extern "C" fn arch_saved_context_enter(_saved: *const crate::arch::SavedContext) -> ! {
-    panic!("host test entered saved context")
+extern "C" fn arch_prepare_switch(
+    _previous: *mut crate::arch::KernelContext,
+    _next: *const crate::arch::KernelContext,
+) {
 }

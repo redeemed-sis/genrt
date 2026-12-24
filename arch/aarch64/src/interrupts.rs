@@ -115,9 +115,12 @@ pub(crate) fn send_ipi(index: usize) -> bool {
     <Selected as InterruptController>::send_ipi(index)
 }
 
-/// Dispatch one IRQ with exclusive live return frame `active`.
-/// Returns after source handling and acknowledgement without allocation.
-pub(crate) fn dispatch(active: &mut kernel::arch::ActiveContext<'_>) {
+/// Service one controller event under local IRQ exclusion.
+/// # Arguments
+/// * `active` - Deferred selection, applied by IRQ exit only after EOI.
+/// # Returns
+/// After source handling and acknowledgement, without allocation or blocking.
+pub(crate) fn dispatch(active: &mut kernel::sched::Handoff) {
     let Some((token, events)) = <Selected as InterruptController>::acknowledge() else {
         return;
     };

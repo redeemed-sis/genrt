@@ -1,7 +1,6 @@
 // AArch64 EL1 vector + trap frame save/restore path.
 // Contract with Rust:
-// - `irq_entry(*mut TrapFrame)` may update active frame for IRQ-return switching.
-// - `sync_entry(vector_id, *mut TrapFrame)` handles controlled synchronous kernel traps.
+// - IRQ and syscall frames stay on the originating kernel stack.
 // - `exception_entry(vector_id, *const TrapFrame)` is fatal and does not return.
 //
 // TrapFrame ABI (must match `trap_frame.rs`):
@@ -62,7 +61,6 @@
 .set SPSR_MODE_MASK, 0xf
 .set SPSR_MODE_EL0T, 0x0
 
-.set VECTOR_CURRENT_EL_SPX_SYNC, 4
 
 .macro VEC_ENTRY target
     b \target
@@ -208,14 +206,6 @@
     b 1b
 .endm
 
-.macro KERNEL_SYNC_VECTOR vec_id
-    SAVE_CURRENT_EL_TRAPFRAME
-    mov x0, #\vec_id
-    mov x1, sp
-    bl sync_entry
-    b trap_restore_and_eret
-.endm
-
 .macro LOWER_SYNC_VECTOR vec_id
     SAVE_LOWER_EL_TRAPFRAME
     mov x0, #\vec_id
@@ -276,7 +266,7 @@ trap_current_sp0_serror:
     FATAL_VECTOR 3
 
 trap_current_spx_sync:
-    KERNEL_SYNC_VECTOR VECTOR_CURRENT_EL_SPX_SYNC
+    FATAL_VECTOR 4
 
 trap_current_spx_irq:
     SAVE_CURRENT_EL_TRAPFRAME
@@ -314,16 +304,34 @@ trap_lower_el_aarch32_fiq:
 trap_lower_el_aarch32_serror:
     FATAL_LOWER_VECTOR 15
 
-.global arch_enter_saved_context
-.type arch_enter_saved_context, %function
-arch_enter_saved_context:
-    mov sp, x0
-    // Only the 280-byte frame prefix is a TrapFrame, not a live exception stack.
-    // Never call Rust using it as a stack or read exception padding from it.
-    .if GENRT_WAKE_PROFILE
-    b trap_restore_frame
-    .endif
+// x0 = outgoing continuation (null on first entry / exit), x1 = incoming.
+// IRQs stay masked. The selected stack resumes its own switch call or, on
+// first entry, returns to trap_restore_frame with SP at the initial frame.
+.global arch_switch_registers
+.type arch_switch_registers, %function
+arch_switch_registers:
+    cbz x0, 1f
+    stp x19, x20, [x0, #0]
+    stp x21, x22, [x0, #16]
+    stp x23, x24, [x0, #32]
+    stp x25, x26, [x0, #48]
+    stp x27, x28, [x0, #64]
+    stp x29, x30, [x0, #80]
+    mov x9, sp
+    str x9, [x0, #96]
+1:
+    ldp x19, x20, [x1, #0]
+    ldp x21, x22, [x1, #16]
+    ldp x23, x24, [x1, #32]
+    ldp x25, x26, [x1, #48]
+    ldp x27, x28, [x1, #64]
+    ldp x29, x30, [x1, #80]
+    ldr x9, [x1, #96]
+    mov sp, x9
+    ret
+.size arch_switch_registers, . - arch_switch_registers
 
+.global trap_restore_frame
 // Restore contract:
 // - EL1 frame:
 //     TF_SP is restored into current EL1 SP.

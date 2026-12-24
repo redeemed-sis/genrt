@@ -65,19 +65,18 @@ pub extern "C" fn arch_profile_task_irq_enable() -> u64 {
     arch_task_irq_enable()
 }
 
-/// Enable IRQs during finite task work under preemption exclusion.
+/// Enable IRQs for syscall execution on the current thread's stack.
 ///
 /// # Returns
-/// Opaque previous DAIF; caller restores it before releasing its guard.
+/// Opaque previous DAIF, restored on the same thread before exception return.
 ///
 /// # Safety
-/// Caller owns a synchronous task frame and holds PreemptGuard, with no shared
-/// lock held. It must not block or hand off before restoring the saved state.
+/// The task owns its live frame and holds no IRQ-shared lock. Critical
+/// transactions must exclude preemption explicitly; other work may suspend.
 #[unsafe(no_mangle)]
 pub extern "C" fn arch_task_irq_enable() -> u64 {
     let saved: u64;
-    // SAFETY: narrow task-context callers own DAIF under PreemptGuard and must
-    // restore this exact state before any blocking/terminal handoff.
+    // SAFETY: the task window restores this mask on its immutable home CPU.
     unsafe {
         asm!("mrs {saved}, DAIF", "msr DAIFClr, #2", "isb",
         saved = out(reg) saved, options(nostack, preserves_flags));
@@ -337,7 +336,7 @@ pub extern "C" fn arch_local_irq_restore(saved_daif: u64) {
 }
 
 #[unsafe(no_mangle)]
-/// Classify whether restoring an opaque saved IRQ state permits an EL1 sched call.
+/// Classify whether restoring an opaque saved IRQ state permits a task checkpoint.
 ///
 /// # Arguments
 ///
@@ -347,9 +346,9 @@ pub extern "C" fn arch_local_irq_restore(saved_daif: u64) {
 ///
 /// Returns `true` when IRQ delivery would be enabled after restoration. This
 /// is a register-only, allocation-free architecture classification.
-pub extern "C" fn arch_irq_state_allows_sched_call(saved_daif: u64) -> bool {
+pub extern "C" fn arch_irq_state_allows_preemption(saved_daif: u64) -> bool {
     // DAIF.I is bit 7. The generic kernel asks only whether restoring the saved
-    // state permits a controlled EL1 sched call; it never interprets DAIF.
+    // state permits a task checkpoint; it never interprets DAIF.
     (saved_daif & (1 << 7)) == 0
 }
 
@@ -481,21 +480,6 @@ pub extern "C" fn arch_timer_arm_deadline(deadline: u64) {
 pub extern "C" fn arch_timer_disarm() {
     // SAFETY: kernel explicitly disables the timer when no deadlines are pending.
     unsafe { timer::disable() }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn arch_sched_call(request: *const core::ffi::c_void) {
-    // SAFETY: `svc #0` raises a synchronous exception at the current EL. The
-    // EL1 vector path saves the current TrapFrame and routes the request pointer
-    // through `sync_entry()`. If the request blocks, execution resumes after this
-    // instruction when the thread is later woken.
-    unsafe {
-        asm!(
-            "svc #0",
-            in("x0") request,
-            options(nostack)
-        );
-    }
 }
 
 #[unsafe(no_mangle)]

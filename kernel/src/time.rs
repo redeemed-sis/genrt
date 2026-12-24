@@ -2,9 +2,9 @@ mod poll;
 pub use poll::{Deadline, PollClock};
 
 use crate::{
-    arch::ActiveContext,
     config::{KERNEL_CPU_CAPACITY, KERNEL_THREAD_CAPACITY},
     cpu::{self, CpuId},
+    sched::Handoff,
     sched::{ThreadId, WaitToken},
     sync::IrqSpinLock,
 };
@@ -715,7 +715,7 @@ pub(crate) fn event_pending(event: TimedEvent) -> bool {
     with_time(event.cpu(), |time| time.event_pending(event))
 }
 
-/// Dispatch expired timed events and complete scheduler IRQ-return handoff.
+/// Dispatch expired events and prepare a possible switch for IRQ exit.
 ///
 /// This IRQ path uses only bounded, preallocated state. It does not allocate,
 /// block, or extend the local IRQ-disabled interval with parsing, user copies,
@@ -723,8 +723,7 @@ pub(crate) fn event_pending(event: TimedEvent) -> bool {
 ///
 /// # Arguments
 ///
-/// * `context` - Exclusive live IRQ return context that the scheduler may save
-///   and replace after timed-event dispatch.
+/// * `context` - Deferred switch for the exit path after interrupt completion.
 ///
 /// # Returns
 ///
@@ -735,12 +734,14 @@ pub(crate) fn event_pending(event: TimedEvent) -> bool {
 ///
 /// Panics for invalid CPU/event ownership, nested timer dispatch, buffer
 /// exhaustion, or a scheduler handoff invariant violation.
-pub fn on_timer_interrupt(context: &mut ActiveContext<'_>) {
+pub fn on_timer_interrupt(context: &mut Handoff) {
     let cpu = current_cpu();
     crate::trace!("time: timer IRQ cpu={}", cpu.index());
 
     #[cfg(feature = "qemu-test-kernel-runtime")]
     crate::test_support::kernel_runtime::note_timer_irq();
+    #[cfg(feature = "qemu-test-smp-boot")]
+    crate::test_support::smp_boot::notify_from_timer(cpu);
 
     let mut owner = time_slot(cpu).lock();
     let Some(time) = owner.as_mut() else {

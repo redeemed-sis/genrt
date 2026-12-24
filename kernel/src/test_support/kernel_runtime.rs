@@ -105,13 +105,10 @@ pub(crate) const THREADS: [sched::StaticThread; 4] = [
 ///
 /// Panics if called more than once.
 pub(crate) fn init() {
-    if TEST_MAILBOX
-        .publish(Mailbox::with_capacity(1, THREADS.len() + 1))
-        .is_err()
-    {
+    if TEST_MAILBOX.publish(Mailbox::with_capacity(1)).is_err() {
         panic!("qemu-test: runtime fixtures initialized twice");
     }
-    if PREEMPT_GATE.publish(Mailbox::with_capacity(2, 2)).is_err() {
+    if PREEMPT_GATE.publish(Mailbox::with_capacity(2)).is_err() {
         panic!("qemu-test: preemption gate initialized twice");
     }
 }
@@ -309,11 +306,14 @@ fn coordinator(_arg: ThreadArg) -> usize {
     }
     protocol::pass("allocator-preemption-lifecycle");
 
-    super::scenario::Scenario::new("saved-context-transfer", saved_context_transfer).run();
+    super::scenario::Scenario::new("initial-context-frame", initial_context_frame).run();
     super::scenario::Scenario::new("user-root-idle-retention", user_root_idle_retention).run();
 
     protocol::case_start("post-test-liveness");
     sched::msleep(10);
+    if !sched::stack_margin_for_test() {
+        protocol::fail("post-test-liveness", "STACK_MARGIN");
+    }
     protocol::pass("post-test-liveness");
     protocol::done(SUITE)
 }
@@ -393,17 +393,17 @@ fn device_irq_dispatch() -> super::scenario::ScenarioResult {
     }
 }
 
-/// Exercise architecture frame copies without entering the patterned context.
-fn saved_context_transfer() -> super::scenario::ScenarioResult {
+/// Check initial frame placement and a zero user bank within guarded storage.
+fn initial_context_frame() -> super::scenario::ScenarioResult {
     unsafe extern "C" {
-        fn arch_context_copy_for_test() -> bool;
+        fn arch_initial_frame_for_test() -> bool;
     }
     // SAFETY: the architecture test owns all guarded frame storage and returns
     // a bounded boolean result without changing execution context or IRQ state.
-    if unsafe { arch_context_copy_for_test() } {
+    if unsafe { arch_initial_frame_for_test() } {
         Ok(())
     } else {
-        Err("FRAME_COPY_OR_GUARD")
+        Err("INITIAL_FRAME_OR_GUARD")
     }
 }
 
@@ -506,7 +506,7 @@ fn ready_queue_worker(_arg: ThreadArg) -> usize {
 }
 
 fn check_test_wait(mode: u64, expected: sched::WaitCause, case: &str) {
-    if crate::sched::call::test_wait(mode).cause() != expected {
+    if crate::sched::test_wait(mode) != expected {
         protocol::fail(case, "WRONG_CAUSE");
     }
     sched::validate_invariants_for_test();
@@ -545,8 +545,8 @@ fn run_blocked_first_wins(case: &str, first: sched::WaitCause, second: sched::Wa
 }
 
 fn exact_wait_worker(_arg: ThreadArg) -> usize {
-    let completion = crate::sched::call::test_wait(5);
-    WAIT_CAUSE_A.store(encode_wait_cause(completion.cause()), Ordering::Release);
+    let completion = crate::sched::test_wait(5);
+    WAIT_CAUSE_A.store(encode_wait_cause(completion), Ordering::Release);
     WAIT_WORKER_RUNS.fetch_add(1, Ordering::AcqRel);
     0
 }
@@ -584,11 +584,11 @@ fn run_late_timeout_against_next_wait() {
 }
 
 fn two_wait_worker(_arg: ThreadArg) -> usize {
-    let first = crate::sched::call::test_wait(5);
-    WAIT_CAUSE_A.store(encode_wait_cause(first.cause()), Ordering::Release);
+    let first = crate::sched::test_wait(5);
+    WAIT_CAUSE_A.store(encode_wait_cause(first), Ordering::Release);
     WAIT_WORKER_STAGE.store(1, Ordering::Release);
-    let second = crate::sched::call::test_wait(5);
-    WAIT_CAUSE_B.store(encode_wait_cause(second.cause()), Ordering::Release);
+    let second = crate::sched::test_wait(5);
+    WAIT_CAUSE_B.store(encode_wait_cause(second), Ordering::Release);
     WAIT_WORKER_STAGE.store(2, Ordering::Release);
     0
 }

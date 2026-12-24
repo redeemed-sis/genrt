@@ -1,37 +1,33 @@
 use core::{ffi::c_void, marker::PhantomData, ptr::NonNull};
 
-const SAVED_CONTEXT_PAYLOAD_BYTES: usize = 280;
-// The persistent context includes architecture-owned state not present in
-// the exception stack frame. The adapter checks both sizes independently.
-const SAVED_CONTEXT_STORAGE_BYTES: usize = 816;
-const SAVED_CONTEXT_STORAGE_ALIGN: usize = 16;
+const KERNEL_CONTEXT_STORAGE_BYTES: usize = 640;
+const KERNEL_CONTEXT_STORAGE_ALIGN: usize = 16;
 
 unsafe extern "C" {
     fn arch_active_context_set_syscall_result(frame: *mut c_void, value: isize);
     fn arch_active_context_restart_syscall(frame: *mut c_void);
     fn arch_active_context_replace_user(frame: *mut c_void, user_entry: usize, user_sp: usize);
-    fn arch_saved_context_init_kernel(
-        saved: *mut SavedContext,
+    fn arch_kernel_context_init_kernel(
+        saved: *mut KernelContext,
         stack_top: usize,
         entry_addr: usize,
         arg: usize,
         bootstrap_pc: usize,
     );
-    fn arch_saved_context_init_user(
-        saved: *mut SavedContext,
+    fn arch_kernel_context_init_user(
+        saved: *mut KernelContext,
         user_entry: usize,
         user_sp: usize,
         kernel_sp: usize,
         arg0: usize,
     );
-    fn arch_saved_context_init_fork_child(
-        saved: *mut SavedContext,
+    fn arch_kernel_context_init_fork_child(
+        saved: *mut KernelContext,
         active: *const c_void,
         child_kernel_sp: usize,
     );
-    fn arch_saved_context_save(saved: *mut SavedContext, active: *const c_void);
-    fn arch_saved_context_restore(saved: *const SavedContext, active: *mut c_void);
-    fn arch_saved_context_enter(saved: *const SavedContext) -> !;
+    fn arch_prepare_switch(previous: *mut KernelContext, next: *const KernelContext);
+    fn arch_switch_to(previous: *mut KernelContext, next: *const KernelContext);
 }
 
 /// Exclusive access to the live architecture exception frame.
@@ -135,26 +131,18 @@ impl<'a> ActiveContext<'a> {
 /// transfers ownership of the saved execution state. Construction and handoff
 /// operations are bounded and allocation-free.
 #[repr(C, align(16))]
-pub struct SavedContext {
-    storage: [u8; SAVED_CONTEXT_STORAGE_BYTES],
+pub struct KernelContext {
+    storage: [u8; KERNEL_CONTEXT_STORAGE_BYTES],
 }
 
-impl SavedContext {
-    /// Number of live frame bytes available at offset zero.
-    ///
-    /// # Returns
-    ///
-    /// This is the size of the shared frame prefix, not any additional
-    /// persistent register state held by the architecture adapter.
-    pub const PAYLOAD_BYTES: usize = SAVED_CONTEXT_PAYLOAD_BYTES;
-
+impl KernelContext {
     /// Total inline storage footprint, including the user register extension.
     ///
     /// # Returns
     ///
-    /// This associated constant is the exact size of `SavedContext` in a thread
+    /// This associated constant is the exact size of `KernelContext` in a thread
     /// slot.
-    pub const STORAGE_BYTES: usize = SAVED_CONTEXT_STORAGE_BYTES;
+    pub const STORAGE_BYTES: usize = KERNEL_CONTEXT_STORAGE_BYTES;
 
     /// Required alignment of scheduler-owned saved context storage.
     ///
@@ -162,13 +150,13 @@ impl SavedContext {
     ///
     /// This associated constant is the exact alignment architecture adapters
     /// may rely on.
-    pub const STORAGE_ALIGN: usize = SAVED_CONTEXT_STORAGE_ALIGN;
+    pub const STORAGE_ALIGN: usize = KERNEL_CONTEXT_STORAGE_ALIGN;
 
     /// Build the initial context for a kernel thread.
     ///
     /// # Arguments
     ///
-    /// * `stack_top` - Exclusive upper bound of the thread's kernel stack.
+    /// * `stack_top` - Unpublished, aligned kernel stack for initial entry.
     /// * `entry_addr` - Address of the kernel thread entry function.
     /// * `arg` - Raw [`crate::sched::ThreadArg`] payload for the entry function.
     /// * `bootstrap_pc` - Architecture return PC for the common thread bootstrap.
@@ -178,7 +166,7 @@ impl SavedContext {
     /// Returns an owned kernel-entry context. The operation is bounded and does
     /// not allocate, block, or alter IRQ state.
     pub(crate) fn kernel_entry(
-        stack_top: usize,
+        stack_top: &mut [u8],
         entry_addr: usize,
         arg: usize,
         bootstrap_pc: usize,
@@ -186,9 +174,15 @@ impl SavedContext {
         let mut saved = Self::zeroed();
         // SAFETY: `saved` is aligned opaque storage owned exclusively by this
         // constructor. The architecture compile-time contract verifies that
-        // its complete saved frame fits in the storage.
+        // the register layout fits and the initial frame fits below stack_top.
         unsafe {
-            arch_saved_context_init_kernel(&mut saved, stack_top, entry_addr, arg, bootstrap_pc);
+            arch_kernel_context_init_kernel(
+                &mut saved,
+                Self::top(stack_top),
+                entry_addr,
+                arg,
+                bootstrap_pc,
+            );
         }
         saved
     }
@@ -199,7 +193,7 @@ impl SavedContext {
     ///
     /// * `user_entry` - EL0 virtual address at which execution begins.
     /// * `user_sp` - Initial EL0 stack pointer.
-    /// * `kernel_sp` - EL1 exception stack pointer owned by the thread.
+    /// * `kernel_sp` - Unpublished, aligned exception stack owned by the thread.
     /// * `arg0` - Initial userspace argument register value.
     ///
     /// # Returns
@@ -209,14 +203,20 @@ impl SavedContext {
     pub(crate) fn user_entry(
         user_entry: usize,
         user_sp: usize,
-        kernel_sp: usize,
+        kernel_sp: &mut [u8],
         arg0: usize,
     ) -> Self {
         let mut saved = Self::zeroed();
         // SAFETY: the destination is exclusive, aligned, fully initialized
         // storage whose size is checked by the architecture adapter.
         unsafe {
-            arch_saved_context_init_user(&mut saved, user_entry, user_sp, kernel_sp, arg0);
+            arch_kernel_context_init_user(
+                &mut saved,
+                user_entry,
+                user_sp,
+                Self::top(kernel_sp),
+                arg0,
+            );
         }
         saved
     }
@@ -227,77 +227,72 @@ impl SavedContext {
     /// # Arguments
     ///
     /// * `parent` - Exclusively borrowed live parent syscall context.
-    /// * `child_kernel_sp` - EL1 exception stack pointer owned by the child.
+    /// * `child_kernel_sp` - Unpublished, aligned exception stack owned by the child.
     ///
     /// # Returns
     ///
     /// Returns an owned child context with architecture-defined fork return
     /// state. The operation is bounded and allocation-free.
-    pub(crate) fn fork_child(parent: &mut ActiveContext<'_>, child_kernel_sp: usize) -> Self {
+    pub(crate) fn fork_child(parent: &mut ActiveContext<'_>, child_kernel_sp: &mut [u8]) -> Self {
         let mut saved = Self::zeroed();
         // SAFETY: `parent` uniquely owns its live frame and `saved` uniquely
         // owns correctly sized/aligned destination storage.
         unsafe {
-            arch_saved_context_init_fork_child(&mut saved, parent.frame.as_ptr(), child_kernel_sp);
+            arch_kernel_context_init_fork_child(
+                &mut saved,
+                parent.frame.as_ptr(),
+                Self::top(child_kernel_sp),
+            );
         }
         saved
     }
 
-    /// Save the live frame and any user register bank on a committed switch.
-    ///
+    /// Transfer the user register banks during committed selection.
     /// # Arguments
-    ///
-    /// * `active` - Exclusively borrowed live context being switched out.
-    ///
+    /// * `previous` - Outgoing storage or null for first entry and exit.
+    /// * `next` - Storage of the selected thread.
     /// # Returns
-    ///
-    /// Returns no value. The operation performs a bounded architecture frame
-    /// copy and does not allocate, block, or alter IRQ state.
-    pub(crate) fn save_from(&mut self, active: &mut ActiveContext<'_>) {
-        // SAFETY: both contexts are exclusively borrowed and represent distinct
-        // architecture-owned live and scheduler-owned saved storage.
-        unsafe { arch_saved_context_save(self, active.frame.as_ptr()) }
+    /// After bounded register transfers. No allocation or blocking.
+    /// # Safety
+    /// Scheduler exclusion and IRQ mask must pin both contexts on this CPU
+    /// until selection is irrevocable. No user register use until switch.
+    pub(crate) unsafe fn prepare_switch(previous: *mut Self, next: *const Self) {
+        // SAFETY: caller provides the exclusive committed selection above.
+        unsafe { arch_prepare_switch(previous, next) }
     }
 
-    /// Install the selected frame and any user register bank before return.
-    ///
+    /// Switch kernel continuations without moving live exception frames.
     /// # Arguments
-    ///
-    /// * `active` - Exclusively borrowed live context that will resume the thread.
-    ///
+    /// * `previous` - Outgoing storage, null for initial or terminal entry.
+    /// * `next` - Selected suspended or initial continuation.
     /// # Returns
-    ///
-    /// Returns no value. The operation performs a bounded architecture frame
-    /// copy and does not allocate, block, or alter IRQ state.
-    pub(crate) fn restore_into(&self, active: &mut ActiveContext<'_>) {
-        // SAFETY: `self` contains a typed, initialized saved frame and `active`
-        // uniquely owns the writable live return frame.
-        unsafe { arch_saved_context_restore(self, active.frame.as_ptr()) }
+    /// Only when the original thread resumes. No allocation or IRQ change.
+    /// # Safety
+    /// Both stacks must be pinned on this CPU and exclusively transferred.
+    /// IRQs must remain masked and all owner locks must have been released.
+    pub(crate) unsafe fn switch_to(previous: *mut Self, next: *const Self) {
+        // SAFETY: the caller enforces the stack ownership contract above.
+        unsafe { arch_switch_to(previous, next) }
     }
 
-    /// Enter this saved context as the scheduler's first running thread.
-    ///
-    /// # Returns
-    ///
-    /// This function does not return. It transfers control to the architecture
-    /// restore path. The operation is bounded and allocation-free.
-    pub(crate) fn enter(&self) -> ! {
-        // SAFETY: typed construction guarantees an initialized saved frame and
-        // scheduler ownership keeps this inline storage stable while it runs.
-        unsafe { arch_saved_context_enter(self) }
+    fn top(stack: &mut [u8]) -> usize {
+        assert!(stack.len() >= 512);
+        let top = stack.as_mut_ptr() as usize + stack.len();
+        assert_eq!(top % Self::STORAGE_ALIGN, 0);
+        top
     }
 
     const fn zeroed() -> Self {
         Self {
-            storage: [0; SAVED_CONTEXT_STORAGE_BYTES],
+            storage: [0; KERNEL_CONTEXT_STORAGE_BYTES],
         }
     }
 }
 
 const _: () = {
-    assert!(core::mem::size_of::<SavedContext>() == SAVED_CONTEXT_STORAGE_BYTES);
-    assert!(core::mem::align_of::<SavedContext>() == SAVED_CONTEXT_STORAGE_ALIGN);
-    assert!(core::mem::offset_of!(SavedContext, storage) == 0);
+    assert!(core::mem::size_of::<KernelContext>() == KERNEL_CONTEXT_STORAGE_BYTES);
+    assert!(core::mem::align_of::<KernelContext>() == KERNEL_CONTEXT_STORAGE_ALIGN);
+    assert!(core::mem::offset_of!(KernelContext, storage) == 0);
 };
 
 /// Architecture-neutral decoded userspace syscall request.

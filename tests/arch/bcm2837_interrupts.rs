@@ -96,16 +96,14 @@ mod mmu {
         pa
     }
 }
-pub mod arch {
-    pub struct ActiveContext<'a>(pub &'a mut ());
-}
 pub mod sched {
-    pub fn finish_scheduler_ipi(_: &mut crate::arch::ActiveContext<'_>) {
+    pub struct Handoff;
+    pub fn finish_scheduler_ipi(_: &mut crate::sched::Handoff) {
         crate::record(crate::Event::Checkpoint);
     }
 }
 mod timer {
-    pub fn on_timer_irq(_: &mut crate::arch::ActiveContext<'_>) {
+    pub fn on_timer_irq(_: &mut crate::sched::Handoff) {
         crate::record(crate::Event::Timer);
     }
 }
@@ -208,7 +206,7 @@ fn mailbox_is_cleared_before_one_return_checkpoint() {
     ] {
         EVENTS.with_borrow_mut(Vec::clear);
         PENDING.with_borrow_mut(|value| *value = pending);
-        interrupts::dispatch(&mut arch::ActiveContext(&mut ()));
+        interrupts::dispatch(&mut sched::Handoff);
         expected.push(Event::Complete);
         EVENTS.with_borrow(|events| assert_eq!(*events, expected));
     }
@@ -253,7 +251,7 @@ fn cascade_snapshots_real_sources_once_and_masks_strays() {
     BANKS.with_borrow_mut(|b| *b = [1 << 19, 0, 1 << 25]);
     PENDING.with_borrow_mut(|v| *v = 1 << 9);
     EVENTS.with_borrow_mut(Vec::clear);
-    interrupts::dispatch(&mut arch::ActiveContext(&mut ()));
+    interrupts::dispatch(&mut sched::Handoff);
     EVENTS.with_borrow(|events| {
         assert_eq!(
             *events,
@@ -264,7 +262,7 @@ fn cascade_snapshots_real_sources_once_and_masks_strays() {
     BANKS.with_borrow_mut(|b| *b = [(1 << 19) | 0x302, 1 << 29, (1 << 25) | (1 << 24)]);
     PENDING.with_borrow_mut(|v| *v = (1 << 9) | 16 | 2);
     EVENTS.with_borrow_mut(Vec::clear);
-    interrupts::dispatch(&mut arch::ActiveContext(&mut ()));
+    interrupts::dispatch(&mut sched::Handoff);
     EVENTS.with_borrow(|events| {
         assert_eq!(
             *events,
@@ -325,7 +323,7 @@ fn secondary_registers_and_mailboxes_are_owner_local() {
         assert!(interrupts::init_local());
         assert!(interrupts::send_ipi(cpu));
         PENDING.with_borrow_mut(|value| *value = 16 | (1 << 9));
-        interrupts::dispatch(&mut arch::ActiveContext(&mut ()));
+        interrupts::dispatch(&mut sched::Handoff);
         EVENTS.with_borrow(|events| {
             assert_eq!(
                 *events,

@@ -6,7 +6,7 @@ use crate::{
     cpu,
     ipc::Mailbox,
     sched,
-    sync::{IrqSpinLock, LocalIrqGuard},
+    sync::{Completion, IrqSpinLock, LocalIrqGuard, WaitQueue},
     time,
 };
 
@@ -48,6 +48,8 @@ scenario::kernel_test_suite! {
         "remote-ipi-coalescing" => remote_ipi_coalescing,
         "cross-cpu-mailbox-wake" => cross_cpu_mailbox_wake,
         "per-cpu-timer-deadlines" => per_cpu_timer_deadlines,
+        "direct-waits" => direct_waits,
+        "preemptible-waitpid" => preemptible_waitpid,
     ],
 }
 
@@ -244,7 +246,7 @@ fn remote_ipi_coalescing() -> ScenarioResult {
 /// `Err("MAILBOX_VALUE")` when payload ownership is corrupted.
 fn cross_cpu_mailbox_wake() -> ScenarioResult {
     let cpu1 = cpu_id(1);
-    let mailbox = Mailbox::with_capacity(1, 1);
+    let mailbox = Mailbox::with_capacity(1);
     let receiver = spawn_on_arg(
         cpu1,
         mailbox_receiver,
@@ -539,4 +541,160 @@ fn assert_current_cpu_home(expected: cpu::CpuId, case: &str) {
 fn cpu_id(index: usize) -> cpu::CpuId {
     cpu::CpuId::from_index(index)
         .unwrap_or_else(|| protocol::fail("per-cpu-scheduler-state", "CPU_INDEX"))
+}
+
+static AVAILABLE: AtomicUsize = AtomicUsize::new(0);
+static CLAIMS: AtomicUsize = AtomicUsize::new(0);
+static READABLE: WaitQueue = WaitQueue::new();
+static IRQ_DONE: Completion = Completion::new();
+static IRQ_ARMED: AtomicUsize = AtomicUsize::new(0);
+
+/// Publish a remote operation result from CPU0's next actual timer IRQ.
+/// # Arguments
+/// * `cpu` - Executing CPU, sampled before timer queue ownership.
+/// # Returns
+/// After bounded notification, without switching or allocating.
+pub(crate) fn notify_from_timer(cpu: cpu::CpuId) {
+    if cpu.index() == 0 && IRQ_ARMED.swap(0, Ordering::AcqRel) == 1 {
+        IRQ_DONE.complete();
+    }
+}
+
+fn direct_waits() -> ScenarioResult {
+    let mut readers = [None; 3];
+    for (index, reader) in readers.iter_mut().enumerate() {
+        *reader = Some(spawn_on(cpu_id(index + 1), |_| {
+            let deadline = time::now_counter() + time::ms_to_counts(WORKER_TIMEOUT_MS);
+            loop {
+                if !READABLE.wait_until_counter(deadline, || AVAILABLE.load(Ordering::Acquire) > 0)
+                {
+                    return 0;
+                }
+                if AVAILABLE
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+                    .is_ok()
+                {
+                    CLAIMS.fetch_add(1, Ordering::Release);
+                    return 1;
+                }
+            }
+        })?);
+    }
+    let deadline = time::uptime_ms() + WORKER_TIMEOUT_MS;
+    while readers
+        .iter()
+        .flatten()
+        .filter(|&&id| sched::blocked_for_test(id))
+        .count()
+        != 3
+    {
+        if time::uptime_ms() >= deadline {
+            return Err("QUEUE_REGISTRATION");
+        }
+    }
+    // A broadcast with one item forces the other consumers to re-register.
+    AVAILABLE.store(1, Ordering::Release);
+    if READABLE.wake_all() != 3 {
+        return Err("BROADCAST");
+    }
+    wait_for_flag(&CLAIMS, "NO_CLAIM")?;
+    while readers
+        .iter()
+        .flatten()
+        .filter(|&&id| sched::blocked_for_test(id))
+        .count()
+        != 2
+    {
+        if time::uptime_ms() >= deadline {
+            return Err("NO_RETRY");
+        }
+    }
+    AVAILABLE.store(2, Ordering::Release);
+    if !READABLE.wake_one() || !READABLE.wake_one() {
+        return Err("WAKE_ONE");
+    }
+    for id in readers.into_iter().flatten() {
+        if sched::thread_join(id) != Ok(1) {
+            return Err("CLAIM_TIMEOUT");
+        }
+    }
+    if CLAIMS.load(Ordering::Acquire) != 3 || READABLE.len_for_test() != 0 {
+        return Err("CLEANUP");
+    }
+
+    let remote = spawn_on(cpu_id(1), |_| {
+        let old = Completion::new();
+        if old.wait_timeout(time::ms_to_counts(1)) {
+            return 0;
+        }
+        // The stale signal must neither complete a different operation nor
+        // consume its eventual interrupt.
+        if !old.complete() || old.complete() || IRQ_DONE.wait_timeout(0) {
+            return 0;
+        }
+        usize::from(IRQ_DONE.wait_timeout(time::ms_to_counts(WORKER_TIMEOUT_MS)))
+    })?;
+    let deadline = time::uptime_ms() + WORKER_TIMEOUT_MS;
+    while !IRQ_DONE.has_waiter_for_test() || !sched::blocked_for_test(remote) {
+        if time::uptime_ms() >= deadline {
+            return Err("IRQ_REGISTRATION");
+        }
+    }
+    IRQ_ARMED.store(1, Ordering::Release);
+    sched::msleep(2);
+    if sched::thread_join(remote) != Ok(1) {
+        return Err("IRQ_WAKE");
+    }
+    Ok(())
+}
+
+static WAITPID_ENTRIES: AtomicUsize = AtomicUsize::new(0);
+static SYSCALL_PEER: AtomicUsize = AtomicUsize::new(0);
+
+/// Force an IRQ-driven switch inside the parent's waitpid handler.
+/// # Returns
+/// After a CPU0 peer ran, without a voluntary yield during the observation.
+/// # Panics
+/// If the test cannot start a peer or observe preemption before the deadline.
+pub(crate) fn probe_waitpid_entry() {
+    WAITPID_ENTRIES.fetch_add(1, Ordering::Relaxed);
+    let mut sentinel = [0x39u64; 32];
+    core::hint::black_box(&mut sentinel);
+    let peer = spawn_on(cpu_id(0), |_| {
+        SYSCALL_PEER.store(1, Ordering::Release);
+        0
+    })
+    .expect("syscall peer");
+    wait_for_flag(&SYSCALL_PEER, "NO_IRQ_PREEMPT").expect("preemptible syscall");
+    assert_eq!(sched::thread_join(peer), Ok(0));
+    assert_eq!(core::hint::black_box(sentinel), [0x39; 32]);
+}
+
+/// Delay CPU1 exit until CPU0 has committed its blocking join.
+/// # Returns
+/// After bounded test-only task sleeps; no allocation.
+/// # Panics
+/// If no parent wait arrives before the deadline.
+pub(crate) fn gate_child_exit() {
+    if cpu::current_id() == Ok(cpu_id(1)) {
+        let _window = crate::sync::task::SyscallWindow::enter();
+        let limit = time::uptime_ms() + WORKER_TIMEOUT_MS;
+        while !sched::joined_for_test() {
+            assert!(time::uptime_ms() < limit, "parent did not block");
+            sched::msleep(1);
+        }
+    }
+}
+
+fn preemptible_waitpid() -> ScenarioResult {
+    let pid = crate::process::spawn_first_user_process().map_err(|_| "SPAWN_PARENT")?;
+    if crate::process::process_join(pid) != Ok(crate::process::ProcessExitStatus::Exited(0))
+        || WAITPID_ENTRIES.load(Ordering::Relaxed) != 1
+    {
+        return Err("WAITPID_RESUME");
+    }
+    if !sched::stack_margin_for_test() {
+        return Err("STACK_MARGIN");
+    }
+    Ok(())
 }

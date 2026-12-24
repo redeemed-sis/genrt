@@ -1,12 +1,23 @@
 #include <stdlib.h>
 #include <time.h>
 #include <unistd.h>
+#include <sched.h>
+#include <syscall.h>
 
 /* The kernel coordinator is blocked on process_join. This is the only runnable
  * non-idle thread during each sleep: every wake must retain its immutable root.
  * The coordinator checks actual MMU write counts and final resource cleanup. */
 int main(void) {
     volatile unsigned long guard = 0x12345678;
+    /* The SMP coordinator exercises the same binary on a four-CPU guest.
+     * CPU1 cannot exit until its parent has suspended inside waitpid. */
+    if (sched_setforkaffinity(1) == 0) {
+        pid_t child = fork();
+        if (child == 0) return 37;
+        int status = 0;
+        return child < 0 || waitpid(child, &status, 0) != child
+            || !WIFEXITED(status) || WEXITSTATUS(status) != 37 || guard != 0x12345678;
+    }
     const struct timespec duration = {.tv_sec = 0, .tv_nsec = 1000000};
     for (unsigned i = 0; i < 32; i++) {
         struct timespec before, after;

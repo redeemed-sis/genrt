@@ -7,7 +7,7 @@
 use alloc::{boxed::Box, vec::Vec};
 
 use crate::{
-    arch::SavedContext,
+    arch::KernelContext,
     cpu::CpuId,
     memory::{user::OwnedUserStack, vm::AddressSpaceId},
 };
@@ -65,13 +65,9 @@ pub(crate) enum SwitchOutcome {
 
 #[repr(C, align(16))]
 struct OwnedKernelStack {
-    bytes: [u8; THREAD_STACK_SIZE],
-}
-
-impl OwnedKernelStack {
-    fn top(&self) -> usize {
-        self.bytes.as_ptr() as usize + THREAD_STACK_SIZE
-    }
+    bytes: core::cell::UnsafeCell<[u8; THREAD_STACK_SIZE]>,
+    // Remains stable across scheduler unlock and stack suspension.
+    context: core::cell::UnsafeCell<KernelContext>,
 }
 
 struct Thread {
@@ -85,7 +81,6 @@ struct Thread {
     user: Option<UserThreadResources>,
     wait: WaitMetadata,
     stack: Box<OwnedKernelStack>,
-    context: SavedContext,
 }
 
 struct ThreadSlot {
@@ -159,13 +154,16 @@ impl ThreadTable {
 
 fn boxed_zeroed_stack() -> Box<OwnedKernelStack> {
     let mut boxed = Box::<OwnedKernelStack>::new_uninit();
-    // SAFETY: OwnedKernelStack is a byte array whose all-zero value is valid.
+    // SAFETY: Both UnsafeCells contain only aligned byte storage; zero is
+    // valid for the stack bytes and opaque, unpublished continuation.
     unsafe {
         core::ptr::write_bytes(
             boxed.as_mut_ptr().cast::<u8>(),
             0,
             core::mem::size_of::<OwnedKernelStack>(),
         );
+        #[cfg(any(feature = "qemu-test-kernel-runtime", feature = "qemu-test-smp-boot"))]
+        core::ptr::write_bytes(boxed.as_mut_ptr().cast::<u8>(), 0xa5, THREAD_STACK_SIZE);
         boxed.assume_init()
     }
 }
@@ -256,12 +254,8 @@ impl CpuScheduler<'_> {
         arg: thread::ThreadArg,
         idle: bool,
     ) {
-        let context = SavedContext::kernel_entry(
-            self.lifecycle.slots[id]
-                .stack
-                .as_ref()
-                .unwrap_or_else(|| panic!("sched: bootstrap slot {id} has no stack"))
-                .top(),
+        let context = KernelContext::kernel_entry(
+            self.free_stack(id),
             entry as *const () as usize,
             arg.as_usize(),
             thread::thread_entry_bootstrap as *const () as usize,
@@ -283,7 +277,7 @@ impl CpuScheduler<'_> {
         &mut self,
         home_cpu: CpuId,
         id: usize,
-        context: SavedContext,
+        context: KernelContext,
         user: Option<UserThreadResources>,
         joinable: bool,
     ) -> ThreadId {
@@ -313,7 +307,7 @@ impl CpuScheduler<'_> {
         &mut self,
         home_cpu: CpuId,
         id: usize,
-        context: SavedContext,
+        context: KernelContext,
         user: Option<UserThreadResources>,
         joinable: bool,
         on_pre_ready: F,
@@ -348,7 +342,7 @@ impl CpuScheduler<'_> {
         &mut self,
         home_cpu: CpuId,
         id: usize,
-        context: SavedContext,
+        context: KernelContext,
         user: Option<UserThreadResources>,
         joinable: bool,
         generation: u32,
@@ -363,10 +357,11 @@ impl CpuScheduler<'_> {
         if slot.thread.is_some() {
             panic!("sched: publish into occupied slot {id}");
         }
-        let stack = slot
+        let mut stack = slot
             .stack
             .take()
             .unwrap_or_else(|| panic!("sched: free slot {id} has no kernel stack"));
+        *stack.context.get_mut() = context;
         slot.generation = generation;
         slot.thread = Some(Thread {
             home_cpu,
@@ -379,7 +374,6 @@ impl CpuScheduler<'_> {
             user,
             wait: WaitMetadata::with_next_sequence(slot.next_wait_sequence),
             stack,
-            context,
         });
         let thread_id = self.thread_id(id);
         if let Some(address_space) = self.thread_address_space(id) {
@@ -957,26 +951,29 @@ impl Scheduler {
             .map(UserThreadResources::stack)
     }
 
-    pub(super) fn saved_context(&self, id: ThreadId) -> &SavedContext {
-        &self.thread(id.index()).context
+    #[cfg(any(feature = "qemu-test-kernel-runtime", feature = "qemu-test-smp-boot"))]
+    pub(super) fn stack_bases(&self) -> [usize; crate::config::KERNEL_THREAD_CAPACITY] {
+        core::array::from_fn(|i| {
+            let slot = &self.lifecycle.slots[i];
+            let stack = slot
+                .stack
+                .as_ref()
+                .unwrap_or_else(|| &slot.thread.as_ref().unwrap().stack);
+            stack.bytes.get() as usize
+        })
     }
 
-    pub(super) fn saved_context_mut(&mut self, id: ThreadId) -> &mut SavedContext {
-        &mut self.thread_mut(id.index()).context
+    pub(super) fn kernel_context(&self, id: ThreadId) -> *mut KernelContext {
+        self.thread(id.index()).stack.context.get()
     }
 
-    pub(super) fn stack_top(&self, id: usize) -> usize {
+    pub(super) fn free_stack(&mut self, id: usize) -> &mut [u8] {
         self.lifecycle.slots[id]
-            .thread
-            .as_ref()
-            .map(|thread| thread.stack.top())
-            .or_else(|| {
-                self.lifecycle.slots[id]
-                    .stack
-                    .as_ref()
-                    .map(|stack| stack.top())
-            })
-            .unwrap_or_else(|| panic!("sched: slot {id} has no kernel stack"))
+            .stack
+            .as_mut()
+            .expect("unpublished stack")
+            .bytes
+            .get_mut()
     }
 
     pub(super) fn thread_joinable(&self, id: usize) -> bool {
@@ -1315,7 +1312,7 @@ mod tests {
     }
 
     fn publish_joinable(scheduler: &mut Scheduler, slot: usize) -> ThreadId {
-        let context = SavedContext::kernel_entry(scheduler.stack_top(slot), 0, 0, 0);
+        let context = KernelContext::kernel_entry(scheduler.free_stack(slot), 0, 0, 0);
         scheduler
             .on_cpu(CPU0)
             .transition_publish_runtime(CPU0, slot, context, None, true)
@@ -1358,9 +1355,8 @@ mod tests {
     fn idle_timed_wake_preserves_exact_wait_and_context_ownership() {
         for automatic in [false, true] {
             let (mut scheduler, token, idle) = idle_with_blocked_wait(automatic);
-            let idle_context = &scheduler.thread(idle.index()).context as *const SavedContext;
-            let worker_context =
-                &scheduler.thread(token.thread().index()).context as *const SavedContext;
+            let idle_context = scheduler.thread(idle.index()).stack.context.get();
+            let worker_context = scheduler.thread(token.thread().index()).stack.context.get();
             assert_eq!(
                 scheduler
                     .on_cpu(CPU0)
@@ -1378,11 +1374,11 @@ mod tests {
                 ThreadState::Running
             );
             assert_eq!(
-                &scheduler.thread(idle.index()).context as *const SavedContext,
+                scheduler.thread(idle.index()).stack.context.get(),
                 idle_context
             );
             assert_eq!(
-                &scheduler.thread(token.thread().index()).context as *const SavedContext,
+                scheduler.thread(token.thread().index()).stack.context.get(),
                 worker_context
             );
             if automatic {
@@ -1468,7 +1464,7 @@ mod tests {
             let (mut scheduler, token, idle) = idle_with_blocked_wait(false);
             if remote {
                 let slot = scheduler.take_free_slot().unwrap();
-                let context = SavedContext::kernel_entry(scheduler.stack_top(slot), 0, 0, 0);
+                let context = KernelContext::kernel_entry(scheduler.free_stack(slot), 0, 0, 0);
                 scheduler
                     .on_cpu(CpuId::from_index(1).unwrap())
                     .transition_publish_runtime(CPU0, slot, context, None, true);
@@ -1502,7 +1498,7 @@ mod tests {
             .unwrap();
         scheduler.cpus[cpu1.index()].online = true;
         let slot = scheduler.take_free_slot().unwrap();
-        let context = SavedContext::kernel_entry(scheduler.stack_top(slot), 0, 0, 0);
+        let context = KernelContext::kernel_entry(scheduler.free_stack(slot), 0, 0, 0);
         let thread = scheduler
             .on_cpu(CPU0)
             .transition_publish_runtime(cpu1, slot, context, None, true);
@@ -1532,7 +1528,7 @@ mod tests {
 
         for _ in 0..2 {
             let slot = scheduler.take_free_slot().unwrap();
-            let context = SavedContext::kernel_entry(scheduler.stack_top(slot), 0, 0, 0);
+            let context = KernelContext::kernel_entry(scheduler.free_stack(slot), 0, 0, 0);
             scheduler
                 .on_cpu(CPU0)
                 .transition_publish_runtime(cpu1, slot, context, None, true);
@@ -1545,7 +1541,7 @@ mod tests {
         assert!(!scheduler.scheduler_ipi_pending[cpu1.index()]);
 
         let slot = scheduler.take_free_slot().unwrap();
-        let context = SavedContext::kernel_entry(scheduler.stack_top(slot), 0, 0, 0);
+        let context = KernelContext::kernel_entry(scheduler.free_stack(slot), 0, 0, 0);
         scheduler
             .on_cpu(CPU0)
             .transition_publish_runtime(cpu1, slot, context, None, true);

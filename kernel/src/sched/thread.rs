@@ -1,16 +1,14 @@
 use core::mem;
 
 use crate::{
-    arch::{ActiveContext, SavedContext},
+    arch::{ActiveContext, KernelContext},
     cpu::{self, CpuId},
     memory::{user::OwnedUserStack, vm::AddressSpaceId},
     sync::LocalIrqGuard,
 };
 
 use super::{
-    CommitResult, CpuScheduler, ThreadId,
-    call::SchedCallWaitOutput,
-    current_cpu, scheduler_mut,
+    CommitResult, CpuScheduler, Handoff, ThreadId, current_cpu, scheduler_mut,
     transition::{SwitchOutcome, ThreadState, UserThreadResources},
     try_scheduler_mut,
 };
@@ -221,19 +219,47 @@ pub fn thread_spawn(
     scheduler.on_cpu(cpu).spawn_thread(entry, arg, attrs)
 }
 
+/// Retire the current non-idle thread and transfer to its successor.
+/// # Arguments
+/// * `code` - Result to publish to the sole joiner, if any.
+/// # Returns
+/// Never returns. The switch masks IRQs and allocates nothing.
+/// # Panics
+/// On interrupt entry, preemption exclusion or invalid lifecycle state.
 pub fn thread_exit(code: usize) -> ! {
-    crate::sched::call::thread_exit(code)
+    let _irq = LocalIrqGuard::save_and_disable();
+    super::assert_task();
+    crate::sync::preempt::assert_preemption_enabled("thread exit");
+    let mut handoff = Handoff::new();
+    scheduler_mut()
+        .on_cpu(current_cpu())
+        .exit_current(&mut handoff, code);
+    handoff.run();
+    unreachable!("sched: terminal context resumed")
 }
 
+/// Wait for one thread to leave its stack and consume its exit status.
+/// # Arguments
+/// * `id` - Generation-bearing target. Call from task context without locks.
+/// # Returns
+/// Exit code. May suspend the caller. No allocation; any extracted user stack
+/// is released after scheduler and IRQ guards have been dropped.
+/// # Errors
+/// Returns [`JoinError`] for an absent scheduler, stale, detached, idle or
+/// self target, or a target which already has a joiner.
+/// # Panics
+/// On interrupt entry, blocking under preemption exclusion or broken invariants.
 pub fn thread_join(id: ThreadId) -> core::result::Result<usize, JoinError> {
     {
-        let _irq_guard = LocalIrqGuard::save_and_disable();
-        if try_scheduler_mut().is_none() {
-            return Err(JoinError::SchedulerNotInitialized);
-        }
+        let _irq = LocalIrqGuard::save_and_disable();
+        super::assert_task();
+        let mut handoff = Handoff::new();
+        try_scheduler_mut()
+            .ok_or(JoinError::SchedulerNotInitialized)?
+            .on_cpu(current_cpu())
+            .join_thread(&mut handoff, id);
+        handoff.run();
     }
-
-    crate::sched::call::thread_join(id);
     let (result, reaped_user) = take_current_join_result_irqsave();
     drop(reaped_user);
     result
@@ -423,59 +449,6 @@ pub(crate) fn replace_current_user_resources(
         .replace_current_user_resources(address_space, stack)
 }
 
-/// Terminate the current thread and replace its live return context.
-///
-/// # Arguments
-///
-/// * `context` - Exclusive live context replaced with the next runnable saved
-///   frame.
-/// * `code` - Thread exit result retained for join semantics when applicable.
-///
-/// # Returns
-///
-/// Returns only to the exception handler after frame replacement; the exiting
-/// thread does not resume. This path does not allocate.
-///
-/// # Panics
-///
-/// Panics when no non-idle thread is currently running or a
-/// [`crate::sync::preempt::PreemptGuard`] is active before terminal state changes.
-pub(crate) fn on_thread_exit_sync(context: &mut ActiveContext<'_>, code: usize) {
-    let cpu = current_cpu();
-    // Safe point: terminal handoff is permitted only after this enabled-state
-    // assertion, before the exiting thread's scheduler state is changed.
-    crate::sync::preempt::assert_preemption_enabled_on(cpu, "thread exit state change");
-    scheduler_mut().on_cpu(cpu).exit_current(context, code);
-}
-
-/// Complete immediately or block the current thread joining `target`.
-///
-/// # Arguments
-///
-/// * `context` - Exclusive live sched-call context used only if the join blocks.
-/// * `target` - Generation-checked thread identity to join.
-/// * `output` - Stack-owned sched-call output that retains the exact join token
-///   across a blocked resume.
-///
-/// # Returns
-///
-/// Returns after recording an immediate result or after the blocked joiner is
-/// resumed. This bounded path does not allocate.
-///
-/// # Panics
-///
-/// Panics when scheduler running-state invariants are absent.
-pub(crate) fn on_thread_join_sync(
-    context: &mut ActiveContext<'_>,
-    target: ThreadId,
-    output: &mut SchedCallWaitOutput,
-) {
-    let cpu = current_cpu();
-    scheduler_mut()
-        .on_cpu(cpu)
-        .join_thread(context, target, output);
-}
-
 impl CpuScheduler<'_> {
     fn resolve_affinity(
         &self,
@@ -505,8 +478,8 @@ impl CpuScheduler<'_> {
         let Some(id) = self.take_free_slot() else {
             return Err(SpawnError::NoThreadSlots);
         };
-        let context = SavedContext::kernel_entry(
-            self.stack_top(id),
+        let context = KernelContext::kernel_entry(
+            self.free_stack(id),
             entry as *const () as usize,
             arg.as_usize(),
             thread_entry_bootstrap as *const () as usize,
@@ -546,7 +519,7 @@ impl CpuScheduler<'_> {
         let Some(id) = self.take_free_slot() else {
             return Err((SpawnError::NoThreadSlots, stack));
         };
-        let context = SavedContext::user_entry(user_entry, user_sp, self.stack_top(id), arg0);
+        let context = KernelContext::user_entry(user_entry, user_sp, self.free_stack(id), arg0);
 
         let thread_id = self.transition_publish_runtime_with_pre_ready(
             target_cpu,
@@ -584,7 +557,7 @@ impl CpuScheduler<'_> {
         let Some(id) = self.take_free_slot() else {
             return Err((SpawnError::NoThreadSlots, stack));
         };
-        let child_context = SavedContext::fork_child(context, self.stack_top(id));
+        let child_context = KernelContext::fork_child(context, self.free_stack(id));
 
         let thread_id = self.transition_publish_runtime_with_pre_ready(
             target_cpu,
@@ -599,7 +572,7 @@ impl CpuScheduler<'_> {
         Ok(thread_id)
     }
 
-    fn exit_current(&mut self, context: &mut ActiveContext<'_>, code: usize) {
+    fn exit_current(&mut self, context: &mut Handoff, code: usize) {
         self.transition_finalize_retired();
         let SwitchOutcome::Switch {
             from: exited,
@@ -616,7 +589,7 @@ impl CpuScheduler<'_> {
             unsafe { crate::memory::vm::clear_user_address_space() }
                 .unwrap_or_else(|err| panic!("thread: exit TTBR0 detach failed: {err:?}"));
         }
-        self.saved_context(next).restore_into(context);
+        context.select(self, None, next);
         self.activate_thread_address_space(next);
         #[cfg(feature = "wake-profile")]
         crate::profile::context_restored(next);
@@ -624,12 +597,7 @@ impl CpuScheduler<'_> {
         crate::debug!("thread: exited id={exited} code={code}");
     }
 
-    fn join_thread(
-        &mut self,
-        context: &mut ActiveContext<'_>,
-        target: ThreadId,
-        output: &mut SchedCallWaitOutput,
-    ) {
+    fn join_thread(&mut self, context: &mut Handoff, target: ThreadId) {
         self.transition_finalize_retired();
         let current = self
             .running_thread()
@@ -684,13 +652,12 @@ impl CpuScheduler<'_> {
         }
 
         crate::sync::preempt::assert_preemption_enabled_on(self.cpu(), "thread joiner publication");
-        let prepared = self.transition_prepare_wait();
+        let prepared = self.transition_prepare_automatic_wait();
         let token = prepared.token();
-        output.record_token(token);
         self.thread_set_joiner(target_slot, token);
         match self.commit_prepared_wait(context, prepared) {
             CommitResult::Blocked(_) => {}
-            CommitResult::Early(cause) => output.record_early(cause),
+            CommitResult::Early(_) => unreachable!("join committed under scheduler lock"),
             CommitResult::Stale => panic!("thread: join wait became stale before commit"),
         }
         crate::debug!("thread: join blocking current={current_thread} target={target}");

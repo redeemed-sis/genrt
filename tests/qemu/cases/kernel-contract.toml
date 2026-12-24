@@ -131,7 +131,7 @@ subject = "allocator-preemption-lifecycle"
 [[steps]]
 action = "expect_case"
 producer = "kernel"
-subject = "saved-context-transfer"
+subject = "initial-context-frame"
 
 [[steps]]
 action = "expect_case"

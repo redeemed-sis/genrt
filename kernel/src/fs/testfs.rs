@@ -76,12 +76,12 @@ fn arm_delay(token: WaitToken) {
 #[cfg(not(test))]
 fn assert_task_callback() {
     unsafe extern "C" {
-        fn arch_irq_state_allows_sched_call(saved: u64) -> bool;
+        fn arch_irq_state_allows_preemption(saved: u64) -> bool;
     }
     let guard = crate::sync::LocalIrqGuard::save_and_disable();
     // SAFETY: classify the opaque state returned by the paired architecture
     // IRQ hook; no architecture register encoding is interpreted here.
-    let enabled = unsafe { arch_irq_state_allows_sched_call(guard.saved_state()) };
+    let enabled = unsafe { arch_irq_state_allows_preemption(guard.saved_state()) };
     drop(guard);
     assert!(enabled, "testfs: backend callback entered IRQ-masked");
     assert!(

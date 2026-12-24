@@ -53,3 +53,13 @@ subject = "cross-cpu-mailbox-wake"
 action = "expect_case"
 producer = "kernel"
 subject = "per-cpu-timer-deadlines"
+
+[[steps]]
+action = "expect_case"
+producer = "kernel"
+subject = "direct-waits"
+
+[[steps]]
+action = "expect_case"
+producer = "kernel"
+subject = "preemptible-waitpid"

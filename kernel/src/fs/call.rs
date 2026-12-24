@@ -375,6 +375,9 @@ pub(crate) fn dispatch(context: &mut ActiveContext<'_>, request: SyscallRequest)
             }
         }
     };
+    // A prepared wait must remain Running through commit or cancellation.
+    // TaskWindow admits IRQs during poll but defers preemption until then.
+    let _irq = crate::sync::LocalIrqGuard::save_and_disable();
     let prepared = sched::prepare_wait();
     let (result, pending) = {
         let _window = TaskWindow::enter();
@@ -401,7 +404,7 @@ pub(crate) fn dispatch(context: &mut ActiveContext<'_>, request: SyscallRequest)
             call.waited = Some(prepared.token());
             process::store_file_call(call);
             context.restart_current_syscall();
-            match sched::commit_wait(context, prepared) {
+            match sched::commit_wait(prepared) {
                 CommitResult::Blocked(_) => {}
                 CommitResult::Early(cause) => process::early_file_call(cause),
                 CommitResult::Stale => panic!("vfs: pending wait became stale"),

@@ -1,8 +1,4 @@
-use crate::{
-    cpu::CpuId,
-    fs::fd::FdTable,
-    sched::{ThreadId, WaitToken},
-};
+use crate::{cpu::CpuId, fs::fd::FdTable, sched::ThreadId};
 
 use super::{
     files::ProcessFileState,
@@ -21,7 +17,6 @@ pub(super) struct Process {
     pub(super) main_thread: Option<ThreadId>,
     pub(super) exit_status: Option<ProcessExitStatus>,
     pub(super) process_consumer: Option<ThreadId>,
-    pub(super) waiter: Option<WaitToken>,
 }
 
 impl Process {
@@ -35,7 +30,6 @@ impl Process {
             main_thread: None,
             exit_status: None,
             process_consumer: None,
-            waiter: None,
         }
     }
 
@@ -62,7 +56,6 @@ impl Process {
             main_thread: None,
             exit_status: None,
             process_consumer: None,
-            waiter: None,
         }
     }
 

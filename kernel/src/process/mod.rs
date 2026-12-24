@@ -41,4 +41,4 @@ pub(crate) use fork::{fork_current, set_fork_affinity_current};
 pub(crate) use image::{ExecArgs, brk_current};
 pub(crate) use lifecycle::{process_exit_current, process_join};
 pub(crate) use spawn::spawn_first_user_process;
-pub(crate) use wait::{WaitPidAction, waitpid_current};
+pub(crate) use wait::waitpid_current;

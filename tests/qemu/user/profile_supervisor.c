@@ -111,20 +111,22 @@ static int focused_loss(void) {
     return 0;
 }
 
-/* The peer is still current when the one-ms deadline expires. It later exits,
- * blocks, or yields via its RR deadline, exercising eventual resume branches. */
+/* Either side can run first after fork. Park the peer briefly so the owner
+ * can start tracing. Its earlier wake must leave it running across the
+ * owner's deadline, then it exits, blocks, or reaches its RR deadline. */
 static int generic_trace(int method) {
     pid_t peer = fork();
     CHECK(peer >= 0);
     if (peer == 0) {
-        uint64_t end = now_ns() + (method == 0 ? 50000000 : 3000000);
+        if (absolute_sleep(3000000) != 0) exit(120);
+        uint64_t end = now_ns() + (method == 0 ? 50000000 : 8000000);
         while (now_ns() < end) __asm__ volatile("" ::: "memory");
         if (method == 2 && absolute_sleep(5000000) != 0) exit(121);
         exit(0);
     }
     struct profile_config c = config(PROFILE_FULL,1);
     CHECK(genrt_profile_control(PROFILE_START,&c) == 0);
-    CHECK(absolute_sleep(1000000) == 0);
+    CHECK(absolute_sleep(7000000) == 0);
     CHECK(genrt_profile_control(PROFILE_STOP,NULL) == 0);
     struct genrt_profile_header h;
     struct genrt_profile_record r;

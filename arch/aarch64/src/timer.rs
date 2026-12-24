@@ -132,12 +132,12 @@ pub unsafe fn init_current_cpu() -> bool {
 ///
 /// # Arguments
 ///
-/// * `context` - Exclusive live IRQ return context for scheduler handoff.
+/// * `context` - Deferred selection for scheduler handoff.
 ///
 /// # Returns
 ///
-/// Returns after generic timed-event dispatch and any scheduler frame
-/// replacement. The path does not allocate or block.
-pub(crate) fn on_timer_irq(context: &mut kernel::arch::ActiveContext<'_>) {
+/// Returns after timed-event dispatch and selection. The IRQ exit path
+/// performs any switch after EOI. No allocation or blocking.
+pub(crate) fn on_timer_irq(context: &mut kernel::sched::Handoff) {
     kernel::time::on_timer_interrupt(context);
 }

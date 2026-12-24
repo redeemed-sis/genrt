@@ -230,7 +230,7 @@ pub(crate) fn cleanup(owner: ThreadId) {
 /// Stage a live lower-EL SVC assembly entry probe. No allocation or scheduler
 /// call occurs under the leaf lock.
 /// # Arguments
-/// * `entry` - Raw probe from live exception padding, never SavedContext.
+/// * `entry` - Raw probe from live exception padding, never KernelContext.
 /// # Returns
 /// Returns after staging the current exact owner, or clearing stale staging
 /// when no current thread exists.

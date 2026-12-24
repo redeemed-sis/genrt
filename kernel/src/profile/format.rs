@@ -23,7 +23,7 @@ pub(super) enum Phase {
     TimerPublished,
     /// Scheduler committed blocking state.
     WaitCommitted,
-    /// Sleep context/address-space handoff completed.
+    /// Sleep selection, user bank and VM prepared, before stack switch.
     SleepHandoff,
     /// First assembly IRQ probe, attached at exact expiration.
     IrqEntry,
@@ -35,7 +35,7 @@ pub(super) enum Phase {
     SchedulerAcquired,
     /// Owner committed as Running/current, before validation and context handoff.
     WakeSelected,
-    /// Saved context restored and address space activated.
+    /// User register bank and address space installed, before stack switch.
     ContextRestored,
     /// Originating IRQ completed timer rearm bookkeeping.
     TimerRearmed,

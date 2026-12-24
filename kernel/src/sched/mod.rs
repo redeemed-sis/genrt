@@ -1,7 +1,9 @@
 use alloc::collections::VecDeque;
-use core::ops::{Deref, DerefMut};
-
-use core::fmt;
+use core::{
+    fmt,
+    ops::{Deref, DerefMut},
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use crate::{
     config::KERNEL_CPU_CAPACITY,
@@ -10,7 +12,7 @@ use crate::{
 };
 
 mod bootstrap;
-pub mod call;
+
 mod preempt;
 mod sleep;
 mod thread;
@@ -22,18 +24,18 @@ pub(crate) use self::preempt::validate_no_polling_quantum_for_test;
 #[cfg(feature = "qemu-test-kernel-runtime")]
 pub(crate) use self::preempt::{direct_timed_wakes_for_test, validate_invariants_for_test};
 #[cfg(feature = "qemu-test-kernel-runtime")]
-pub(crate) use self::wait::on_test_wait_sync;
+pub(crate) use self::wait::test_wait;
 pub(crate) use self::{
     bootstrap::{StaticThread, bootstrap, initialize_current_cpu},
-    preempt::{enter_running_thread, finish_timer_interrupt, on_preempt_checkpoint},
-    sleep::{on_sleep_sync, sleep_user_until_counter},
+    preempt::{enter_running_thread, finish_timer_interrupt, preempt_checkpoint},
+    sleep::sleep_masked,
     thread::{
-        current_user_stack_ptr, on_thread_exit_sync, on_thread_join_sync,
-        replace_current_user_resources, thread_spawn_user, thread_spawn_user_from_context,
+        current_user_stack_ptr, replace_current_user_resources, thread_spawn_user,
+        thread_spawn_user_from_context,
     },
     wait::{
-        CommitResult, CompletionResult, FinishError, PreparedWait, WaitCause, WaitToken,
-        cancel_wait, commit_wait, complete_wait, finish_wait, prepare_wait,
+        CommitResult, CompletionResult, WaitCause, WaitToken, cancel_wait, commit_wait,
+        complete_wait, finish_wait, prepare_wait,
     },
 };
 pub use self::{
@@ -48,7 +50,12 @@ pub use self::{
 pub(crate) type Result<T> = core::result::Result<T, SchedError>;
 pub(crate) use transition::UserThreadResources;
 
-const THREAD_STACK_SIZE: usize = 32768;
+// Unoptimized code must accommodate a nested IRQ and invariant walks.
+const THREAD_STACK_SIZE: usize = if cfg!(debug_assertions) {
+    64 * 1024
+} else {
+    32 * 1024
+};
 const INITIAL_THREAD_GENERATION: u32 = 1;
 
 static SCHEDULER: IrqSpinLock<Option<Scheduler>> = IrqSpinLock::new(None);
@@ -93,7 +100,7 @@ pub(crate) enum SchedError {
 
 pub(crate) struct Scheduler {
     // Scheduler storage is dynamic-but-preallocated at bootstrap:
-    // - `threads` owns boxed stacks and inline SavedContext values; the thread Vec
+    // - `threads` owns boxed stacks and stack-adjacent KernelContext values; the thread Vec
     //   is fully reserved and populated before first entry, so addresses remain
     //   stable while scheduling is active,
     // - `ready_queue` owns round-robin order for non-idle runnable threads,
@@ -405,6 +412,120 @@ impl fmt::Debug for ThreadId {
     }
 }
 
+// IRQ masks alone cannot distinguish a task holding a local IRQ guard
+// from a device callback. Only the local CPU reads and writes this flag.
+static IN_IRQ: [AtomicBool; KERNEL_CPU_CAPACITY] =
+    [const { AtomicBool::new(false) }; KERNEL_CPU_CAPACITY];
+
+fn assert_task() {
+    assert!(
+        !IN_IRQ[current_cpu().index()].load(Ordering::Relaxed),
+        "sched: blocking in IRQ"
+    );
+}
+
+/// A single committed local selection. Only scheduler code can populate it.
+/// It never owns a lock or borrows a frame and cannot move between CPUs.
+pub struct Handoff {
+    previous: *mut crate::arch::KernelContext,
+    next: *const crate::arch::KernelContext,
+}
+
+impl Handoff {
+    fn new() -> Self {
+        Self {
+            previous: core::ptr::null_mut(),
+            next: core::ptr::null(),
+        }
+    }
+
+    fn select(&mut self, local: &CpuScheduler<'_>, from: Option<ThreadId>, to: ThreadId) {
+        assert!(self.next.is_null(), "sched: duplicate selection");
+        if let Some(from) = from {
+            self.previous = local.kernel_context(from);
+        }
+        self.next = local.kernel_context(to);
+        // SAFETY: selection is committed under scheduler and IRQ exclusion.
+        // No subsequent kernel code can use the user register bank.
+        unsafe { crate::arch::KernelContext::prepare_switch(self.previous, self.next) };
+    }
+
+    fn run(self) {
+        if !self.next.is_null() {
+            // SAFETY: selection pins both stack allocations to this home CPU.
+            // Callers release all locks before entering, with IRQs still masked.
+            // A terminal stack stays retired until a later local checkpoint.
+            unsafe { crate::arch::KernelContext::switch_to(self.previous, self.next) }
+        }
+    }
+}
+
+/// Run an IRQ dispatch and switch only after timer rearm and controller EOI.
+/// # Arguments
+/// * `dispatch` - Bounded, nonblocking IRQ callback; may select at most once.
+/// # Returns
+/// After dispatch, possibly after the interrupted thread resumes. No allocation.
+/// # Safety
+/// Called once per real IRQ on a bound CPU with local IRQs masked throughout.
+/// Complete controller work and release all locks before returning from dispatch.
+pub unsafe fn interrupt(dispatch: impl FnOnce(&mut Handoff)) {
+    let flag = &IN_IRQ[current_cpu().index()];
+    flag.store(true, Ordering::Relaxed);
+    let mut handoff = Handoff::new();
+    dispatch(&mut handoff);
+    flag.store(false, Ordering::Relaxed);
+    handoff.run();
+}
+
 fn log_switch(cpu: CpuId, prev: ThreadId, next: ThreadId) {
     crate::trace!("sched: cpu={} prev={prev} next={next}", cpu.index());
+}
+
+/// Sample thread stack watermarks at a quiescent test checkpoint.
+/// # Returns
+/// True when at least 4 KiB remain on every stack. Test-only, nonblocking;
+/// no scheduler lock is held during the bounded scan.
+#[cfg(any(feature = "qemu-test-kernel-runtime", feature = "qemu-test-smp-boot"))]
+pub(crate) fn stack_margin_for_test() -> bool {
+    unsafe extern "C" {
+        fn arch_stack_unused_for_test(base: usize, size: usize) -> usize;
+    }
+    let bases = scheduler_mut().on_cpu(current_cpu()).stack_bases();
+    let mut unused = THREAD_STACK_SIZE;
+    for base in bases {
+        // SAFETY: all task stacks are permanent allocations. The coordinator
+        // has joined all workers; idle stacks can still take IRQs, so this is
+        // a diagnostic sample, never an assertion of a worst-case bound.
+        unused = unused.min(unsafe { arch_stack_unused_for_test(base, THREAD_STACK_SIZE) });
+    }
+    crate::info!(
+        "thread stacks: used={}B unused={}B total={}B",
+        THREAD_STACK_SIZE - unused,
+        unused,
+        THREAD_STACK_SIZE
+    );
+    unused >= 4096
+}
+
+/// Observe a real blocking join in the SMP syscall fixture.
+/// # Returns
+/// Whether this thread has a committed joiner. Bounded and allocation-free.
+#[cfg(feature = "qemu-test-smp-boot")]
+pub(crate) fn joined_for_test() -> bool {
+    let mut scheduler = scheduler_mut();
+    let local = scheduler.on_cpu(current_cpu());
+    local
+        .thread_joiner(local.running_thread().unwrap().index())
+        .is_some()
+}
+
+/// Observe fully committed blocking, not merely the registration window.
+/// # Arguments
+/// * `id` - Live generation-bearing test worker.
+/// # Returns
+/// True only while blocked. Bounded and allocation-free.
+#[cfg(feature = "qemu-test-smp-boot")]
+pub(crate) fn blocked_for_test(id: ThreadId) -> bool {
+    let owner = scheduler_mut();
+    owner.thread_matches(id) && owner.thread_state(id.index()) == transition::ThreadState::Blocked
 }

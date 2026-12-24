@@ -99,8 +99,8 @@ pub enum DispatchError {
 ///
 /// # Arguments
 ///
-/// * `context` - Exclusive live exception context used for results, blocking,
-///   process transitions, and scheduler handoff.
+/// * `context` - Exclusive live frame for results, legacy VFS restarts,
+///   fork and exec. Blocking leaves the frame on this thread's stack.
 /// * `request` - Architecture-neutral syscall number and six arguments.
 ///
 /// # Returns
@@ -126,6 +126,12 @@ pub fn dispatch(
         sys_clock_nanosleep(context, request);
         return Ok(());
     }
+    if request.number() == SYS_EXIT {
+        #[cfg(feature = "qemu-test-smp-boot")]
+        crate::test_support::smp_boot::gate_child_exit();
+        process::process_exit_current(request.arg(0));
+    }
+    let _irq = crate::sync::task::SyscallWindow::enter();
     dispatch_other(context, request)
 }
 
@@ -145,10 +151,6 @@ fn dispatch_other(
             sys_write(context, request);
             Ok(())
         }
-        SYS_EXIT => {
-            sys_exit(context, request);
-            Ok(())
-        }
         SYS_OPEN => {
             sys_open(context, request);
             Ok(())
@@ -158,6 +160,7 @@ fn dispatch_other(
             Ok(())
         }
         SYS_DUP | SYS_DUP2 => {
+            // Replacing a descriptor can run a backend close callback.
             let _window = crate::sync::task::TaskWindow::enter();
             let target = (nr == SYS_DUP2).then_some(request.arg(1));
             let result = process::dup_current_fd(request.arg(0), target);
@@ -249,12 +252,6 @@ fn sys_close(context: &mut ActiveContext<'_>, request: SyscallRequest) {
     context.set_syscall_result(errno::syscall_ret(result));
 }
 
-fn sys_exit(context: &mut ActiveContext<'_>, request: SyscallRequest) {
-    let code = request.arg(0);
-    crate::debug!("syscall: exit code={code}");
-    process::process_exit_current(context, code);
-}
-
 fn sys_fork(context: &mut ActiveContext<'_>) {
     let _window = crate::sync::task::TaskWindow::enter();
     let result = process::fork_current(context);
@@ -284,6 +281,7 @@ fn sys_sched_getaffinity(context: &mut ActiveContext<'_>, request: SyscallReques
 
         let mut mask = [0u8; USER_CPU_SET_BYTES];
         mask[cpu / 8] = 1 << (cpu % 8);
+        let _copy = crate::sync::preempt::PreemptGuard::enter();
         user::copy_to_user(mask_ptr, &mask).map_err(user_copy_errno)?;
         Ok(0)
     })();
@@ -371,11 +369,11 @@ fn sys_clock_nanosleep(context: &mut ActiveContext<'_>, request: SyscallRequest)
 
     match result {
         Ok(Some(deadline)) => {
-            // The blocked frame resumes directly in EL0 after this SVC. Store
+            // The original syscall frame stays on this stack. Store
             // success before scheduler handoff; automatic wait consumption
             // clears the exact token when the deadline completes.
             context.set_syscall_result(0);
-            let _ = sched::sleep_user_until_counter(context, deadline);
+            sched::sleep_masked(deadline);
         }
         Ok(None) => context.set_syscall_result(0),
         Err(err) => context.set_syscall_result(-err),
@@ -392,6 +390,7 @@ fn sys_profile(context: &mut ActiveContext<'_>, request: SyscallRequest) {
             let command = request.arg(0);
             let config = if command == 1 {
                 let mut bytes = [0u8; 16];
+                let _copy = crate::sync::preempt::PreemptGuard::enter();
                 user::copy_from_user(&mut bytes, request.arg(1)).map_err(user_copy_errno)?;
                 let fields: [u32; 4] = core::array::from_fn(|i| {
                     u32::from_le_bytes(core::array::from_fn(|j| bytes[i * 4 + j]))
@@ -412,6 +411,7 @@ fn sys_profile(context: &mut ActiveContext<'_>, request: SyscallRequest) {
             let len = crate::profile::read(owner, request.arg(2), &mut chunk[..size])?;
             // Frozen bytes staged under the leaf; all usercopy is outside it.
             if len != 0 {
+                let _copy = crate::sync::preempt::PreemptGuard::enter();
                 user::copy_to_user(request.arg(0), &chunk[..len]).map_err(user_copy_errno)?;
             }
             Ok(len)
@@ -452,6 +452,7 @@ fn copy_timespec_to_user(ptr: usize, value: time::MonotonicTime) -> Result<(), e
     let mut bytes = [0u8; USER_TIMESPEC_SIZE];
     bytes[..USER_TIMESPEC_FIELD_SIZE].copy_from_slice(&seconds.to_ne_bytes());
     bytes[USER_TIMESPEC_FIELD_SIZE..].copy_from_slice(&(value.nanoseconds as i64).to_ne_bytes());
+    let _copy = crate::sync::preempt::PreemptGuard::enter();
     user::copy_to_user(ptr, &bytes).map_err(user_copy_errno)
 }
 
@@ -476,12 +477,10 @@ fn sys_waitpid(context: &mut ActiveContext<'_>, request: SyscallRequest) {
         return;
     }
 
-    match process::waitpid_current(context, pid, status_ptr) {
-        process::WaitPidAction::Return(result) => {
-            context.set_syscall_result(errno::syscall_ret(result));
-        }
-        process::WaitPidAction::Blocked => {}
-    }
+    #[cfg(feature = "qemu-test-smp-boot")]
+    crate::test_support::smp_boot::probe_waitpid_entry();
+    let result = process::waitpid_current(pid, status_ptr);
+    context.set_syscall_result(errno::syscall_ret(result));
 }
 
 fn sys_getdents64(context: &mut ActiveContext<'_>, request: SyscallRequest) {

@@ -14,6 +14,8 @@ use core::{
 
 pub(crate) mod preempt;
 pub(crate) mod task;
+mod wait;
+pub use wait::{Completion, WaitQueue};
 
 use preempt::PreemptGuard;
 
