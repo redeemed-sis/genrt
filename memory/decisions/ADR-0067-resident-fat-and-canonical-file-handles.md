@@ -8,6 +8,9 @@ The FAT-wide call/time budget is superseded by
 [ADR-0068](ADR-0068-driver-owned-storage-timeouts.md). Driver deadlines and
 actual device/metadata failure latching remain accepted.
 
+[ADR-0096](ADR-0096-batched-fat-io.md) supersedes only the sector-fragment
+completion granularity for file payloads.
+
 Partially supersedes [ADR-0064](ADR-0064-qemu-block-storage-and-fat32.md)
 for library selection, handle lifetime, metadata publication and FAT budget
 accounting. Relaxes [ADR-0063](ADR-0063-reusable-open-description-io-storage.md)

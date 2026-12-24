@@ -65,9 +65,11 @@ remain uninstrumented and reject diagnostic kernel markers.
   process and verifies exact fault classification and frame return with a live heap.
 - `storage-contract`: production kernel on four CPUs, with a controlled raw
   MBR/FAT32 fixture and a test-only supervisor. Checks mount paths, multi-cluster
-  I/O, independent append/truncate coherence, fsync, shared fork offsets and
-  cross-CPU append serialization. A synced production ELF copy executes from
-  FAT on both boots, while a truncated ELF returns into the old process.
+  I/O, independent append/truncate coherence, fsync, shared fork/dup offsets and
+  cross-CPU append serialization with unaligned 4109-byte records. The persisted
+  file spans two full 64 KiB batches and a 37-byte tail in a single syscall.
+  A synced production ELF copy executes from FAT on both boots, while a
+  truncated ELF returns into the old process.
   Production mkdir/rm/rmdir run on FAT; the second boot checks persisted
   directories and removals. Concurrent creators must produce just one winner.
   Two separate QEMU processes reuse the same

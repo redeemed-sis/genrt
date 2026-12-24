@@ -338,7 +338,9 @@ Changes that invalidate one require architecture review and an ADR.
   Persistent FAT handles,
   mutation and explicit sync share one logical volume lease, never a held
   spinlock. One canonical file per node shares authoritative metadata across
-  independent descriptions; their positions remain VFS-owned. Library sync
+  independent descriptions; their positions remain VFS-owned. Report only
+  confirmed FAT prefixes. Never replay a failed batch or assume it made no
+  changes, even when only metadata publication failed. Library sync
   precedes explicit device flush; close/drop never implicitly performs I/O.
 - Every alias of a removable node shares one VFS lifetime. Lookup and create
   acquire its pin before releasing the resolved object. VFS reserves removal

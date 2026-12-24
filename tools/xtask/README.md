@@ -132,6 +132,10 @@ remain unchanged. `storage-contract` alone creates an explicitly owned test
 fixture and verifies two-boot persistence through mtools/fsck.
 See [storage](../../docs/storage.md).
 
+`cargo xtask build-fat-bench` builds the [standalone FAT benchmark](../../docs/storage.md#sequential-io-measurements)
+at `target/aarch64-unknown-none-softfloat/release/user/test_fat_bench.elf`.
+The ELF is test-only and never installed in the production initramfs.
+
 Create a separate empty data image explicitly:
 
 ```bash

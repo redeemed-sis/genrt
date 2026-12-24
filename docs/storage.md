@@ -304,7 +304,8 @@ with two 64 MiB FAT32 partitions starting at sectors 2048 and 133120, with
 host-seeded content. Never point
 the fixture builder at a valuable disk. It is not a general provisioning API.
 Four guest CPUs exercise traversal, long names, writable/multi-cluster files,
-truncate/append coherence, fork-shared offsets and concurrent append. A
+truncate/append coherence, fork/dup-shared offsets and concurrent append with
+4109-byte records from independent descriptions. A
 controlled command file is installed as the production shell's stdin through
 dup2. The shell redirects production echo/cat writes and rtbench printf output;
 guest assertions inspect file bytes rather than UART prompts. The supervisor
@@ -314,7 +315,8 @@ The guest checks the start and end of `PRINTF.TXT`; the host compares the
 complete contents of four other redirected files after each boot.
 
 The first QEMU process uses an explicit initramfs `/etc/fstab`, writes
-65573 deterministic bytes to `PERSIST.BIN`, fsyncs and powers off. After reaping
+131109 deterministic bytes (two 64 KiB batches and a 37-byte tail) to
+`PERSIST.BIN` in one write, fsyncs and powers off. After reaping
 it, xtask extracts the file with `mcopy`, compares its bytes with the expected
 sequence, records its SHA-256, and runs
 `fsck.fat -n` on copies of both partitions. A second QEMU process boots the same
@@ -341,6 +343,150 @@ DMA lifetime, discovery, MBR bounds and failures. FAT tests exercise retained
 handles, small library allocations and injected read/write/sync faults.
 These are functional/ownership checks, not RT or
 power-loss guarantees.
+
+## Sequential I/O measurements
+
+### Linux host
+
+```bash
+cargo test -p kernel --lib --release --locked sequential_io -- --ignored --nocapture
+```
+
+The [benchmark](../kernel/src/fs/fat/tests/bench.rs) drives the production
+FAT adapter on a RAM-backed block device, not the syscall path or SD card.
+Each pass transfers 256 KiB contiguously: grow from empty, overwrite the
+allocated file, then read it back. One untimed pass counts requests. The
+table uses the median of nine passes by wall time and the corresponding
+thread CPU time, both divided by the number of calls. Buffer setup, truncate,
+verification and explicit sync are outside the timings.
+
+**Before / after** on an i7-13700H, release build, same harness with
+[the original adapter](https://github.com/redeemed-sis/genrt/blob/01b32d2ed7928c956a4afdaaf456da45c9053d85/kernel/src/fs/fat/ops.rs)
+and batched I/O. These are warm host measurements, not device throughput or
+latency bounds.
+
+| Bytes/call | Operation | Wall ns/call | CPU ns/call | MiB/s |
+| ---: | --- | ---: | ---: | ---: |
+| 512 | grow | 2820 / 2909 | 2811 / 2892 | 173.12 / 167.84 |
+| 512 | overwrite | 2411 / 2478 | 2407 / 2471 | 202.52 / 197.05 |
+| 512 | read | 253 / 272 | 254 / 272 | 1923.57 / 1791.86 |
+| 4096 | grow | 20958 / 2936 | 20922 / 2939 | 186.38 / 1330.34 |
+| 4096 | overwrite | 17961 / 2466 | 17923 / 2469 | 217.48 / 1583.94 |
+| 4096 | read | 890 / 306 | 894 / 309 | 4384.73 / 12739.50 |
+| 16384 | grow | 83008 / 3322 | 82818 / 3338 | 188.23 / 4702.43 |
+| 16384 | overwrite | 71248 / 2679 | 71193 / 2693 | 219.30 / 5831.58 |
+| 16384 | read | 3178 / 528 | 3191 / 541 | 4916.61 / 29582.30 |
+| 65536 | grow | 329629 / 4834 | 328904 / 4904 | 189.61 / 12927.25 |
+| 65536 | overwrite | 284054 / 3782 | 283697 / 3850 | 220.03 / 16525.65 |
+| 65536 | read | 12269 / 1862 | 12339 / 1931 | 5094.04 / 33557.05 |
+| 262144 | grow | 1320300 / 18658 | 1315484 / 19014 | 189.35 / 13399.08 |
+| 262144 | overwrite | 1133254 / 14632 | 1131928 / 14916 | 220.60 / 17085.84 |
+| 262144 | read | 48343 / 6924 | 48631 / 7190 | 5171.38 / 36106.30 |
+
+Block requests per 256 KiB pass, **before / after**. Payload counts are
+identical for all three operations. On this fresh fixture only the root
+directory precedes the file in the data region. Metadata includes directory,
+FAT and volume bookkeeping I/O, counted separately from file data.
+
+| Bytes/call | Payload requests | Sectors/request | Growth metadata requests | Growth metadata sectors |
+| ---: | ---: | ---: | ---: | ---: |
+| 512 | 512 / 512 | 1 / 1 | 2561 / 2561 | 2569 / 2569 |
+| 4096 | 512 / 64 | 1 / 8 | 2562 / 322 | 2570 / 330 |
+| 16384 | 512 / 16 | 1 / 32 | 2562 / 82 | 2570 / 90 |
+| 65536 | 512 / 4 | 1 / 128 | 2562 / 22 | 2570 / 30 |
+| 262144 | 512 / 4 | 1 / 128 | 2562 / 22 | 2570 / 30 |
+
+Overwrites used one metadata request for one sector per pass; reads used
+none, before and after. Counts refer to the block API: the QEMU virtio
+driver still issues single-sector commands internally. SDHOST uses the
+existing multi-block PIO path for contiguous requests.
+
+### Raspberry Pi 3B+
+
+Build with `cargo xtask build-fat-bench`. Transfer
+`target/aarch64-unknown-none-softfloat/release/user/test_fat_bench.elf`
+to a **new** file on writable DATA using [YMODEM](uart-transfer.md).
+Run the same ELF on both four-core release images, with unchanged firmware,
+clock settings and media. Use an unused scratch filename:
+
+```text
+cd /mnt/disk/DATA
+taskset 3 rtbench -p 7000 -n 10000 -o 300
+./f41b.elf f41a.bin
+```
+
+The [test program](../tests/storage/fat_bench.c) creates its scratch file
+exclusively and removes it between sizes. It times 256 KiB passes through
+real syscalls and checks every byte after growth, overwrite and read.
+The reported ns/call and KiB/s exclude explicit sync and verification.
+Compare the idle summary with the child `rtbench` summary during repeated
+64 KiB writes and verified reads on the parent CPU. The first verified pass
+releases the child. Its summary is written beyond the payload after timing;
+the parent continues I/O until it observes that write, then prints the report.
+The load duration includes startup. This is not per-operation CPU accounting
+or a worst-case guarantee. Remove only the uploaded test ELF afterwards.
+
+#### Physical board results
+
+On 2026-12-24 the agent booted both release FITs into RAM over TFTP on
+the same Pi 3B+ (U-Boot 2026.07). SDHOST reported a 30244864-sector SDHC,
+400 MHz CORE and a 50 MHz bus clock ceiling. Both used PIO. U-Boot verified
+all three FIT components and the host-matched whole-image CRC32:
+`4a9f2007` before, `2b1f9eef` after. The test ELF uploaded on the original
+kernel matched the host byte for byte after reboot into the new kernel.
+
+Five consecutive runs per image, original first, same writable DATA volume.
+The I/O process ran on CPU0 (`taskset 0 ./f41b.elf f41a.bin`). All ten runs
+passed the byte checks. Values are **before / after**, medians of the five
+per-pass averages and integer throughputs. Each row covers 256 KiB per run.
+
+| Bytes/call | Operation | ms/call | KiB/s |
+| ---: | --- | ---: | ---: |
+| 512 | grow | 9.634 / 10.896 | 51 / 45 |
+| 512 | overwrite | 2.361 / 4.294 | 211 / 116 |
+| 512 | read | 0.672 / 0.916 | 744 / 545 |
+| 4096 | grow | 72.354 / 15.088 | 55 / 265 |
+| 4096 | overwrite | 18.934 / 4.116 | 211 / 971 |
+| 4096 | read | 6.560 / 1.168 | 609 / 3424 |
+| 16384 | grow | 293.248 / 18.989 | 54 / 842 |
+| 16384 | overwrite | 75.599 / 3.684 | 211 / 4343 |
+| 16384 | read | 21.555 / 1.695 | 742 / 9437 |
+| 65536 | grow | 1209.643 / 24.670 | 52 / 2594 |
+| 65536 | overwrite | 302.035 / 9.181 | 211 / 6970 |
+| 65536 | read | 86.196 / 3.761 | 742 / 17016 |
+| 262144 | grow | 4646.918 / 98.720 | 55 / 2593 |
+| 262144 | overwrite | 1204.644 / 36.447 | 212 / 7023 |
+| 262144 | read | 399.024 / 15.187 | 641 / 16856 |
+
+At 64 KiB the median time per call fell by factors of 49.0 for growth,
+32.9 for overwrite and 22.9 for read. A 256 KiB syscall had similar
+throughput to four 64 KiB calls. The 512-byte case has no batching gain.
+
+The 512-byte overwrite rate was 211 KiB/s in the first run on the new
+image and 116 KiB/s in the next four. Additional controls, excluded from
+the medians, still measured 116 KiB/s after a pause and after rebooting.
+Rebooting the original image and then the new image gave 116 KiB/s on
+**both** at 512 bytes, but 116 vs 7661 KiB/s at 64 KiB. The small-write
+slowdown persisted across kernels; the run order and card state prevent
+attributing it to the adapter alone.
+
+Each trial also ran `taskset 3 rtbench -p 7000 -n 10000 -o 300` without
+storage traffic and the equivalent child under I/O. Each row covers 50000
+steps. Latency is the median of run averages and the largest observed
+release latency. Overruns are summed; their durations are maxima.
+
+| FIT | CPU0 | Median avg (ns) | Max (ns) | Overruns | Max overrun (ns) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Before | Idle | 1607 | 9927 | 4 | 3552 |
+| Before | I/O | 1685 | 12062 | 5 | 5687 |
+| After | Idle | 1591 | 7584 | 5 | 1157 |
+| After | I/O | 1577 | 12688 | 5 | 6313 |
+
+Higher throughput did not eliminate deadline misses. With concurrent I/O
+the worst observed release latency increased despite a lower median average.
+The workload is continuous, not rate matched: the parent completed two
+verified passes before and three after, including the initial pass. These
+observations do not establish a timing bound or isolate CPU execution time.
 
 ## Ownership and limits
 
@@ -390,9 +536,12 @@ power-loss guarantees.
 - `fsync` publishes FAT/FSInfo and library dirty-state metadata, then performs
   transport FLUSH without unmounting. Close/drop perform no disk I/O. Ordinary
   writes do not imply durability; explicitly sync before powering off.
-- The library does not return partial progress on error. Sector-fragment calls
-  preserve only confirmed successful prefixes. A failed fragment may have
-  changed data before a metadata failure; it is not counted or retried.
+- The adapter passes partial sector edges and aligned runs of up to 128
+  sectors directly from the OFD buffer. Larger syscalls loop over these
+  slices. Fragmented files may require multiple block operations per slice.
+  Only successful library calls contribute to the returned count and offset.
+  A failed slice may have changed data before a metadata failure; it is
+  neither counted nor retried. See [ADR-0096](../memory/decisions/ADR-0096-batched-fat-io.md).
   Device and inconsistent-metadata errors latch so later calls cannot
   conceal failure or claim a successful sync.
 - Block calls permit 128 sectors, one outstanding request, one-second request

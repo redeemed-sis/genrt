@@ -510,8 +510,10 @@ accepted ADRs remain authoritative when details differ.
   metadata allocations are permitted; generic reusable staging is unchanged.
   A private Send wrapper admits only the library's default epoch clock.
   Explicit `fsync=20` publishes FAT/FSInfo then flushes the device without
-  unmounting; close/drop perform no I/O. Sector-fragment calls retain confirmed
-  partial progress; failures latch instead of silently retrying uncertain work.
+  unmounting; close/drop perform no I/O. FAT submits partial edges and up to
+  128 aligned sectors per call from OFD storage. Only confirmed calls advance
+  the position; failed batches are never replayed. Device and inconsistent
+  metadata failures latch. See [batched FAT I/O](decisions/ADR-0096-batched-fat-io.md).
   FAT has no global call/time budget; actual device deadlines remain in the
   driver. A complete filesystem operation has no hard wall-time guarantee.
   BPB validation and partition-capacity checks use the library; the adapter

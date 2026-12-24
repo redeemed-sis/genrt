@@ -68,7 +68,9 @@ cargo xtask test-aarch64 --case vfs-contract
 `storage-contract` uses production block/FAT code and a four-CPU topology.
 Its supervisor, configuration/phase inputs and newly formatted disk are test fixtures.
 It checks mount traversal, host-seeded content, create/read/write/append/truncate,
-multi-cluster I/O, fsync, shared fork offsets and concurrent independent append.
+multi-batch I/O, fsync, shared fork/dup offsets and concurrent independent append.
+See [FAT measurements](storage.md#sequential-io-measurements) for the opt-in
+Linux host benchmark and standalone board executable. Timing is not a CI gate.
 It also copies the production sleep ELF to FAT, syncs it, and executes the
 persisted copy on both boots. A truncated ELF must return ENOEXEC while the
 existing process remains usable. VFS exec additionally crosses deferred Open,
@@ -765,6 +767,10 @@ explicit fsync, host-side DATA checksums, write faults or power loss.
 Host tests cover native single/multiblock I/O, sync and bounded failures,
 including delayed read CRC errors. QEMU persistence tests exercise virtio,
 not the Pi controller.
+
+The [Pi FAT comparison](storage.md#physical-board-results) covers the same
+SDHC card before and after batching, readback after reboot, sequential
+growth, overwrite, read and CPU3 periodic timing under CPU0 storage traffic.
 
 ## Sleep/wakeup phase profiling
 

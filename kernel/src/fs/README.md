@@ -222,7 +222,12 @@ counts. See [ADR-0078](../../../memory/decisions/ADR-0078-vfs-removal-admission.
 FAT retains one resident filesystem and one canonical library file per stable
 node under an unlocked logical volume lease. Independent OFDs share current
 file metadata, not positions; append selects EOF in that same lease. Payload
-I/O uses the retained handle instead of reopening by path. Explicit fsync
+I/O uses the retained handle instead of reopening by path. The adapter passes
+OFD buffer slices directly to the library: partial sectors at the edges and
+up to 128 full sectors per call in between. Only successful calls contribute
+to the returned prefix and shared position. A failed batch is never replayed;
+see [ADR-0096](../../../memory/decisions/ADR-0096-batched-fat-io.md).
+Explicit fsync
 publishes FAT/FSInfo then flushes the block device; it does not unmount. No disk
 operation occurs on final OFD close. Partitions sharing a physical disk acquire
 its exclusive owner before library work; contention sleeps without
