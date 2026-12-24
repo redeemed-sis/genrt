@@ -16,6 +16,9 @@ identities in [ADR-0024](ADR-0024-process-cwd-and-path-resolution.md).
 The existing syscall numbers, stdio policy, archive backing, and directory
 record ABI remain unchanged.
 
+Partially superseded by [ADR-0095](ADR-0095-blocking-vfs.md)
+for backend polling and syscall restart only.
+
 ## Context
 
 Filesystem syscalls previously traversed a global immutable ramfs index.

@@ -18,9 +18,8 @@ runtime mount requests. `/dev/diskNpM` selects a discovered disk and original
 primary MBR slot, not an actual devfs node. Device registration selects no
 filesystem or mount policy and does not inspect fstab. Partitions sharing a
 controller reserve one physical owner before FAT work and return it afterward.
-Contention registers exact wait tokens; short locks only move ownership and
-registrations. All allocation, sector I/O, flush and destruction occur outside
-those locks. Drivers must bound requests and whole transfers and never retain
+A contender sleeps on a `WaitQueue`. Short locks only move ownership;
+allocation, sector I/O, flush and destruction occur outside those locks. Drivers must bound requests and whole transfers and never retain
 caller buffers after return. QEMU VirtIO uses preallocated coherent
 [DMA memory](../dma/README.md) without an engine channel. An uncertain
 completion poisons the device and retains its queue and request storage.

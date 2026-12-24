@@ -4,21 +4,21 @@ The mount-aware VFS separates pathname, descriptor, and process policy from
 filesystem backends. The production root is readonly initramfs-backed ramfs;
 userspace can mount FAT32 partitions from QEMU virtio or Pi microSD.
 `/init` reads `/etc/fstab` from initramfs; there is no implicit disk mount.
-A separate writable/generated test
-backend is enabled only for controlled tests.
+A writable/generated backend is enabled only for controlled tests.
 
 | Module | Responsibility |
 | --- | --- |
 | `backend` | Stable nodes, metadata, owned requests, and backend completion contract |
-| `vfs` | Runtime mount publication, pinned locations, traversal, and resolver state |
-| `fd` | Bounded descriptor table, shared open descriptions, and logical I/O leases |
-| `io` | Unified descriptor targets and reusable path-independent endpoint I/O |
-| `call` | Process-owned syscall restart state, bounded usercopy, and exact waits |
+| `vfs` | Runtime mount publication, pinned locations, and component traversal |
+| `fd` | Bounded descriptor table and shared open descriptions |
+| `io` | Descriptor transactions, staging and position commit |
+| `call` | Preemptible syscall dispatch and checked usercopy |
+| `slot` | Blocking ownership transfer without keeping a lock across I/O |
 | `read` | Owned fixed-length file capture through ordinary OFD transactions |
 | `ramfs`, `initramfs` | Readonly archive adapter and deterministic boot indexing |
 | `fat` | Leased FAT32 operations, stable nodes and sector adaptation |
 | `mounts` | Persistent disk registry, partition reservations, and mount transactions |
-| `testfs` (test-only) | Independent writable/generated instances and pending-I/O fixture |
+| `testfs` (test-only) | Independent writable/generated instances and blocking I/O fixture |
 
 ## Namespace and paths
 
@@ -36,7 +36,7 @@ so FAT case and short-name aliases cannot bypass a mounted filesystem.
 existing directory, `vfat`/`fat32`, flags zero or `MS_RDONLY`, and NULL data.
 There is no credentials model yet: every process can request global mounts.
 Unmount and root replacement are unsupported. Partition reservation, path
-resolution and filesystem construction are owned restartable task work; no
+resolution and filesystem construction are preemptible task work; no
 spinlock covers callbacks, allocation, device I/O or destruction. Publication
 checks conflicts and inserts the prepared mount under one `MountTable` lock.
 It compares pinned ancestry against current mountpoints, without a generation
@@ -61,7 +61,7 @@ Runtime ELF execution uses ordinary read-only Open, Stat and Read operations;
 backends expose neither executable-image callbacks nor permanent file slices.
 Exec owns a private OFD without consuming a process FD slot. It captures argv/envp
 once and retains metadata, accumulated bytes and the active transaction across
-Pending. Positive short reads continue; EOF before the observed size is `EIO`.
+sleeps. Positive short reads continue; EOF before the observed size is `EIO`.
 Only complete owned bytes reach the ELF loader and process commit. Failed reads
 or ELF staging leave the previous process image intact.
 
@@ -79,11 +79,11 @@ policy, separate from runtime exec. See
 ## Backend contract
 
 `Location` pins the mount and node that an operation targets. Call
-`location.poll(&mut request, wake)`; it forwards the instance-local node to
-`Backend::poll` separately. `Request` owns only the operation, staging and
-continuation, never a second target identity. Retain the same location across
-`Pending` resumes. For lookup/create that location is the parent directory;
-the returned child node becomes a new location after completion.
+`location.execute(&mut request)` to dispatch to `Backend::execute`. It receives
+the node separately from the request's operation, reusable staging and private
+open state. A backend can sleep inside the call, then return a reply or errno.
+It never receives scheduler tokens or user pointers. For lookup/create the
+target is the parent directory. The returned child node becomes a new location.
 
 Backends provide lookup, open/release, sequential read/write, directory
 enumeration, creation/truncation, seeking, synchronization, and basic metadata.
@@ -91,8 +91,7 @@ Unsupported operations return explicit errors. Generated reads fill bounded
 caller-owned buffers rather than requiring an allocated whole-file image.
 Append selects EOF and writes atomically at backend scope, including concurrent
 descriptions referring to the same file.
-Abandoning an open resets its retained request before closing private state,
-just as cancellation of an ordinary I/O transaction does.
+A failed open closes any partial private state exactly once.
 
 `initramfs` parses the permanently reserved `newc` archive during boot. Ramfs
 retains its immutable indexes, rejects duplicate/conflicting archive paths,
@@ -116,9 +115,9 @@ console independently of any process's stdout.
 
 Fork clones description references, intentionally sharing offsets between
 parent and child. Independent opens retain independent positions. Exec preserves
-descriptors and cwd. Close detaches one descriptor; final reference release
-finalizes backend open state once. Exit, faults, and failed process staging
-detach owning file resources before cleanup.
+ordinary descriptors and cwd, but detaches raw UART aliases. Close detaches
+one descriptor; the last reference finalizes backend state once. Exit, faults
+and failed process staging detach owning file resources before cleanup.
 
 Process/scheduler locks cover only bounded ownership transitions. No backend
 callback, allocation, usercopy, or last-reference destruction runs beneath them.
@@ -133,10 +132,9 @@ a fresh vector or boxed call state. There is one staging buffer, not a buffer
 in both the transaction and its request. Fork peers share and serialize use of
 the same storage; independent opens own separate storage.
 
-Write input is copied only after acquisition, once before submission. Pending
-retries retain the request and input. Completion and errors return the storage
-without shrinking capacity. A backend reset hook clears per-operation progress
-outside owner locks before the request becomes available to another caller.
+Write input is copied only after acquisition, once before submission.
+The same request stays leased through any sleeps. Success and errors return
+its storage without shrinking capacity.
 Growth is allowed only beyond 4096 bytes when the retained capacity is
 insufficient. File read/write accept the requested byte count, with no fixed
 usercopy cap; unrepresentable counts fail with `EINVAL`, failed buffer growth
@@ -152,18 +150,26 @@ for allocation, reuse, and footprint policy.
 
 ## Blocking I/O
 
-Backend submission and completion are separate from scheduler handoff. A
-pending operation retains owned request state and bounded buffers, not pointers
-into a syscall's temporary stack. The condition owner publishes an exact
-`WaitToken` and rechecks completion to avoid lost wakeups. The syscall restarts
-after notification and consumes the original operation's progress without
-duplicating committed side effects.
-The one-user-thread-per-process model permits one retained filesystem call per
-process; requests are not inherited by fork or carried into a new exec image.
-Non-filesystem endpoints use the same exact-wait/restart lifecycle. UART input
-registers its empty-ring wait before returning Pending; user buffers are
-validated before consuming received bytes. Endpoint dispatch is based on the
-FD entry, never on whether its number happens to be 0, 1, or 2.
+A syscall enters once and runs on its thread's preemptible kernel stack.
+For example, a file read follows this sequence:
+
+1. Clone the descriptor under the process lock, then release the lock.
+2. Take its reusable request and offset. A busy slot sleeps on a `WaitQueue`.
+3. Call the backend. FAT takes the volume, then the disk. It returns both
+   before handing back the result, including on errors.
+4. Copy the completed prefix to userspace. Commit the new file offset only
+   after success. Drop the transaction to publish the slot and wake a peer.
+
+Only the short ownership transfer uses a spinlock. A wake is a prompt to
+recheck availability, not a transfer of ownership. A sleeping operation keeps
+its stack locals, including the mount snapshot, pins and any removal
+reservation. No process record, worker or second SVC carries its progress.
+See [ADR-0095](../../../memory/decisions/ADR-0095-blocking-vfs.md).
+
+UART endpoints use the same transaction. Destination validation precedes a
+consuming read. Text readers remember the line epoch so even a brief raw
+reservation invalidates a sleeping reader. IRQ handlers publish RX/TX state
+under the line lock and wake condition queues after unlocking.
 Text UART reads return at most 256 bytes. A text write stages up to one TX
 ring (32 KiB) and returns the input byte count as soon as the ring accepts it.
 Larger writes return a short count; callers must retry the remainder. When
@@ -174,7 +180,7 @@ The FIFO pump expands LF to CRLF outside the lock. See
 The private raw endpoint shares the transport, not the text transformations.
 It limits each read or write to 2 KiB. Duplicates share the session and its
 [caller-selected timeouts](../../../user/c/aarch64/README.md#exclusive-uart).
-Syscall restarts preserve the original operation deadline. A raw write
+Retries preserve the original absolute deadline. A raw write
 completes at queue admission; timeout accepts nothing and permits retry.
 Queued binary bytes remain untranslated across normal last close, ahead
 of later shell output. See [ADR-0083](../../../memory/decisions/ADR-0083-raw-uart-admission.md). After
@@ -182,11 +188,9 @@ detaching private entries on exec or process teardown, the owner explicitly
 abandons them outside the table lock. Normal last close releases the session
 without delaying the next command. See [UART ownership](../../../docs/uart-transfer.md#what-switches-on-the-board).
 
-Finite allocation, submission, and destruction may use an IRQ-enabled task
-window while protecting the borrowed live exception frame from preemption.
-That exclusion ends before a blocking handoff. Future drivers must complete
-through the pending-operation contract rather than block under a spinlock or
-retain an `ActiveContext`.
+Usercopy protects the current VM snapshot with a preemption guard, released
+before backend execution or sleep. Final close must not block. Bootstrap
+traversal can only use backends that complete without sleeping.
 
 ## Syscalls and verification
 
@@ -210,7 +214,7 @@ For removable nodes, the backend uses one VFS `NodeLife` for all aliases of
 an object. Lookup returns its pin; cwd, open descriptions and mountpoints
 retain it through their locations. VFS upgrades the inspecting pin directly
 to an exclusive removal reservation, or returns `EBUSY`. The reservation
-stays with the mutation across `Pending`: new pins are rejected until the
+survives a blocking backend call: new pins are rejected until the
 backend finishes. Success retires the identity; failure or cancellation
 releases the reservation. FAT sees the parent and child IDs, not reference
 counts. See [ADR-0078](../../../memory/decisions/ADR-0078-vfs-removal-admission.md).
@@ -221,21 +225,19 @@ file metadata, not positions; append selects EOF in that same lease. Payload
 I/O uses the retained handle instead of reopening by path. Explicit fsync
 publishes FAT/FSInfo then flushes the block device; it does not unmount. No disk
 operation occurs on final OFD close. Partitions sharing a physical disk acquire
-its exclusive owner before library work; contention returns `Pending` with an
-exact token, never a nested blocking wait or a held disk spinlock. Readonly
-mounts reject mutations and do not publish FAT metadata on sync. Timeouts belong
-to the block driver; FAT has no operation-wide call/time budget or hard latency
-guarantee. See
+its exclusive owner before library work; contention sleeps without
+holding a disk spinlock. Readonly mounts reject mutations and do not publish
+FAT metadata on sync. Timeouts belong to the block driver; FAT has no global
+operation budget or hard latency guarantee. See
 [storage](../../../docs/storage.md) and
 [ADR-0067](../../../memory/decisions/ADR-0067-resident-fat-and-canonical-file-handles.md).
 
 Host tests exercise namespace, operation, offset, error, and lifetime contracts.
 `vfs-contract` adds controlled mounts, generated and writable files, cross-CPU
-shared descriptions, process inheritance, cleanup, and pending completion.
-Deferred mutation fixtures retain completed replies across real syscall restart
+shared descriptions, process inheritance, cleanup, and blocking I/O.
+Deferred mutation fixtures retain completed replies across a real kernel sleep
 and verify exact create/open/truncate/write counts and peer progress.
-Pending-read fixtures use an explicit controller release rather than a timed
-completion; abandoned requests detach their exact wait registration.
+Blocked readers wait for an explicit controller release. A final checkpoint checks the remaining kernel stack margin.
 Its backend, fixtures, and protocol markers are test-only. Ordinary userspace,
 shell, SMP, and release checks continue to exercise the production ramfs root.
 

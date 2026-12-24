@@ -5,6 +5,9 @@
 Accepted. Supersedes only the removal admission mechanism in
 [ADR-0077](ADR-0077-directory-mutations-and-node-pins.md).
 
+Partially superseded by [ADR-0095](ADR-0095-blocking-vfs.md)
+for pending removal state storage only.
+
 ## Context
 
 Whether a file is busy is a VFS policy, not a FAT metadata operation.

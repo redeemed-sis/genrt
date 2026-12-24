@@ -14,6 +14,9 @@ for disk-root configuration, fallback placement and pre-EL0 mount policy, and
 namespace mutation. Shared physical owners, canonical FAT handles, stable node
 identity and exact waits remain unchanged.
 
+Partially superseded by [ADR-0095](ADR-0095-blocking-vfs.md)
+for mount continuation storage only.
+
 ## Context
 
 Bootstrap previously consumed the disk registry, read fstab from FAT32, mounted

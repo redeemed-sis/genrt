@@ -361,15 +361,15 @@ power-loss guarantees.
   addressing. The QEMU backend uses DTB resources and a preallocated split
   virtqueue/request page. Caller buffers never enter DMA.
 - Partitions of one physical disk share a logical device reservation. A FAT
-  operation reserves the physical owner before library work; contention returns
-  `Pending` with an exact wait token. Sector calls use the reserved owner without
-  holding a spinlock or entering a nested scheduler wait. Different partitions
-  retain separate filesystem caches; one partition is mounted only once.
+  operation reserves the physical owner before library work; contenders sleep
+  on a condition queue. Sector calls use the reserved owner without holding
+  a spinlock. Partitions have separate caches; each can be mounted only once.
 - The first initialization thread publishes a root-only namespace before EL0.
   Userspace requests are the only production FAT mount path.
   Runtime FAT calls run with IRQs enabled, outside process,
-  scheduler, OFD and volume spinlocks. Competing volume users publish exact
-  waits and resume through existing syscall restart, without resubmitting work.
+  scheduler, OFD and volume spinlocks. The caller acquires its description,
+  then volume, then disk. It resumes on its own kernel stack after contention.
+  Mount returns the disk before walking the target path, which may need it too.
 - `resident-fat` 0.3.1 retains the FAT and parsed directories. Each stable node
   owns a directory cluster or one canonical library file. All OFDs use that
   same current file metadata, with separate VFS positions. Payload I/O does

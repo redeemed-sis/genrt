@@ -1,8 +1,7 @@
 # Kernel instructions
 
 - Keep this subtree architecture-neutral. Use C ABI hooks at the `arch/`
-  boundary for trap frames, address-space activation, and instruction-specific
-  syscall restart behavior.
+  boundary for trap frames, address-space activation, and context switching.
 - Do not allocate in IRQ handlers, scheduler handoff, timed-event dispatch, or
   other fast paths. Preallocate bounded storage during bootstrap.
 - Keep IRQ-disabled sections short; do not perform user copies, path traversal,

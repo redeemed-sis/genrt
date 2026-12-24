@@ -19,7 +19,7 @@
 `Process`. That aggregate owns `ProcessState`, `ProcessResources`, parent and
 main-thread relationships, terminal status, and one consumer claim.
 `ProcessResources` owns the address space, ELF image, and
-`ProcessFileState { FdTable, cwd, pending }`; it never contains a user stack. The
+`ProcessFileState { FdTable, cwd }`; it never contains a user stack. The
 corresponding `Thread` owns its `OwnedUserStack` and retains only a non-owning
 `AddressSpaceId`.
 
@@ -36,19 +36,19 @@ All slots, including initial UART descriptors 0 through 2, are replaceable.
 Fork clones those references, sharing file/directory offsets and endpoint state;
 independent opens remain independent. Dup2 replaces a destination atomically
 under table ownership and releases its old reference after unlocking.
-Cwd is a mount-aware directory reference. Exec leaves both
-unchanged. Process ownership covers only bounded reference clone/install/take
-operations, never backend callbacks, usercopy, or final destruction. Exit,
-fault, and failed staging detach file resources before task-context cleanup.
-Pending filesystem-call metadata is stored inline. I/O payloads and reusable
-backend requests belong to OFDs and are leased across waits, not newly allocated
-per syscall or copied into process-state storage.
+Cwd is a mount-aware directory reference. Exec retains it and ordinary
+descriptors, detaching private UART aliases. Process locks protect only bounded
+reference transfers, never backend callbacks, usercopy or final destruction.
+Exit, faults and failed staging detach resources before task-context cleanup.
+The process holds no pending file call. Blocking operations resume on their
+original kernel stack. The open description lends its request and staging
+through completion, copyout and offset commit.
 See the [VFS guide](../fs/README.md) and
 [ADR-0062](../../../memory/decisions/ADR-0062-mount-aware-vfs-and-shared-open-descriptions.md).
 
 Runtime exec receives complete kernel-owned ELF bytes, not a path or permanent
-backend slice. VFS owns read-only opening, metadata, buffered capture and exact
-wait restart; argv/envp are copied once before payload waits. Process code keeps
+backend slice. VFS owns read-only opening, metadata, buffered capture and blocking
+I/O; argv/envp are copied once before payload waits. Process code keeps
 the existing staging and atomic replacement. Precommit failures preserve the old
 image, stack, descriptors and cwd; no old-image usercopy occurs after commit.
 Both initial spawn and exec reserve 64 KiB below the initial SP for the

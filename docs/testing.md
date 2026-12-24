@@ -43,18 +43,18 @@ test-only userspace supervisor. Controlled mountpoint fixtures attach independen
 writable/generated backend instances through the common VFS interface. Cases
 cover mount-aware traversal and cwd, directory enumeration, bounded partial I/O,
 shared fork offsets, exec inheritance, descriptor cleanup, cross-CPU access,
-and pending completion while another process progresses. Deferred create, open,
+and blocking I/O while another process progresses. Deferred create, open,
 truncate, and write stages check exact submission/resumption counts and final
-contents across real syscall restarts. Runtime backend callbacks assert IRQs
-are enabled. Component-limit tests reject oversized names before mutation and
-enumerate the largest accepted name. The backend and its fixtures are absent
-from production builds. Host VFS tests cover kernel-only
-mount registration, seeking, synchronization, metadata, and failure paths;
-existing production userspace and shell cases remain regression checks.
+contents across sleeps on the original kernel stack. Runtime backend operations
+assert that IRQs and preemption are enabled. Component-limit tests reject
+oversized names before mutation and enumerate the largest accepted name.
+The test backend and fixtures are absent from production builds. Host tests
+cover mount registration, seeking, synchronization, metadata and failures.
+Production userspace and shell cases remain regression checks.
 
 Allocation-count host tests measure read/write after open/setup, including
-first use, repeated calls, backend errors, zero-length requests, and pending
-completion. They check retained request/buffer identity and growth only beyond
+first use, repeated calls, backend errors, zero-length requests, and growth
+failure. They check retained request/buffer identity and growth only beyond
 4096 bytes. These are allocator/lifetime assertions, not timing benchmarks.
 The VFS contract now requires a complete 65573-byte transfer in one call,
 validates later-page faults without partial output/offset consumption, and
@@ -73,7 +73,8 @@ It also copies the production sleep ELF to FAT, syncs it, and executes the
 persisted copy on both boots. A truncated ELF must return ENOEXEC while the
 existing process remains usable. VFS exec additionally crosses deferred Open,
 Stat and Read callbacks, preserves inherited FD/cwd state, and succeeds with
-a full process FD table. Host capture tests cover short reads and cancellation.
+a full process FD table. Host capture tests cover short reads, premature EOF
+and cleanup.
 It also runs the exact production shell with an FD-backed command file,
 checks stdout truncate/append and readback through production utilities, and
 checks redirected printf output. Literal Tabs also complete a mounted FAT path
@@ -262,6 +263,32 @@ the userspace supervisor proves the boot, scheduler, initramfs, ELF, EL0, and
 syscall path. A guest that remains silent until the deadline times out; early
 QEMU exit or serial closure fails without waiting for that deadline. Inspect
 the case log to distinguish these outcomes.
+
+## Blocking VFS verification
+
+The four-CPU `vfs-contract` checks kernel stack headroom after the deferred
+mutation workers finish. The smallest untouched stack prefix across thread
+slots must be at least 4096 bytes. The diagnostic watermark for issue #40 was:
+
+| QEMU profile | Stack bytes | Most used | Least unused |
+| --- | ---: | ---: | ---: |
+| Debug | 65536 | 26728 | 38808 |
+| Release | 32768 | 12744 | 20024 |
+
+This samples the test workload, not the FAT32 path or a worst-case bound.
+The checkpoint result, not the printed counts, determines pass/fail.
+
+On a physical Raspberry Pi 3B+, the agent RAM-booted the production FIT via
+TFTP (SHA-256 `b0a724aa0b2b0e3f73f06d9cd238ea54a4022f705ad7f97c7cc70b31906edb30`).
+`recv` wrote the 23736-byte release `echo.elf` to FAT32 under
+`/mnt/disk/DATA`. Execution from that partition printed `VFS40_OK`.
+The YMODEM download via `send` matched the original byte for byte. The temporary
+file was removed; the boot partition was unchanged.
+
+After the transfer, `taskset 3 rtbench -p 7000 -n 5000 -o 300` completed
+5000 steps with zero overruns and result 1500000. Release latency averaged
+1533 ns (maximum 5552 ns); TET averaged 569 ns (maximum 625 ns).
+This was a separate run, not a measurement under concurrent I/O.
 
 ## Direct kernel switching
 

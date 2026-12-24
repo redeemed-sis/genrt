@@ -8,6 +8,9 @@ The removal admission policy under the FAT lease is superseded by
 [ADR-0078](ADR-0078-vfs-removal-admission.md). The syscall ABI and FAT
 identity/reclamation decisions remain in effect.
 
+Partially superseded by [ADR-0095](ADR-0095-blocking-vfs.md)
+for restartable mutation dispatch only.
+
 ## Context
 
 A FAT slot or cluster can belong to a different object immediately after

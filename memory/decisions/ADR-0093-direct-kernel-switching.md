@@ -4,6 +4,9 @@
 
 Accepted
 
+Partially superseded by [ADR-0095](ADR-0095-blocking-vfs.md)
+for the temporary VFS wait exception only.
+
 ## Context
 
 An EL1 scheduling SVC built a second trap frame to suspend ordinary kernel

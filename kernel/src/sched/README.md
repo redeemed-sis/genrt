@@ -226,14 +226,15 @@ process-side wait registration is needed.
   It does not own the result or cancel work on timeout. Stop the producer and
   drain outstanding IRQs before resetting with exclusive access. A duplicate
   signal before reset is harmless; a raw device IRQ carries no generation.
-- Outside scheduling, sync and time/profiling, only the legacy VFS restart
-  path and its backends and UART endpoints still handle exact tokens (#40).
+- VFS and UART use condition queues. Only scheduling, synchronization,
+  time and profiling handle exact tokens.
 
 EL0 sleep holds one scheduler guard and one `CpuScheduler` view from automatic
 wait preparation through exact deadline publication and commit. Only the
 bounded time registration nests under it; time ownership releases before
 context selection. Usercopy and deadline validation precede this transaction.
-Other condition owners retain the separate prepare/publish/commit API.
+`WaitQueue` encapsulates prepare, registration, recheck and commit for
+condition owners.
 
 Sleep publication removes the outgoing RR event and inserts the exact wait in
 one time-owner transaction, with one final timer program. The handoff then

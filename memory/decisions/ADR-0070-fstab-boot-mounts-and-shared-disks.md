@@ -13,6 +13,9 @@ for single-disk staging, exclusive parent consumption by the mounted partition,
 and unconditional `/mnt/disk` placement. The generic block interface, partition
 bounds, driver deadlines and optional diskless boot remain unchanged.
 
+Partially superseded by [ADR-0095](ADR-0095-blocking-vfs.md)
+for physical disk wait registration only.
+
 ## Context
 
 The single boot-device slot and immediate first-partition mount combine driver

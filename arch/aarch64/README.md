@@ -218,8 +218,8 @@ unchanged for blocking, fork, exec, and scheduler handoff.
 
 Lower-EL SVC wraps the live `TrapFrame` once as the generic kernel's
 opaque `ActiveContext`. The AArch64 context adapter alone decodes `x8` and
-`x0..x5` into `SyscallRequest`, stores syscall results in `x0`, rewinds `ELR_EL1`
-for restartable SVC, and replaces EL0 state after exec while preserving
+`x0..x5` into `SyscallRequest`, stores syscall results in `x0`, and
+replaces EL0 state after exec while preserving
 `kernel_sp`. The 280-byte frame and 8-byte padding/scratch remain on the
 originating stack, even if a syscall is preempted or sleeps.
 

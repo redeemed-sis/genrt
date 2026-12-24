@@ -9,6 +9,9 @@ initramfs-only runtime executable source. Extends
 [ADR-0062](ADR-0062-mount-aware-vfs-and-shared-open-descriptions.md) without
 changing the syscall ABI or process commit.
 
+Partially superseded by [ADR-0095](ADR-0095-blocking-vfs.md)
+for executable capture restart only.
+
 ## Context
 
 The backend executable callback returned an optional permanent byte slice.

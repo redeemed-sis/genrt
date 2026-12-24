@@ -16,6 +16,9 @@ reuse policy below remains accepted.
 FAT-library cache/run metadata allocations only. Generic reusable request and
 staging policy remains unchanged.
 
+Partially superseded by [ADR-0095](ADR-0095-blocking-vfs.md)
+for process-owned pending call state only.
+
 ## Context
 
 The initial VFS allocated a staging vector and boxed syscall continuation for

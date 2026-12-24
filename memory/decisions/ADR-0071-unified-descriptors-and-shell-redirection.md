@@ -16,6 +16,9 @@ and exact-wait model in
 Replaces the shell-redirection non-goal in
 [ADR-0022](ADR-0022-fork-exec-waitpid-echo.md).
 
+Partially superseded by [ADR-0095](ADR-0095-blocking-vfs.md)
+for endpoint wait registration and restart only.
+
 ## Context
 
 Filesystem descriptors already share positions across fork and survive exec,

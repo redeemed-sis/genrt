@@ -335,9 +335,9 @@ accepted ADRs remain authoritative when details differ.
 - Sleep and join consume blocked waits automatically. Mailboxes use two
   `WaitQueue` conditions, with bounded registration and wakeups. `Completion`
   latches early notification; reuse requires producer quiescence. Blocking
-  `waitpid` joins once on its original syscall stack. Only VFS and its
-  dependent endpoints retain explicit restart/registration outside the
-  scheduler, synchronization, timer and profiling layers.
+  `waitpid` joins once on its original syscall stack. Filesystem and UART
+  operations sleep on that same stack. Scheduler tokens stay inside
+  scheduling, synchronization, timer and profiling code.
 
 ## Processes and userspace
 
@@ -397,8 +397,8 @@ accepted ADRs remain authoritative when details differ.
   generation-bearing PIDs may select another unreaped process.
 - `execve` captures a static AArch64 ELF through ordinary VFS Open/Stat/Read,
   including FAT32, before staging the replacement. A private OFD consumes no FD
-  slot. Owned args, bytes and transactions survive Pending; short reads continue
-  and premature EOF fails without replacing the old process. The ELF loader
+  slot. Owned args, bytes and transactions survive blocking calls. Short reads
+  continue; premature EOF fails without replacing the old process. The ELF loader
   receives a slice of owned bytes, never a backend-provided permanent slice.
   Peak memory increases by the file buffer. Capture requires accurate regular-file
   metadata and is not atomic against writers. Initial `/init` remains an archive
@@ -424,8 +424,8 @@ accepted ADRs remain authoritative when details differ.
 - A mount-aware VFS owns pathname traversal and dispatch to filesystem
   backends. Ramfs remains the archive-backed readonly root; mounts are
   published on userspace requests and cannot be dynamically unmounted.
-  `Location::poll` selects the backend and node together; retained requests
-  contain operation/progress storage, not a duplicate target identity.
+  `Location::execute` selects the backend and node together. Requests hold
+  the operation, staging buffer and private open state, not a second node ID.
 - The first initialization task publishes a root-only namespace before EL0,
   with optional QEMU virtio-mmio discovery and a persistent disk registry.
   `mount=23` accepts `/dev/diskNpM`, absolute existing directories, `vfat`/`fat32`,
@@ -438,7 +438,7 @@ accepted ADRs remain authoritative when details differ.
   stderr and do not skip later entries or shell startup, even when all fail.
   No disk-root fstab or fallback remains. See
   [ADR-0073](decisions/ADR-0073-best-effort-init-mounts.md).
-  Partitions share one exclusive physical owner through exact-token reservations,
+  Partitions share one exclusive physical owner through blocking reservations,
   never a spinlock spanning I/O. Early boot performs no disk I/O.
   Pi late bootstrap now binds an SDHC-only SDHOST PIO owner; firmware clock
   bounds, GPIO48-53 ALT0 and masked GPU IRQ56 are validated before takeover.
@@ -531,18 +531,18 @@ accepted ADRs remain authoritative when details differ.
   Single-file
   [YMODEM utilities](../docs/uart-transfer.md) use it with ordinary VFS I/O.
   Backend work and final resource destruction run outside process/scheduler
-  critical sections. Pending I/O uses exact waits and syscall restart rather
-  than blocking beneath a borrowed live frame.
+  critical sections. [Blocking VFS](decisions/ADR-0095-blocking-vfs.md)
+  operations resume where they slept, without issuing another syscall.
 - Open provisions reusable request/staging storage per OFD, with a 4096-byte
-  baseline. Read/write reuse it across calls and waits; pending call metadata is
-  inline rather than separately boxed. Capacity grows only beyond the baseline
-  when insufficient. File I/O accepts the full signed-representable request
-  count; generic usercopy has no fixed byte cap and validates the whole range
-  before copying. Natural dirent/stdin/profile service bounds are separate.
+  baseline. Read/write reuse it across calls and sleeps; no pending call is
+  stored in the process. Capacity grows only when insufficient. File I/O accepts
+  the full signed-representable request count; generic usercopy has no fixed
+  byte cap and validates the whole range before copying. Natural limits for
+  dirent, stdin and profiling are separate.
   See [ADR-0063](decisions/ADR-0063-reusable-open-description-io-storage.md) and
   [ADR-0066](decisions/ADR-0066-usercopy-length-and-owned-io-growth.md).
 - A test-only second backend exercises generated and writable files, independent
-  mounts, pending completion, and process ownership through the same VFS
+  mounts, blocking operations, and process ownership through the same VFS
   interfaces. It is absent from production artifacts. See
   [ADR-0062](decisions/ADR-0062-mount-aware-vfs-and-shared-open-descriptions.md).
 - `/init` is a separate freestanding initializer; it validates initramfs fstab,

@@ -313,15 +313,15 @@ Changes that invalidate one require architecture review and an ADR.
 - Backend calls, usercopy, allocation, and final reference destruction occur
   in task context outside process/scheduler locks. Description serialization
   never holds a spinlock across I/O or usercopy.
-- A pending I/O request owns its buffers and exact completion identity.
-  Registration rechecks completion before blocking; restarted syscalls consume
-  the existing operation rather than repeating committed effects. No pending
-  request retains a live exception-context borrow or syscall-stack buffer.
+- [Blocking VFS calls](decisions/ADR-0095-blocking-vfs.md) resume on the
+  original thread's kernel stack without replaying side effects. Backends
+  receive a node and a request, never scheduler tokens or user pointers.
+  Waiters recheck the protected condition after notification.
 - Read/write lease reusable OFD-owned request storage. Open provisions at least
   4096 bytes; generic transient small-call state does not allocate or free heap memory.
   Capacity grows only beyond that baseline when insufficient and is retained
   across calls. Write input is copied after acquiring the lease, once before
-  submission. All reset work precedes availability publication and wakeup.
+  submission. Publish ownership before notifying the next claimant.
   Resident FAT-library run/cache metadata is an explicit task-context allocation
   exception under ADR-0067, not an exception for generic staging or RT paths.
 - Generic usercopy has no fixed byte cap: validate the entire range, including
@@ -356,16 +356,16 @@ Changes that invalidate one require architecture review and an ADR.
 - Block requests/transfers have finite driver-owned deadlines. FAT
   has no global call/time budget and no hard wall-time guarantee;
   no disk waits or traversal belong in IRQ/scheduler/timer or RT measurements.
-- Partitions sharing a physical disk reserve its single driver owner before
-  filesystem work. Contention publishes exact wait tokens and returns `Pending`;
-  no spinlock spans I/O and no sector callback sleeps. Runtime mount transactions
-  reserve partition identity before constructing FAT and release failed or
-  cancelled reservations; one partition never has competing FAT caches.
+- Partitions share one physical disk owner. Acquire the open description,
+  then the FAT volume, then the disk when needed. Sleep for ownership without
+  any spinlock or preemption guard. Runtime mount reserves partition identity
+  before constructing FAT and releases it on failure; one partition never
+  has competing FAT caches.
 - Ramfs data remains archive-backed and readonly. Test-only writable/generated
   backends use the same VFS boundary and never enter production composition.
 - Runtime exec reads through ordinary VFS operations into owned kernel bytes.
-  File ownership, arguments and unfinished reads survive exact waits; no live
-  syscall-frame borrow survives handoff. Only complete captured bytes enter image
+  File ownership and arguments survive sleeps on the calling thread's stack;
+  backends do not borrow its syscall frame. Only complete bytes enter image
   staging, and every precommit failure preserves the old process. Eager capture
   is not an atomic filesystem snapshot or writer exclusion.
 
