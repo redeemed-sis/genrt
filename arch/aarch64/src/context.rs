@@ -24,7 +24,6 @@ const _: () = {
 
 const SYSCALL_NUMBER_REGISTER: usize = 8;
 const SYSCALL_ARGUMENT_REGISTERS: core::ops::Range<usize> = 0..6;
-const SVC_INSTRUCTION_BYTES: u64 = 4;
 
 unsafe extern "C" {
     fn trap_restore_frame() -> !;
@@ -76,16 +75,6 @@ unsafe extern "C" fn arch_active_context_set_syscall_result(frame: *mut c_void, 
     // SAFETY: the kernel facade passes its exclusively borrowed live frame.
     let frame = unsafe { active_frame_from_raw(frame) };
     frame.x[0] = value as u64;
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn arch_active_context_restart_syscall(frame: *mut c_void) {
-    // SAFETY: the kernel facade passes its exclusively borrowed live frame.
-    let frame = unsafe { active_frame_from_raw(frame) };
-    frame.elr = frame
-        .elr
-        .checked_sub(SVC_INSTRUCTION_BYTES)
-        .unwrap_or_else(|| panic!("arch: cannot restart syscall at ELR=0"));
 }
 
 #[unsafe(no_mangle)]
@@ -230,7 +219,11 @@ unsafe fn active_frame_from_raw<'a>(frame: *mut c_void) -> &'a mut TrapFrame {
 
 // Read physical words, not Rust values: stack slots may contain uninitialized
 // padding. No stack contents are exported, only the untouched prefix length.
-#[cfg(any(feature = "qemu-test-kernel-runtime", feature = "qemu-test-smp-boot"))]
+#[cfg(any(
+    feature = "qemu-test-kernel-runtime",
+    feature = "qemu-test-smp-boot",
+    feature = "qemu-test-vfs"
+))]
 #[unsafe(no_mangle)]
 unsafe extern "C" fn arch_stack_unused_for_test(base: usize, size: usize) -> usize {
     let mut n = 0;

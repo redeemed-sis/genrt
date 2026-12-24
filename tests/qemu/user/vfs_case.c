@@ -264,7 +264,7 @@ static int copy_program(const char *source, const char *target) {
 static int inheritance(void) {
     char bytes[4], cwd[128];
     /* This writable backend has no special executable-image interface.
-     * Its deferred Open also forces exec through a real SVC restart. */
+     * Its delayed open also suspends exec on the calling thread's stack. */
     CHECK(copy_program(SELF, A "/deferred-exec") == 0);
     CHECK(put(A "/shared", "abcdef") == 0);
     int fd = open(A "/shared", O_RDONLY), independent = open(A "/shared", O_RDONLY);
@@ -494,7 +494,7 @@ static int deferred_mutations(void) {
         CHECK(fd >= 3 && mutation_progress(8) == 0);
         CHECK(write(fd, "BC", 2) == 2 && mutation_progress(9) == 0);
         CHECK(write(fd, "DE", 2) == 2 && mutation_progress(10) == 0);
-        /* This fixture defers each seek completion until after SVC restart. */
+        /* The backend sleeps after each seek, before returning its result. */
         int alias = dup(fd);
         CHECK(alias >= 3 && lseek(fd, -2, SEEK_END) == 3);
         CHECK(lseek(alias, 1, SEEK_CUR) == 4 && close(alias) == 0);
@@ -527,6 +527,8 @@ static int deferred_mutations(void) {
     CHECK(after.dt == before.dt + 2 && after.rt == before.rt + 2);
     CHECK(after.dw == before.dw + 4 && after.rw == before.rw + 4);
     CHECK(contents(A "/deferred-record", "ABCDE") == 0);
+    int checkpoint = open(A "/pending-control", O_WRONLY);
+    CHECK(checkpoint >= 3 && write(checkpoint, "stack", 5) == 5 && close(checkpoint) == 0);
     return 0;
 }
 

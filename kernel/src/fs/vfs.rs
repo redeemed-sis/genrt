@@ -7,11 +7,9 @@ use super::backend::{Backend, Kind, NAME_MAX, Node, OpenFlags, Operation, Reply,
 use crate::{
     config::GENRT_PATH_MAX,
     errno::{self, Errno},
-    sched::WaitToken,
     sync::{OncePublication, SpinLock},
 };
 use alloc::{sync::Arc, vec::Vec};
-use core::task::Poll;
 
 const MAX_MOUNTS: usize = 16;
 
@@ -56,23 +54,15 @@ impl Location {
         self.0.node
     }
 
-    /// Submit or resume an operation against this pinned mount and node.
-    /// Retain this location across `Pending`; requests contain no target identity.
+    /// Run one operation against this pinned mount and node.
     /// # Arguments
-    /// * `request` - Owned operation state, including any backend continuation.
-    /// * `wake` - Exact prepared wait for a backend that cannot complete yet.
+    /// * `request` - Exclusively borrowed operation and staging.
     /// # Returns
-    /// Backend completion or `Pending` after arranging notification. Forwarding
-    /// allocates nothing, holds no lock and changes no IRQ state; backend work
-    /// follows the ordinary task/bootstrap callback contract.
+    /// Completed reply. Backend work can allocate and sleep in task context.
     /// # Errors
-    /// Propagates backend errors, including `ENOTSUP` for waits without a token.
-    pub(crate) fn poll(
-        &self,
-        request: &mut Request,
-        wake: Option<WaitToken>,
-    ) -> Poll<Result<Reply, Errno>> {
-        self.backend().poll(self.node(), request, wake)
+    /// Propagates backend errors.
+    pub(crate) fn execute(&self, request: &mut Request) -> Result<Reply, Errno> {
+        self.backend().execute(self.node(), request)
     }
 
     /// Borrow the immutable canonical namespace path.
@@ -216,11 +206,7 @@ impl Namespace {
             return Err(errno::EINVAL);
         }
         loop {
-            let mut resolver = Resolver::new(self.root(), path, false)?;
-            let location = match resolver.poll(self, None) {
-                Poll::Ready(result) => result?,
-                Poll::Pending => return Err(errno::ENOTSUP),
-            };
+            let location = self.resolve(self.root(), path, OpenFlags::default())?;
             if self.attach(location, backend.clone())? {
                 return Ok(());
             }
@@ -346,20 +332,6 @@ pub(crate) fn namespace() -> Result<&'static Namespace, Errno> {
     NAMESPACE.get().ok_or(errno::EINVAL)
 }
 
-/// Owned component traversal retained over backend waits.
-pub(crate) struct Resolver {
-    topology: Option<MountTable>,
-    input: Vec<u8>,
-    cursor: usize,
-    current: Location,
-    request: Option<Request>,
-    component: Vec<u8>,
-    create: bool,
-    exclusive: bool,
-    require_directory: bool,
-}
-
-/// Final-component operation requested by userspace.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum MutationKind {
     Mkdir,
@@ -367,27 +339,101 @@ pub(super) enum MutationKind {
     Rmdir,
 }
 
-/// Retained parent traversal and final component operation for a modifying syscall.
-pub(super) struct Mutation {
-    request: Request,
-    // Drop the continuation before readmission, and keep the parent alive for both.
-    removal: Option<lifetime::Removal>,
-    parent: Resolver,
-    kind: MutationKind,
-    trailing_slash: bool,
+fn unpack(reply: Reply) -> Result<(Node, Option<NodePin>), Errno> {
+    match reply {
+        Reply::Node(node) => Ok((node, None)),
+        Reply::Pinned(node, pin) => Ok((node, Some(pin))),
+        _ => Err(errno::EIO),
+    }
 }
 
-impl Mutation {
-    /// Prepare a single-component mutation relative to a pinned cwd.
-    /// # Arguments
-    /// * `cwd` - Starting directory for relative paths.
-    /// * `path` - Complete path copied from userspace.
-    /// * `kind` - Directory creation, file removal or empty directory removal.
-    /// # Returns
-    /// Owned request with no filesystem side effects. Allocates in task context.
-    /// # Errors
-    /// Path validation errors; removing a namespace root returns EBUSY.
-    pub(super) fn new(cwd: Location, path: &[u8], kind: MutationKind) -> Result<Self, Errno> {
+impl Namespace {
+    /// Walk components in order against one pinned snapshot. May allocate and sleep.
+    pub(super) fn resolve(
+        &self,
+        cwd: Location,
+        input: &[u8],
+        flags: OpenFlags,
+    ) -> Result<Location, Errno> {
+        if input.is_empty() {
+            return Err(errno::ENOENT);
+        }
+        if input.len() > GENRT_PATH_MAX {
+            return Err(errno::ENAMETOOLONG);
+        }
+        if input.contains(&0) {
+            return Err(errno::EINVAL);
+        }
+        if cwd.node().kind != Kind::Directory {
+            return Err(errno::ENOTDIR);
+        }
+        let mut current = cwd;
+        if input.starts_with(b"/") {
+            while let Some(parent) = current.0.parent.clone() {
+                current = parent;
+            }
+        }
+        let last = input.split(|b| *b == b'/').rfind(|c| !c.is_empty());
+
+        let require_directory = input.ends_with(b"/") || matches!(last, Some(b"." | b".."));
+        let snapshot = self.snapshot();
+        let mut parts = input
+            .split(|b| *b == b'/')
+            .filter(|part| !part.is_empty())
+            .peekable();
+        while let Some(name) = parts.next() {
+            if current.node().kind != Kind::Directory {
+                return Err(errno::ENOTDIR);
+            }
+            match name {
+                b"." => continue,
+                b".." => {
+                    if let Some(parent) = current.0.parent.clone() {
+                        current = parent;
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            if name.len() > NAME_MAX
+                || current.path().len() + usize::from(current.path() != b"/") + name.len()
+                    > GENRT_PATH_MAX
+            {
+                return Err(errno::ENAMETOOLONG);
+            }
+            let create = flags.create && !require_directory && parts.peek().is_none();
+            let operation = if create && flags.exclusive {
+                Operation::CreateExclusive(name.to_vec())
+            } else {
+                Operation::Lookup(name.to_vec())
+            };
+            let reply = match current.execute(&mut Request::new(operation)) {
+                Err(errno::ENOENT) if create && !flags.exclusive => {
+                    current.execute(&mut Request::new(Operation::Create(name.to_vec())))?
+                }
+                result => result?,
+            };
+            let (node, pin) = unpack(reply)?;
+            current = self.child(&snapshot, &current, name, node, pin)?;
+        }
+        if require_directory {
+            if current.node().kind != Kind::Directory {
+                return Err(errno::ENOTDIR);
+            }
+            if flags.exclusive {
+                return Err(errno::EEXIST);
+            }
+        }
+        Ok(current)
+    }
+
+    /// Reserve a removable node through backend completion, rolling back on error.
+    pub(super) fn mutate(
+        &self,
+        cwd: Location,
+        path: &[u8],
+        kind: MutationKind,
+    ) -> Result<(), Errno> {
         if path.is_empty() {
             return Err(errno::ENOENT);
         }
@@ -413,248 +459,43 @@ impl Mutation {
         if name.len() > NAME_MAX {
             return Err(errno::ENAMETOOLONG);
         }
-        let parent = Resolver::new(cwd, if split == 0 { b"." } else { &path[..split] }, false)?;
-        let request = Request::new(match kind {
-            MutationKind::Mkdir => Operation::Mkdir(name.to_vec()),
-            MutationKind::Unlink | MutationKind::Rmdir => Operation::Lookup(name.to_vec()),
-        });
-        Ok(Self {
-            parent,
-            request,
-            kind,
-            trailing_slash: path.ends_with(b"/"),
-            removal: None,
-        })
-    }
 
-    /// Resolve the parent and submit or resume the same owned backend request.
-    /// # Arguments
-    /// * `namespace` - Published namespace whose mountpoints must be preserved.
-    /// * `wake` - Exact token for a backend that needs to suspend.
-    /// # Returns
-    /// Completion or Pending. Backend I/O runs outside the namespace lock.
-    /// # Errors
-    /// Path, type, mountpoint, active-use and backend mutation errors.
-    pub(super) fn poll(
-        &mut self,
-        namespace: &Namespace,
-        wake: Option<WaitToken>,
-    ) -> Poll<Result<(), Errno>> {
-        let parent = match self.parent.poll(namespace, wake) {
-            Poll::Ready(r) => r?,
-            Poll::Pending => return Poll::Pending,
-        };
-        if let Operation::Mkdir(n) | Operation::Lookup(n) = &self.request.operation
-            && parent.path().len() + usize::from(parent.path() != b"/") + n.len() > GENRT_PATH_MAX
-        {
-            return Poll::Ready(Err(errno::ENAMETOOLONG));
+        let parent = self.resolve(
+            cwd,
+            if split == 0 { b"." } else { &path[..split] },
+            OpenFlags::default(),
+        )?;
+        if parent.path().len() + usize::from(parent.path() != b"/") + name.len() > GENRT_PATH_MAX {
+            return Err(errno::ENAMETOOLONG);
         }
-        if matches!(self.request.operation, Operation::Lookup(_)) {
-            let reply = match parent.poll(&mut self.request, wake) {
-                Poll::Ready(r) => r?,
-                Poll::Pending => return Poll::Pending,
-            };
-            let (node, pin) = match reply {
-                Reply::Node(n) => (n, None),
-                Reply::Pinned(n, pin) => (n, Some(pin)),
-                _ => return Poll::Ready(Err(errno::EIO)),
-            };
-            if namespace.mounts.lock().covering(&parent, node).is_some() {
-                return Poll::Ready(Err(errno::EBUSY));
+        let (operation, reservation) = if kind == MutationKind::Mkdir {
+            (Operation::Mkdir(name.to_vec()), None)
+        } else {
+            let (node, pin) =
+                unpack(parent.execute(&mut Request::new(Operation::Lookup(name.to_vec())))?)?;
+            if self.mounts.lock().covering(&parent, node).is_some() {
+                return Err(errno::EBUSY);
             }
-            if self.trailing_slash && node.kind != Kind::Directory {
-                return Poll::Ready(Err(errno::ENOTDIR));
+            if path.ends_with(b"/") && node.kind != Kind::Directory {
+                return Err(errno::ENOTDIR);
             }
-            let directory = self.kind == MutationKind::Rmdir;
-            let Some(pin) = pin else {
-                return Poll::Ready(Err(errno::EROFS)); // Permanent namespace entry.
-            };
+            let directory = kind == MutationKind::Rmdir;
+            let pin = pin.ok_or(errno::EROFS)?;
             if directory != (node.kind == Kind::Directory) {
-                return Poll::Ready(Err(if directory {
+                return Err(if directory {
                     errno::ENOTDIR
                 } else {
                     errno::EISDIR
-                }));
+                });
             }
-            self.removal = Some(pin.reserve()?);
-            self.request = Request::new(Operation::Remove { node, directory });
-        }
-        let result = match parent.poll(&mut self.request, wake) {
-            Poll::Pending => return Poll::Pending,
-            Poll::Ready(result) => result,
+            (Operation::Remove { node, directory }, Some(pin.reserve()?))
         };
-        let reservation = self.removal.take();
-        Poll::Ready(match result? {
-            Reply::Done => {
-                if let Some(reservation) = reservation {
-                    reservation.commit();
-                }
-                Ok(())
-            }
-            _ => Err(errno::EIO),
-        })
-    }
-}
-
-impl Resolver {
-    /// Start bounded traversal; allocates only in task work.
-    /// # Arguments
-    /// * `cwd` - Pinned directory for relative traversal.
-    /// * `input` - Original path; components are looked up before collapsing `..`.
-    /// * `create` - Permit creating a missing final regular component.
-    /// # Returns
-    /// Owned restart state; no backend work yet.
-    /// # Errors
-    /// `ENOENT` for empty input, `ENAMETOOLONG` beyond path bounds,
-    /// `EINVAL` for NUL, `ENOTDIR` for invalid cwd.
-    pub(crate) fn new(cwd: Location, input: &[u8], create: bool) -> Result<Self, Errno> {
-        if input.is_empty() {
-            return Err(errno::ENOENT);
+        if !matches!(parent.execute(&mut Request::new(operation))?, Reply::Done) {
+            return Err(errno::EIO);
         }
-        if input.len() > GENRT_PATH_MAX {
-            return Err(errno::ENAMETOOLONG);
+        if let Some(reservation) = reservation {
+            reservation.commit();
         }
-        if input.contains(&0) {
-            return Err(errno::EINVAL);
-        }
-        if cwd.node().kind != Kind::Directory {
-            return Err(errno::ENOTDIR);
-        }
-        let mut current = cwd;
-        if input.starts_with(b"/") {
-            while let Some(parent) = current.0.parent.clone() {
-                current = parent;
-            }
-        }
-        let last = input.split(|b| *b == b'/').rfind(|c| !c.is_empty());
-        let require_directory = input.ends_with(b"/") || matches!(last, Some(b"." | b".."));
-        Ok(Self {
-            topology: None,
-            input: input.to_vec(),
-            cursor: 0,
-            current,
-            request: None,
-            component: Vec::new(),
-            create,
-            exclusive: false,
-            require_directory,
-        })
-    }
-
-    /// Start open-path traversal with the validated final-component policy.
-    /// # Arguments
-    /// * `cwd` - Pinned directory for relative traversal.
-    /// * `input` - Original path.
-    /// * `flags` - Validated open policy, including create/exclusive.
-    /// # Returns
-    /// Owned traversal; may allocate in task context, does not block.
-    /// # Errors
-    /// The same path and cwd validation errors as [Self::new].
-    pub(super) fn for_open(cwd: Location, input: &[u8], flags: OpenFlags) -> Result<Self, Errno> {
-        let mut resolver = Self::new(cwd, input, flags.create && !flags.exclusive)?;
-        resolver.exclusive = flags.exclusive;
-        Ok(resolver)
-    }
-
-    /// Advance traversal or resume its exact backend submission, without sleeping.
-    /// # Arguments
-    /// * `namespace` - Published namespace; first poll pins a coherent bounded
-    ///   topology snapshot retained across backend waits.
-    /// * `wake` - Prepared token passed to backend submissions.
-    /// # Returns
-    /// Pinned target, or `Pending` after exact backend wait publication.
-    /// # Errors
-    /// Lookup/create and path validation errors, including `EEXIST` for an
-    /// exclusive create naming an existing object.
-    pub(crate) fn poll(
-        &mut self,
-        namespace: &Namespace,
-        wake: Option<WaitToken>,
-    ) -> Poll<Result<Location, Errno>> {
-        if self.topology.is_none() {
-            self.topology = Some(namespace.snapshot());
-        }
-        loop {
-            if let Some(request) = self.request.as_mut() {
-                let result = match self.current.poll(request, wake) {
-                    Poll::Pending => return Poll::Pending,
-                    Poll::Ready(r) => r,
-                };
-                if matches!(result, Err(errno::ENOENT))
-                    && self.create
-                    && !self.require_directory
-                    && self.input[self.cursor..].iter().all(|b| *b == b'/')
-                    && matches!(request.operation, Operation::Lookup(_))
-                {
-                    self.request = Some(Request::new(Operation::Create(self.component.clone())));
-                    continue;
-                }
-                let (node, pin) = match result {
-                    Ok(Reply::Node(node)) => (node, None),
-                    Ok(Reply::Pinned(node, pin)) => (node, Some(pin)),
-                    Ok(_) => return Poll::Ready(Err(errno::EIO)),
-                    Err(e) => return Poll::Ready(Err(e)),
-                };
-                self.request = None;
-                self.current = match namespace.child(
-                    self.topology.as_ref().unwrap(),
-                    &self.current,
-                    &self.component,
-                    node,
-                    pin,
-                ) {
-                    Ok(c) => c,
-                    Err(e) => return Poll::Ready(Err(e)),
-                };
-            }
-            while self.input.get(self.cursor) == Some(&b'/') {
-                self.cursor += 1;
-            }
-            if self.cursor == self.input.len() {
-                return Poll::Ready(
-                    if self.require_directory && self.current.node().kind != Kind::Directory {
-                        Err(errno::ENOTDIR)
-                    } else if self.exclusive && self.require_directory {
-                        // Paths ending in a slash, dot, dot-dot, or root name
-                        // cannot create a regular file, even if they resolve.
-                        Err(errno::EEXIST)
-                    } else {
-                        Ok(self.current.clone())
-                    },
-                );
-            }
-            if self.current.node().kind != Kind::Directory {
-                return Poll::Ready(Err(errno::ENOTDIR));
-            }
-            let start = self.cursor;
-            while self.cursor < self.input.len() && self.input[self.cursor] != b'/' {
-                self.cursor += 1;
-            }
-            let component = &self.input[start..self.cursor];
-            if component.len() > NAME_MAX {
-                return Poll::Ready(Err(errno::ENAMETOOLONG));
-            }
-            if component == b"." {
-                continue;
-            }
-            if component == b".." {
-                if let Some(parent) = self.current.0.parent.clone() {
-                    self.current = parent;
-                }
-                continue;
-            }
-            self.component = component.to_vec();
-            let separator = usize::from(self.current.path() != b"/");
-            if self.current.path().len() + separator + component.len() > GENRT_PATH_MAX {
-                return Poll::Ready(Err(errno::ENAMETOOLONG));
-            }
-            let operation =
-                if self.exclusive && !self.require_directory && self.cursor == self.input.len() {
-                    Operation::CreateExclusive(self.component.clone())
-                } else {
-                    Operation::Lookup(self.component.clone())
-                };
-            self.request = Some(Request::new(operation));
-        }
+        Ok(())
     }
 }

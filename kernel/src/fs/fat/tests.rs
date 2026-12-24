@@ -1,6 +1,6 @@
 use super::*;
 use crate::block::{SECTOR_SIZE, validate_transfer};
-use crate::fs::vfs::{Location, Mutation, MutationKind, Namespace, Resolver};
+use crate::fs::vfs::{Location, MutationKind, Namespace};
 use alloc::{format, string::ToString, sync::Arc};
 use resident_fat::BlockDevice as _;
 use std::sync::Mutex;
@@ -119,13 +119,9 @@ fn fixture() -> (Fat, Arc<Mutex<Vec<u8>>>) {
     )
 }
 
-fn poll(fs: &Fat, target: Node, request: &mut Request) -> Result<Reply, Errno> {
-    match fs.poll(target, request, None) {
-        Poll::Ready(result) => result,
-        Poll::Pending => panic!("unexpected pending"),
-    }
+fn execute(fs: &Fat, target: Node, request: &mut Request) -> Result<Reply, Errno> {
+    fs.execute(target, request)
 }
-
 fn create(fs: &Fat, name: &[u8]) -> Node {
     let Reply::Pinned(node, _) = perform(fs, ROOT, Operation::Create(name.to_vec())).unwrap()
     else {
@@ -135,7 +131,7 @@ fn create(fs: &Fat, name: &[u8]) -> Node {
 }
 
 fn perform(fs: &Fat, target: Node, operation: Operation) -> Result<Reply, Errno> {
-    poll(fs, target, &mut Request::new(operation))
+    execute(fs, target, &mut Request::new(operation))
 }
 
 fn lookup(fs: &Fat, parent: Node, name: &[u8]) -> Result<Node, Errno> {
@@ -151,47 +147,42 @@ fn remove(fs: &Fat, parent: Node, name: &[u8], directory: bool) -> Result<Reply,
 }
 
 fn resolve(namespace: &Namespace, path: &[u8], create: bool) -> Location {
-    match Resolver::new(namespace.root(), path, create)
+    namespace
+        .resolve(
+            namespace.root(),
+            path,
+            OpenFlags {
+                create,
+                ..Default::default()
+            },
+        )
         .unwrap()
-        .poll(namespace, None)
-    {
-        Poll::Ready(Ok(location)) => location,
-        _ => panic!("unexpected resolution failure"),
-    }
 }
-
 fn mutate(namespace: &Namespace, path: &[u8], kind: MutationKind) -> Result<(), Errno> {
-    match Mutation::new(namespace.root(), path, kind)?.poll(namespace, None) {
-        Poll::Ready(result) => result,
-        Poll::Pending => panic!("unexpected pending mutation"),
-    }
+    namespace.mutate(namespace.root(), path, kind)
 }
-
 fn short_alias(fs: &Fat, directory: u32, name: &str) -> Vec<u8> {
-    let mut lease = fs.acquire(None).ok().unwrap();
-    lease
-        .volume
-        .as_mut()
-        .unwrap()
-        .filesystem
-        .read_dir(directory)
-        .unwrap()
-        .get(name)
-        .unwrap()
-        .short_name()
-        .to_display_string()
-        .into_bytes()
+    fs.with_volume(|volume| {
+        volume
+            .filesystem
+            .read_dir(directory)
+            .unwrap()
+            .get(name)
+            .unwrap()
+            .short_name()
+            .to_display_string()
+            .into_bytes()
+    })
 }
 
 fn root_cluster(fs: &Fat) -> u32 {
-    let lease = fs.acquire(None).ok().unwrap();
-    lease.volume.as_ref().unwrap().filesystem.root_cluster()
+    fs.with_volume(|volume| volume.filesystem.root_cluster())
 }
-
 #[test]
 fn mountpoints_follow_fat_case_and_short_name_aliases() {
     use crate::fs::{
-        fd::{Open, Transaction},
+        fd::open,
+        io::IoTransaction,
         ramfs::{MountedRamfs, RamFile},
     };
 
@@ -249,7 +240,8 @@ fn mountpoints_follow_fat_case_and_short_name_aliases() {
         "/parent directory/mount directory/visible".to_string(),
         format!("/{parent_alias}/{child_alias}/visible"),
     ] {
-        let description = match Open::new(
+        let description = open(
+            &namespace,
             namespace.root(),
             path.as_bytes(),
             OpenFlags {
@@ -257,14 +249,9 @@ fn mountpoints_follow_fat_case_and_short_name_aliases() {
                 ..OpenFlags::default()
             },
         )
-        .unwrap()
-        .poll(&namespace, None)
-        {
-            Poll::Ready(Ok(description)) => description,
-            _ => panic!("mount alias did not reach the mounted filesystem: {path}"),
-        };
-        let mut read = Transaction::new(
-            description,
+        .unwrap();
+        let mut read = IoTransaction::file(
+            &description,
             Operation::Read {
                 offset: 0,
                 limit: 32,
@@ -272,7 +259,7 @@ fn mountpoints_follow_fat_case_and_short_name_aliases() {
             32,
         )
         .unwrap();
-        let Poll::Ready(Ok(Reply::Io { count, .. })) = read.poll(None) else {
+        let Ok(Reply::Io { count, .. }) = read.execute() else {
             panic!("mounted file read failed");
         };
         assert_eq!(&read.buffer()[..count], b"mounted partition");
@@ -312,7 +299,7 @@ fn multicluster_reopen_append_truncate_and_small_library_allocations() {
                 append: false,
             };
             assert!(matches!(
-                poll(&fs, node, &mut request),
+                execute(&fs, node, &mut request),
                 Ok(Reply::Io { count: 4096, .. })
             ));
         }
@@ -321,7 +308,7 @@ fn multicluster_reopen_append_truncate_and_small_library_allocations() {
             append: true,
         };
         assert!(matches!(
-            poll(&fs, node, &mut request),
+            execute(&fs, node, &mut request),
             Ok(Reply::Io {
                 count: 4096,
                 next: 36864
@@ -333,24 +320,24 @@ fn multicluster_reopen_append_truncate_and_small_library_allocations() {
         };
         request.buffer.fill(0);
         assert!(matches!(
-            poll(&fs, node, &mut request),
+            execute(&fs, node, &mut request),
             Ok(Reply::Io { count: 4096, .. })
         ));
         assert!(request.buffer.iter().all(|b| *b == 0x5a));
         request.operation = Operation::Truncate { size: 8197 };
-        assert!(matches!(poll(&fs, node, &mut request), Ok(Reply::Done)));
+        assert!(matches!(execute(&fs, node, &mut request), Ok(Reply::Done)));
         request.operation = Operation::Sync;
-        assert!(matches!(poll(&fs, node, &mut request), Ok(Reply::Done)));
+        assert!(matches!(execute(&fs, node, &mut request), Ok(Reply::Done)));
     });
     // FAT run/metadata vectors are now an explicit task-context exception.
     assert!(counts.0 > 0 && counts.0 < 2048, "{counts:?}");
     drop(fs);
     let reopened = Fat::new(Box::new(Memory { bytes })).unwrap();
     let mut lookup = Request::new(Operation::Lookup(b"LONG TEST FILENAME.BIN".to_vec()));
-    let Reply::Pinned(node, _pin) = poll(&reopened, ROOT, &mut lookup).unwrap() else {
+    let Reply::Pinned(node, _pin) = execute(&reopened, ROOT, &mut lookup).unwrap() else {
         panic!("node");
     };
-    let Reply::Stat(stat) = poll(&reopened, node, &mut Request::new(Operation::Stat)).unwrap()
+    let Reply::Stat(stat) = execute(&reopened, node, &mut Request::new(Operation::Stat)).unwrap()
     else {
         panic!("stat");
     };
@@ -366,7 +353,7 @@ fn partial_write_reports_committed_prefix_and_failed_volume_cannot_claim_sync() 
         append: false,
     });
     request.buffer = vec![0x31; 4096];
-    poll(&fs, node, &mut request).unwrap();
+    execute(&fs, node, &mut request).unwrap();
     drop(fs);
     let sector = bytes
         .lock()
@@ -382,7 +369,7 @@ fn partial_write_reports_committed_prefix_and_failed_volume_cannot_claim_sync() 
         faults: faults.clone(),
     }))
     .unwrap();
-    let Reply::Pinned(node, _pin) = poll(
+    let Reply::Pinned(node, _pin) = execute(
         &fs,
         ROOT,
         &mut Request::new(Operation::Lookup(b"DATA.BIN".to_vec())),
@@ -397,7 +384,7 @@ fn partial_write_reports_committed_prefix_and_failed_volume_cannot_claim_sync() 
     };
     request.buffer.resize(1024, 0);
     request.buffer.fill(0x72);
-    let result = poll(&fs, node, &mut request);
+    let result = execute(&fs, node, &mut request);
     assert!(matches!(
         result,
         Ok(Reply::Io {
@@ -406,7 +393,7 @@ fn partial_write_reports_committed_prefix_and_failed_volume_cannot_claim_sync() 
         })
     ));
     assert!(matches!(
-        poll(&fs, node, &mut Request::new(Operation::Sync)),
+        execute(&fs, node, &mut Request::new(Operation::Sync)),
         Err(errno::EIO)
     ));
     let data = bytes.lock().unwrap();
@@ -442,7 +429,7 @@ fn readonly_mount_errors_sync_failure_and_geometry_are_explicit() {
     };
     let fs = Arc::new(Fat::new(device()).unwrap());
     assert!(matches!(
-        poll(
+        execute(
             &fs,
             ROOT,
             &mut Request::new(Operation::Create(b"NO.BIN".to_vec()))
@@ -461,7 +448,7 @@ fn readonly_mount_errors_sync_failure_and_geometry_are_explicit() {
             assert_eq!(mutate(&namespace, name, kind), Err(errno::EROFS));
         }
     }
-    let Reply::Node(node) = poll(
+    let Reply::Node(node) = execute(
         &fs,
         ROOT,
         &mut Request::new(Operation::Lookup(b"READ.BIN".to_vec())),
@@ -470,7 +457,7 @@ fn readonly_mount_errors_sync_failure_and_geometry_are_explicit() {
         panic!("node");
     };
     assert!(matches!(
-        poll(
+        execute(
             &fs,
             node,
             &mut Request::new(Operation::Open(OpenFlags {
@@ -481,7 +468,7 @@ fn readonly_mount_errors_sync_failure_and_geometry_are_explicit() {
         Err(errno::EROFS)
     ));
     assert!(matches!(
-        poll(
+        execute(
             &fs,
             node,
             &mut Request::new(Operation::Truncate { size: 0 })
@@ -490,7 +477,7 @@ fn readonly_mount_errors_sync_failure_and_geometry_are_explicit() {
     ));
     faults.lock().unwrap().sync = true;
     assert!(matches!(
-        poll(&fs, node, &mut Request::new(Operation::Sync)),
+        execute(&fs, node, &mut Request::new(Operation::Sync)),
         Ok(Reply::Done)
     ));
     assert_eq!(faults.lock().unwrap().sync_count, 0);
@@ -498,7 +485,7 @@ fn readonly_mount_errors_sync_failure_and_geometry_are_explicit() {
     drop(fs);
     faults.lock().unwrap().readonly = false;
     let fs = Fat::new(device()).unwrap();
-    let Reply::Pinned(node, _pin) = poll(
+    let Reply::Pinned(node, _pin) = execute(
         &fs,
         ROOT,
         &mut Request::new(Operation::Lookup(b"READ.BIN".to_vec())),
@@ -507,13 +494,13 @@ fn readonly_mount_errors_sync_failure_and_geometry_are_explicit() {
         panic!("node")
     };
     assert!(matches!(
-        poll(&fs, node, &mut Request::new(Operation::Sync)),
+        execute(&fs, node, &mut Request::new(Operation::Sync)),
         Err(errno::EIO)
     ));
     assert_eq!(faults.lock().unwrap().sync_count, 1);
     faults.lock().unwrap().sync = false;
     assert!(matches!(
-        poll(&fs, node, &mut Request::new(Operation::Sync)),
+        execute(&fs, node, &mut Request::new(Operation::Sync)),
         Err(errno::EIO)
     ));
     assert_eq!(faults.lock().unwrap().sync_count, 1);
@@ -530,7 +517,7 @@ fn readonly_mount_errors_sync_failure_and_geometry_are_explicit() {
 fn shared_fixture() -> (Arc<SharedDisk>, [PartitionEntry; 2], Arc<Mutex<Faults>>) {
     let (fs, bytes) = fixture();
     create(&fs, b"READ.BIN");
-    poll(&fs, ROOT, &mut Request::new(Operation::Sync)).unwrap();
+    execute(&fs, ROOT, &mut Request::new(Operation::Sync)).unwrap();
     drop(fs);
     let sectors = {
         let mut media = bytes.lock().unwrap();
@@ -560,46 +547,18 @@ fn partition_volumes_wait_for_physical_owner_and_restore_both_leases() {
     let (owner, entries, _) = shared_fixture();
     let first = Fat::from_partition(owner.clone(), entries[0], false).unwrap();
     let second = Fat::from_partition(owner.clone(), entries[1], false).unwrap();
-    let lease = first.acquire(None).ok().unwrap();
-    let cpu = crate::cpu::CpuId::from_index(0).unwrap();
-    let token = WaitToken::for_profile_test(sched::ThreadId::new(0, 1), cpu, 17);
-    let mut request = Request::new(Operation::Lookup(b"READ.BIN".to_vec()));
-    assert!(matches!(
-        second.poll(ROOT, &mut request, Some(token)),
-        Poll::Pending
-    ));
-    assert!(matches!(
-        second.poll(ROOT, &mut request, None),
-        Poll::Ready(Err(errno::EAGAIN))
-    ));
-    assert_eq!(owner.take_waiter(token.thread().index()), Some(token));
-    drop(lease);
-    assert!(matches!(
-        poll(&second, ROOT, &mut request),
-        Ok(Reply::Pinned(_, _))
-    ));
-    assert!(matches!(
-        poll(&first, ROOT, &mut request),
-        Ok(Reply::Pinned(_, _))
-    ));
-    // Cached, non-I/O operations also reserve the physical owner. A different
-    // disk remains independently usable while this disk is leased.
+
     let (independent, _) = fixture();
-    let lease = first.acquire(None).ok().unwrap();
-    assert!(matches!(
-        poll(
-            &independent,
-            ROOT,
-            &mut Request::new(Operation::Open(OpenFlags::default()))
-        ),
-        Ok(Reply::Done)
-    ));
-    drop(lease);
-    let device = match owner.acquire(None) {
-        Poll::Ready(Ok(device)) => device,
-        _ => panic!("physical owner lost"),
-    };
-    owner.restore(device).wake();
+    std::thread::scope(|scope| {
+        let device = owner.acquire();
+        let pending = scope.spawn(|| lookup(&second, ROOT, b"READ.BIN"));
+        owner.wait_for_contention();
+        let result = perform(&independent, ROOT, Operation::Open(OpenFlags::default()));
+        owner.restore(device);
+        assert!(matches!(result, Ok(Reply::Done)));
+        pending.join().unwrap().unwrap();
+    });
+    lookup(&first, ROOT, b"READ.BIN").unwrap();
 }
 
 #[test]
@@ -614,7 +573,7 @@ fn failed_partition_mount_returns_owner_and_mount_readonly_never_writes() {
     let readonly = Fat::from_partition(owner.clone(), entries[0], true).unwrap();
     let writable = Fat::from_partition(owner, entries[1], false).unwrap();
     let mut lookup = Request::new(Operation::Lookup(b"READ.BIN".to_vec()));
-    let Reply::Node(node) = poll(&readonly, ROOT, &mut lookup).unwrap() else {
+    let Reply::Node(node) = execute(&readonly, ROOT, &mut lookup).unwrap() else {
         panic!("node")
     };
     for operation in [
@@ -629,12 +588,12 @@ fn failed_partition_mount_returns_owner_and_mount_readonly_never_writes() {
         },
     ] {
         assert!(matches!(
-            poll(&readonly, node, &mut Request::new(operation)),
+            execute(&readonly, node, &mut Request::new(operation)),
             Err(errno::EROFS)
         ));
     }
     assert!(matches!(
-        poll(
+        execute(
             &readonly,
             ROOT,
             &mut Request::new(Operation::Create(b"READ.BIN".to_vec()))
@@ -642,13 +601,13 @@ fn failed_partition_mount_returns_owner_and_mount_readonly_never_writes() {
         Err(errno::EROFS)
     ));
     assert!(matches!(
-        poll(&readonly, node, &mut Request::new(Operation::Sync)),
+        execute(&readonly, node, &mut Request::new(Operation::Sync)),
         Ok(Reply::Done)
     ));
     assert_eq!(faults.lock().unwrap().writes, 0);
     assert_eq!(faults.lock().unwrap().sync_count, 0);
     create(&writable, b"OTHER.BIN");
-    poll(&writable, ROOT, &mut Request::new(Operation::Sync)).unwrap();
+    execute(&writable, ROOT, &mut Request::new(Operation::Sync)).unwrap();
     assert!(faults.lock().unwrap().writes > 0);
 }
 
@@ -742,27 +701,27 @@ fn canonical_files_share_metadata_not_positions_and_io_never_remounts() {
     assert_eq!(resolve(&namespace, &short, false).node(), node);
     let mut first = Request::new(Operation::Open(OpenFlags::default()));
     let mut second = Request::new(Operation::Open(OpenFlags::default()));
-    poll(&fs, node, &mut first).unwrap();
-    poll(&fs, alias, &mut second).unwrap();
+    execute(&fs, node, &mut first).unwrap();
+    execute(&fs, alias, &mut second).unwrap();
     first.operation = Operation::Write {
         offset: 0,
         append: false,
     };
     first.buffer = vec![b'A'; 1024];
-    poll(&fs, node, &mut first).unwrap();
+    execute(&fs, node, &mut first).unwrap();
     second.operation = Operation::Write {
         offset: 1024,
         append: false,
     };
     second.buffer = vec![b'B'; 1024];
-    poll(&fs, alias, &mut second).unwrap();
+    execute(&fs, alias, &mut second).unwrap();
     first.operation = Operation::Write {
         offset: 0,
         append: false,
     };
     first.buffer = vec![b'C'; 1];
-    poll(&fs, node, &mut first).unwrap();
-    let Reply::Stat(stat) = poll(&fs, alias, &mut Request::new(Operation::Stat)).unwrap() else {
+    execute(&fs, node, &mut first).unwrap();
+    let Reply::Stat(stat) = execute(&fs, alias, &mut Request::new(Operation::Stat)).unwrap() else {
         panic!("stat");
     };
     assert_eq!(stat.size, 2048);
@@ -773,7 +732,7 @@ fn canonical_files_share_metadata_not_positions_and_io_never_remounts() {
         append: false,
     });
     sibling_write.buffer = vec![b'X'; 512];
-    poll(&fs, sibling, &mut sibling_write).unwrap();
+    execute(&fs, sibling, &mut sibling_write).unwrap();
     assert!(matches!(
         mutate(&namespace, b"Other long filename.bin", MutationKind::Unlink),
         Ok(())
@@ -783,7 +742,7 @@ fn canonical_files_share_metadata_not_positions_and_io_never_remounts() {
         append: true,
     };
     assert!(matches!(
-        poll(&fs, node, &mut first),
+        execute(&fs, node, &mut first),
         Ok(Reply::Io {
             count: 1,
             next: 2049
@@ -794,7 +753,7 @@ fn canonical_files_share_metadata_not_positions_and_io_never_remounts() {
         Ok(Reply::Done)
     ));
     first.operation = Operation::Sync;
-    poll(&fs, node, &mut first).unwrap();
+    execute(&fs, node, &mut first).unwrap();
     let boot_reads = faults.lock().unwrap().boot_reads;
     second.operation = Operation::Read {
         offset: 1024,
@@ -803,7 +762,7 @@ fn canonical_files_share_metadata_not_positions_and_io_never_remounts() {
     second.buffer = vec![0; 32];
     for _ in 0..16 {
         assert!(matches!(
-            poll(&fs, alias, &mut second),
+            execute(&fs, alias, &mut second),
             Ok(Reply::Io {
                 count: 32,
                 next: 1056
@@ -812,15 +771,8 @@ fn canonical_files_share_metadata_not_positions_and_io_never_remounts() {
         assert!(second.buffer.iter().all(|b| *b == b'B'));
     }
     assert_eq!(faults.lock().unwrap().boot_reads, boot_reads);
-    let lease = fs.acquire(None).ok().unwrap();
-    let expected_free = lease
-        .volume
-        .as_ref()
-        .unwrap()
-        .filesystem
-        .fat()
-        .free_clusters();
-    drop(lease);
+
+    let expected_free = fs.with_volume(|volume| volume.filesystem.fat().free_clusters());
     let media = bytes.lock().unwrap();
     let info_sector = u16::from_le_bytes(media[48..50].try_into().unwrap()) as usize;
     let info = &media[info_sector * 512..][..512];
@@ -937,15 +889,18 @@ fn removal_rejects_the_wrong_parent_and_replaced_node_id() {
     perform(&fs, ROOT, Operation::Mkdir(b"OTHER".to_vec())).unwrap();
     let wrong_parent = lookup(&fs, ROOT, b"OTHER").unwrap();
     assert!(matches!(
-        poll(&fs, wrong_parent, &mut request),
+        execute(&fs, wrong_parent, &mut request),
         Err(errno::ENOENT)
     ));
     assert_eq!(lookup(&fs, ROOT, name), Ok(node));
-    assert!(matches!(poll(&fs, ROOT, &mut request), Ok(Reply::Done)));
+    assert!(matches!(execute(&fs, ROOT, &mut request), Ok(Reply::Done)));
     assert_eq!(lookup(&fs, ROOT, name), Err(errno::ENOENT));
     let new = create(&fs, name);
     assert_ne!(new, node);
-    assert!(matches!(poll(&fs, ROOT, &mut request), Err(errno::ENOENT)));
+    assert!(matches!(
+        execute(&fs, ROOT, &mut request),
+        Err(errno::ENOENT)
+    ));
     assert_eq!(lookup(&fs, ROOT, name), Ok(new));
 }
 
@@ -966,23 +921,15 @@ fn repeated_create_unlink_reuses_registry_slots_without_reusing_ids() {
         assert!(matches!(remove(&fs, ROOT, name, false), Ok(Reply::Done)));
         previous = Some(current);
     }
-    let lease = fs.acquire(None).ok().unwrap();
-    assert_eq!(lease.volume.as_ref().unwrap().nodes.entries.len(), 2);
+
+    assert_eq!(fs.with_volume(|v| v.nodes.entries.len()), 2);
 }
 
 #[test]
 fn nested_mutations_reclaim_clusters_and_survive_sync() {
     fn free_clusters(fs: &Fat) -> u32 {
-        let lease = fs.acquire(None).ok().unwrap();
-        lease
-            .volume
-            .as_ref()
-            .unwrap()
-            .filesystem
-            .fat()
-            .free_clusters()
+        fs.with_volume(|volume| volume.filesystem.fat().free_clusters())
     }
-
     let (fs, bytes) = fixture();
     let initial_free = free_clusters(&fs);
     let parent_name = b"Parent directory";
@@ -1013,7 +960,7 @@ fn nested_mutations_reclaim_clusters_and_survive_sync() {
     });
     write.buffer = vec![0x67; 3 * SECTOR_SIZE];
     assert!(matches!(
-        poll(&fs, file, &mut write),
+        execute(&fs, file, &mut write),
         Ok(Reply::Io { count: 1536, .. })
     ));
     assert_eq!(free_clusters(&fs), initial_free - 5);
@@ -1134,13 +1081,16 @@ fn file_growth_zero_fills_gaps_and_close_does_no_device_work() {
         append: false,
     });
     request.buffer = vec![0x55; 2];
-    assert!(matches!(poll(&fs, node, &mut request), Err(errno::ENOTSUP)));
+    assert!(matches!(
+        execute(&fs, node, &mut request),
+        Err(errno::ENOTSUP)
+    ));
     request.operation = Operation::Write {
         offset: 513,
         append: false,
     };
     assert!(matches!(
-        poll(&fs, node, &mut request),
+        execute(&fs, node, &mut request),
         Ok(Reply::Io {
             count: 2,
             next: 515
@@ -1151,27 +1101,27 @@ fn file_growth_zero_fills_gaps_and_close_does_no_device_work() {
         limit: 515,
     };
     request.buffer.resize(515, 0xff);
-    poll(&fs, node, &mut request).unwrap();
+    execute(&fs, node, &mut request).unwrap();
     assert!(request.buffer[..513].iter().all(|b| *b == 0));
     assert_eq!(&request.buffer[513..], &[0x55; 2]);
     request.operation = Operation::Truncate { size: 1025 };
-    poll(&fs, node, &mut request).unwrap();
+    execute(&fs, node, &mut request).unwrap();
     request.operation = Operation::Read {
         offset: 515,
         limit: 510,
     };
-    poll(&fs, node, &mut request).unwrap();
+    execute(&fs, node, &mut request).unwrap();
     assert!(request.buffer[..510].iter().all(|b| *b == 0));
     // No implicit sync or device access on close, even with unsynced metadata.
     let media = bytes.lock().unwrap();
     fs.close(node, None);
     drop(media);
     assert!(matches!(
-        poll(&fs, node, &mut Request::new(Operation::Sync)),
+        execute(&fs, node, &mut Request::new(Operation::Sync)),
         Ok(Reply::Done)
     ));
     assert!(matches!(
-        poll(
+        execute(
             &fs,
             ROOT,
             &mut Request::new(Operation::Create(b"bad/name".to_vec()))
@@ -1189,8 +1139,8 @@ fn partial_read_returns_only_confirmed_fragments_and_latches_failure() {
         append: false,
     });
     request.buffer = vec![0x47; 1024];
-    poll(&initial, node, &mut request).unwrap();
-    poll(&initial, node, &mut Request::new(Operation::Sync)).unwrap();
+    execute(&initial, node, &mut request).unwrap();
+    execute(&initial, node, &mut Request::new(Operation::Sync)).unwrap();
     drop(initial);
     let sector = bytes
         .lock()
@@ -1204,7 +1154,7 @@ fn partial_read_returns_only_confirmed_fragments_and_latches_failure() {
         faults: faults.clone(),
     }))
     .unwrap();
-    let Reply::Pinned(node, _pin) = poll(
+    let Reply::Pinned(node, _pin) = execute(
         &fs,
         ROOT,
         &mut Request::new(Operation::Lookup(b"READ.BIN".to_vec())),
@@ -1219,7 +1169,7 @@ fn partial_read_returns_only_confirmed_fragments_and_latches_failure() {
     };
     request.buffer.fill(0);
     assert!(matches!(
-        poll(&fs, node, &mut request),
+        execute(&fs, node, &mut request),
         Ok(Reply::Io {
             count: 512,
             next: 512
@@ -1228,7 +1178,7 @@ fn partial_read_returns_only_confirmed_fragments_and_latches_failure() {
     assert!(request.buffer[..512].iter().all(|b| *b == 0x47));
     assert!(request.buffer[512..].iter().all(|b| *b == 0));
     assert!(matches!(
-        poll(&fs, node, &mut Request::new(Operation::Sync)),
+        execute(&fs, node, &mut Request::new(Operation::Sync)),
         Err(errno::EIO)
     ));
 }
@@ -1251,8 +1201,8 @@ fn metadata_failure_after_payload_never_claims_or_replays_the_failed_fragment() 
         append: false,
     });
     request.buffer = vec![0x31; 512];
-    poll(&fs, node, &mut request).unwrap();
-    poll(&fs, node, &mut Request::new(Operation::Sync)).unwrap();
+    execute(&fs, node, &mut request).unwrap();
+    execute(&fs, node, &mut Request::new(Operation::Sync)).unwrap();
     let directory_sector = bytes
         .lock()
         .unwrap()
@@ -1265,7 +1215,7 @@ fn metadata_failure_after_payload_never_claims_or_replays_the_failed_fragment() 
         append: false,
     };
     request.buffer.fill(0x72);
-    assert!(matches!(poll(&fs, node, &mut request), Err(errno::EIO)));
+    assert!(matches!(execute(&fs, node, &mut request), Err(errno::EIO)));
     assert!(
         bytes
             .lock()
@@ -1274,9 +1224,9 @@ fn metadata_failure_after_payload_never_claims_or_replays_the_failed_fragment() 
             .any(|b| b.iter().all(|b| *b == 0x72))
     );
     faults.lock().unwrap().write_sector = None;
-    assert!(matches!(poll(&fs, node, &mut request), Err(errno::EIO)));
+    assert!(matches!(execute(&fs, node, &mut request), Err(errno::EIO)));
     assert!(matches!(
-        poll(&fs, node, &mut Request::new(Operation::Sync)),
+        execute(&fs, node, &mut Request::new(Operation::Sync)),
         Err(errno::EIO)
     ));
 }
@@ -1285,7 +1235,7 @@ fn metadata_failure_after_payload_never_claims_or_replays_the_failed_fragment() 
 fn non_ascii_oem_short_names_are_not_silently_reinterpreted() {
     let (fs, bytes) = fixture();
     let node = create(&fs, b"LEGACY.BIN");
-    poll(&fs, node, &mut Request::new(Operation::Sync)).unwrap();
+    execute(&fs, node, &mut Request::new(Operation::Sync)).unwrap();
     drop(fs);
     let mut media = bytes.lock().unwrap();
     let at = media.windows(11).position(|b| b == b"LEGACY  BIN").unwrap();
@@ -1293,7 +1243,7 @@ fn non_ascii_oem_short_names_are_not_silently_reinterpreted() {
     drop(media);
     let fs = Fat::new(Box::new(Memory { bytes })).unwrap();
     assert!(matches!(
-        poll(
+        execute(
             &fs,
             ROOT,
             &mut Request::new(Operation::Readdir { offset: 0 })
@@ -1307,7 +1257,7 @@ fn disk_full_is_reported_without_poisoning_unchanged_canonical_metadata() {
     let (fs, _) = fixture();
     let node = create(&fs, b"FULL.BIN");
     assert!(matches!(
-        poll(
+        execute(
             &fs,
             node,
             &mut Request::new(Operation::Truncate {
@@ -1322,14 +1272,14 @@ fn disk_full_is_reported_without_poisoning_unchanged_canonical_metadata() {
     });
     request.buffer = vec![0x44; 512];
     assert!(matches!(
-        poll(&fs, node, &mut request),
+        execute(&fs, node, &mut request),
         Ok(Reply::Io {
             count: 512,
             next: 512
         })
     ));
     assert!(matches!(
-        poll(&fs, node, &mut Request::new(Operation::Sync)),
+        execute(&fs, node, &mut Request::new(Operation::Sync)),
         Ok(Reply::Done)
     ));
 }

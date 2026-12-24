@@ -1,13 +1,11 @@
 //! Sector adapter and latched device errors for the persistent FAT volume.
 
-use super::shared::{DiskWaiters, SharedDisk};
+use super::shared::SharedDisk;
 use crate::{
     block::{BlockDevice, BlockError, MAX_TRANSFER_SECTORS, PartitionEntry, validate_transfer},
     errno::Errno,
-    sched::WaitToken,
 };
 use alloc::{boxed::Box, sync::Arc};
-use core::task::Poll;
 
 /// Exclusive partition owner, retained by the filesystem across operations.
 pub(super) struct Disk {
@@ -71,40 +69,21 @@ impl Disk {
         })
     }
 
-    /// Reserve the physical owner before entering any resident library code.
-    /// # Arguments
-    /// * `wake` - Exact waiter for contention, or none during exclusive boot.
-    /// # Returns
-    /// Ready ownership or registered `Pending`, without I/O or allocation.
-    /// # Errors
-    /// `EAGAIN` when busy without a token; never latches a media failure.
-    pub(super) fn acquire(&mut self, wake: Option<WaitToken>) -> Poll<Result<(), Errno>> {
-        if self.device.is_some() {
-            return Poll::Ready(Ok(()));
-        }
-        match self.parent.as_ref().unwrap().acquire(wake) {
-            Poll::Ready(Ok(device)) => {
-                self.device = Some(device);
-                Poll::Ready(Ok(()))
-            }
-            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
-            Poll::Pending => Poll::Pending,
+    /// Hold the physical driver across one library operation, sleeping if busy.
+    pub(super) fn acquire(&mut self) {
+        if let Some(parent) = &self.parent {
+            self.device = Some(parent.acquire());
         }
     }
 
-    /// Restore a shared physical owner outside the volume lock, without I/O.
-    /// # Returns
-    /// Claimed physical waiters, or none for an owned/detached adapter. Wake
-    /// only after publishing volume availability. No allocation or blocking.
-    pub(super) fn release(&mut self) -> Option<DiskWaiters> {
-        self.parent
-            .as_ref()
-            .and_then(|parent| self.device.take().map(|device| parent.restore(device)))
+    pub(super) fn release(&mut self) {
+        if let Some(parent) = &self.parent
+            && let Some(device) = self.device.take()
+        {
+            parent.restore(device);
+        }
     }
 
-    /// Query cached effective mount/media protection while detached.
-    /// # Returns
-    /// Readonly status without locks, allocation, I/O, or blocking.
     pub(super) fn is_read_only(&self) -> bool {
         self.readonly
     }
@@ -148,9 +127,7 @@ impl Drop for Disk {
     fn drop(&mut self) {
         // Mount consumes Disk and drops it on failure. Return the reservation
         // on that path too; neither successful nor failed drop performs I/O.
-        if let Some(waiters) = self.release() {
-            waiters.wake();
-        }
+        self.release();
     }
 }
 

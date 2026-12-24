@@ -4,7 +4,6 @@ use crate::fs::io::Descriptor;
 use crate::{
     console::try_write_fmt,
     fs::{fd::FdTable, io::IoTransaction},
-    sched::ThreadId,
     test_arch_stubs::COUNTER_NOW,
 };
 use std::{cell::RefCell, vec::Vec};
@@ -12,15 +11,15 @@ use std::{cell::RefCell, vec::Vec};
 struct Tx {
     room: usize,
     idle: i32,
+    idle_delay: u64,
     bytes: Vec<u8>,
     corrupt_on_admission: bool,
 }
 
 std::thread_local! {
-    pub(super) static ARMED_UNTIL: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static FIFO: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     static TX: RefCell<Tx> = const { RefCell::new(Tx {
-        room: 0, idle: 1, bytes: Vec::new(), corrupt_on_admission: false,
+        room: 0, idle: 1, idle_delay:0, bytes: Vec::new(), corrupt_on_admission: false,
     }) };
 }
 
@@ -38,8 +37,8 @@ pub(super) fn receive(bytes: &mut [u8; 64], error: &mut bool) -> usize {
     })
 }
 
-fn open_raw() -> Result<OpenRaw, Errno> {
-    OpenRaw::begin(17, 29, 41)
+fn open_raw() -> Result<Arc<Descriptor>, Errno> {
+    super::open_raw(17, 29, 41)
 }
 
 fn finish_recovery() {
@@ -68,30 +67,29 @@ pub(super) fn try_tx(byte: u8) -> i32 {
 }
 
 pub(super) fn tx_idle() -> i32 {
-    TX.with_borrow(|tx| tx.idle)
+    TX.with_borrow(|tx| {
+        COUNTER_NOW.set(COUNTER_NOW.get() + tx.idle_delay);
+        tx.idle
+    })
 }
 
-fn token(sequence: u64) -> WaitToken {
-    WaitToken::for_profile_test(
-        ThreadId::new(0, 1),
-        crate::cpu::CpuId::from_index(0).unwrap(),
-        sequence,
-    )
-}
-
-fn read(fd: Arc<Descriptor>, count: usize) -> IoTransaction {
-    IoTransaction::new(
+fn read(fd: &Descriptor, out: &mut [u8]) -> Result<usize, Errno> {
+    let mut tx = IoTransaction::new(
         fd,
         Operation::Read {
             offset: 0,
-            limit: count,
+            limit: out.len(),
         },
-        count,
-    )
-    .unwrap()
+        out.len(),
+    )?;
+    let Reply::Io { count, .. } = tx.execute()? else {
+        panic!()
+    };
+    out[..count].copy_from_slice(&tx.buffer()[..count]);
+    Ok(count)
 }
 
-fn write(fd: Arc<Descriptor>, bytes: &[u8]) -> IoTransaction {
+fn write(fd: &Descriptor, bytes: &[u8]) -> Result<usize, Errno> {
     let mut tx = IoTransaction::new(
         fd,
         Operation::Write {
@@ -99,16 +97,26 @@ fn write(fd: Arc<Descriptor>, bytes: &[u8]) -> IoTransaction {
             append: false,
         },
         bytes.len(),
-    )
-    .unwrap();
-    assert!(matches!(
-        tx.prepare(None, |out| {
-            out.copy_from_slice(bytes);
-            Ok(())
-        }),
-        Poll::Ready(Ok(()))
-    ));
-    tx
+    )?;
+    tx.buffer_mut().copy_from_slice(bytes);
+    let Reply::Io { count, .. } = tx.execute()? else {
+        panic!()
+    };
+    Ok(count)
+}
+
+#[test]
+fn raw_rx_deadline_is_decided_at_arrival_and_late_bytes_are_retained() {
+    for arrival in [99, 100, 101] {
+        let mut rx = Rx::new();
+        rx.arm_read(100);
+        assert_eq!(rx.binary(b"a", false, arrival), arrival < 100);
+        assert_eq!(rx.read_notified(), arrival < 100);
+        rx.disarm_read();
+        let mut out = [0];
+        assert_eq!(rx.read(&mut out), 1);
+        assert_eq!(&out, b"a");
+    }
 }
 
 #[test]
@@ -116,15 +124,12 @@ fn raw_rx_preserves_a_packet_across_wrap_and_latches_both_kinds_of_overrun() {
     let mut rx = Rx::new();
     let mut scratch = [0; RX_CAPACITY];
     rx.binary(&[0; RX_CAPACITY - 5], false, 0);
-    assert!(matches!(rx.poll_read(&mut scratch,None,None),Poll::Ready(Ok(n)) if n==RX_CAPACITY-5));
+    assert_eq!(rx.read(&mut scratch), RX_CAPACITY - 5);
     let packet: [u8; 1029] = core::array::from_fn(|i| i as u8);
     for batch in packet.chunks(64) {
         rx.binary(batch, false, 1);
     }
-    assert!(matches!(
-        rx.poll_read(&mut scratch, None, None),
-        Poll::Ready(Ok(1029))
-    ));
+    assert_eq!(rx.read(&mut scratch), 1029);
     assert_eq!(&scratch[..1029], &packet);
     rx.binary(&scratch, false, 2);
     rx.binary(b"x", false, 3);
@@ -134,305 +139,149 @@ fn raw_rx_preserves_a_packet_across_wrap_and_latches_both_kinds_of_overrun() {
     rx.binary(b"bad", true, 5);
     rx.binary(b"later", false, 6);
     assert_eq!(rx.check(true), Err(errno::EIO));
-    assert!(matches!(
-        rx.poll_read(&mut scratch, None, None),
-        Poll::Ready(Err(errno::EAGAIN))
-    ));
+
+    assert!(!rx.ready());
 }
 
 #[test]
-fn raw_rx_arrival_at_deadline_cannot_wake_and_cancellation_is_exact() {
+fn text_rx_is_bounded_and_preserves_input_order() {
     let mut rx = Rx::new();
-    let mut data = [0];
-    assert!(
-        rx.poll_read(&mut data, Some(token(2)), Some(100))
-            .is_pending()
-    );
-    rx.cancel(token(1));
-    assert_eq!(rx.binary(b"a", false, 99)[0], Some(token(2)));
-    assert!(rx.poll_read(&mut data, None, None).is_ready());
-    assert!(
-        rx.poll_read(&mut data, Some(token(3)), Some(101))
-            .is_pending()
-    );
-    assert_eq!(rx.binary(b"b", false, 101)[0], None);
-    rx.cancel(token(2));
-    assert_eq!(rx.waiters[0], Some(token(3)));
-    rx.cancel(token(3));
-    assert!(rx.waiters[0].is_none());
+    assert!(rx.text(&[b'a'; STDIN_RX_CAPACITY - 1]));
+    assert!(rx.text(b"bc"));
+    assert_eq!(rx.overflow_count, 1);
+    let mut bytes = [0; STDIN_RX_CAPACITY];
+    assert_eq!(rx.read(&mut bytes), STDIN_RX_CAPACITY);
+    assert_eq!(bytes[STDIN_RX_CAPACITY - 1], b'b');
+    assert!(!rx.ready());
 }
 
 #[test]
 fn raw_descriptor_exclusivity_retry_tx_drain_and_lifecycle() {
-    enable_tx_irqs();
-    let parent = crate::console::stdio().unwrap();
-    let child = parent.for_fork();
-    let inherited = child.get(0).unwrap();
-    let mut text_read = read(inherited, 1);
-    assert!(text_read.poll(Some(token(11))).is_pending());
-    // The host has no running scheduler: claim the exact waiters using the
-    // admission half of begin, then drive the already-notified read manually.
-    assert!(try_write_bytes(b"x")); // FIFO full: acquisition must wait for text TX.
-    let (mut abandoned, waiters) = OpenRaw::reserve(17, 29, 41).unwrap();
-    assert_eq!(
-        waiters.into_iter().flatten().collect::<Vec<_>>(),
-        [token(11)]
-    );
-    assert!(CONSOLE.lock().rx.waiters.iter().all(Option::is_none));
+    COUNTER_NOW.set(0);
+    CONSOLE.lock().runtime = true;
+    let parent = stdio().unwrap();
+    assert!(try_write_bytes(b"x"));
+    assert!(matches!(open_raw(), Err(errno::ETIMEDOUT)));
+    assert_eq!(COUNTER_NOW.get(), 41_000);
+    assert!(matches!(CONSOLE.lock().phase, Phase::Text));
+    TX.with_borrow_mut(|tx| tx.room = 1);
+    on_uart_irq();
+    TX.with_borrow_mut(|tx| assert_eq!(tx.bytes.pop(), Some(b'x')));
+    TX.with_borrow_mut(|tx| tx.idle_delay = 41_000);
+    assert!(matches!(open_raw(), Err(errno::ETIMEDOUT)));
+    TX.with_borrow_mut(|tx| tx.idle_delay = 0);
+    let fd = open_raw().unwrap();
+    let mut fds = FdTable::new();
+    fds.install(&mut Some(fd.clone())).unwrap();
+    assert_eq!(fds.dup(0), Ok(1));
+    assert!(fds.for_fork().is_empty());
     assert!(matches!(open_raw(), Err(errno::EBUSY)));
     assert!(!try_write_bytes(b"text"));
     assert!(!try_write_fmt(format_args!("suppressed")));
-    assert!(abandoned.poll(token(1)).is_pending());
-    assert_eq!(ARMED_UNTIL.get(), 41_000); // Host counter: 1 MHz, now = 0.
-    COUNTER_NOW.set(ARMED_UNTIL.get());
-    assert!(matches!(
-        abandoned.poll(token(2)),
-        Poll::Ready(Err(errno::ETIMEDOUT))
-    ));
-    drop(abandoned);
-    assert!(matches!(CONSOLE.lock().phase, Phase::Text));
-    // This restart ran after the reservation was already released.
-    assert!(matches!(
-        text_read.poll(Some(token(12))),
-        Poll::Ready(Err(errno::EBUSY))
-    ));
-    drop(text_read);
-    assert!(matches!(
-        read(parent.get(0).unwrap(), 1).poll(None),
-        Poll::Ready(Err(errno::EAGAIN))
-    ));
-    TX.with_borrow_mut(|tx| tx.room = 1);
-    assert!(transport::refill().iter().all(Option::is_none));
-    TX.with_borrow_mut(|tx| assert_eq!(tx.bytes.pop(), Some(b'x')));
-
-    let mut opening = open_raw().unwrap();
-    push_rx(b"stale");
-    let Poll::Ready(Ok(fd)) = opening.poll(token(3)) else {
-        panic!("raw open")
-    };
-    let mut fds = FdTable::new();
-    assert_eq!(fds.install(&mut Some(fd)), Ok(0));
-    assert_eq!(fds.dup(0), Ok(1));
-    assert!(fds.for_fork().is_empty());
-    drop(fds.take(0).unwrap());
-    assert!(matches!(open_raw(), Err(errno::EBUSY)));
-
+    assert_eq!(read(&parent.get(0).unwrap(), &mut [0]), Err(errno::EBUSY));
+    let mut data = [0; 4];
+    assert_eq!(read(&fd, &mut data), Err(errno::ETIMEDOUT));
+    assert_eq!(COUNTER_NOW.get(), 99_000);
+    let bytes = b"\0\r\n\xff";
+    push_rx(bytes);
     on_uart_irq();
-    let mut timed = read(fds.get(1).unwrap(), 10);
-    assert!(timed.poll(Some(token(4))).is_pending());
-    assert_eq!(ARMED_UNTIL.get(), COUNTER_NOW.get() + 17_000);
-    assert_eq!(CONSOLE.lock().rx.waiters[0], Some(token(4)));
-    timed.resume(token(4), WaitCause::Timeout);
-    assert!(matches!(
-        timed.poll(Some(token(5))),
-        Poll::Ready(Err(errno::ETIMEDOUT))
-    ));
-    drop(timed);
-    assert!(CONSOLE.lock().rx.waiters[0].is_none());
-    assert!(matches!(open_raw(), Err(errno::EBUSY)));
-
-    let bytes = b"C\n\0\xff";
-    let mut output = write(fds.get(1).unwrap(), bytes);
-    TX.with_borrow_mut(|tx| {
-        tx.room = 2;
-        tx.idle = 0;
-    });
-    assert!(matches!(
-        output.poll(Some(token(6))),
-        Poll::Ready(Ok(Reply::Io { count: 4, .. }))
-    ));
-    drop(output);
-    assert_eq!(CONSOLE.lock().tx.waiters[0], None);
-    TX.with_borrow(|tx| assert_eq!(&tx.bytes, &bytes[..2]));
+    assert_eq!(read(&fd, &mut data), Ok(4));
+    assert_eq!(&data, bytes);
     TX.with_borrow_mut(|tx| tx.room = 2);
-    assert_eq!(transport::refill()[0], None);
-    TX.with_borrow(|tx| assert_eq!(&tx.bytes, bytes));
-    TX.with_borrow_mut(|tx| tx.idle = 1);
-
-    CONSOLE.lock().receive(b"\0\r\n\xff", false);
-    let mut input = read(fds.get(1).unwrap(), 10);
-    assert!(matches!(
-        input.poll(None),
-        Poll::Ready(Ok(Reply::Io { count: 4, .. }))
-    ));
-    assert_eq!(&input.buffer()[..4], b"\0\r\n\xff");
-    drop(input);
-
-    // Successful exec detaches all aliases at once, then drops outside the table lock.
-    assert_eq!(fds.dup(1), Ok(0));
-    let detached = fds.detach_image_private();
+    assert_eq!(write(&fd, bytes), Ok(4));
+    TX.with_borrow(|tx| assert_eq!(tx.bytes, &bytes[..2]));
+    TX.with_borrow_mut(|tx| tx.room = 2);
+    on_uart_irq();
+    TX.with_borrow(|tx| assert_eq!(tx.bytes, bytes));
+    drop(fds.detach_image_private());
     assert!(fds.is_empty());
     assert!(matches!(open_raw(), Err(errno::EBUSY)));
-    detached.abandon_private();
-    drop(detached);
+    drop(fd);
     assert!(matches!(CONSOLE.lock().phase, Phase::Text));
-    push_rx(b"late binary");
-    on_uart_irq();
-    let mut prompt = write(parent.get(1).unwrap(), b"> ");
-    assert!(prompt.poll(Some(token(19))).is_pending());
-    drop(prompt);
-    finish_recovery();
-    assert!(matches!(
-        read(parent.get(0).unwrap(), 1).poll(None),
-        Poll::Ready(Err(errno::EAGAIN))
-    ));
 
-    let Poll::Ready(Ok(old)) = open_raw().unwrap().poll(token(9)) else {
-        panic!("reopen")
-    };
-    assert!(matches!(
-        write(old.clone(), b"queued").poll(Some(token(20))),
-        Poll::Ready(Ok(Reply::Io { count: 6, .. }))
-    ));
-    crate::console::invalidate_raw_uart();
+    let old = open_raw().unwrap();
+    assert_eq!(write(&old, b"queued"), Ok(6));
+    invalidate_raw_uart();
     TX.with_borrow_mut(|tx| tx.room = 6);
-    assert_eq!(transport::refill()[0], None);
-    assert!(matches!(
-        write(old.clone(), b"x").poll(Some(token(21))),
-        Poll::Ready(Err(errno::EIO))
-    ));
-    TX.with_borrow(|tx| assert_eq!(&tx.bytes, bytes));
+    on_uart_irq();
+    assert_eq!(write(&old, b"x"), Err(errno::EIO));
+    TX.with_borrow(|tx| assert_eq!(tx.bytes, bytes));
     finish_recovery();
-    let Poll::Ready(Ok(current)) = open_raw().unwrap().poll(token(10)) else {
-        panic!("reopen")
-    };
+    let current = open_raw().unwrap();
     drop(old);
     assert!(matches!(open_raw(), Err(errno::EBUSY)));
-    CONSOLE.lock().receive(b"broken", true);
-    assert!(matches!(
-        read(current.clone(), 1).poll(None),
-        Poll::Ready(Err(errno::EIO))
-    ));
-    assert!(matches!(open_raw(), Err(errno::EBUSY)));
-    let cancel = &[0x18; 4];
-    TX.with_borrow_mut(|tx| tx.room = 4);
-    CONSOLE.lock().receive(b"repeat error", true);
-    assert!(matches!(
-        write(current.clone(), cancel).poll(None),
-        Poll::Ready(Ok(Reply::Io { count: 4, .. }))
-    ));
-    assert!(matches!(
-        read(current, 1).poll(None),
-        Poll::Ready(Err(errno::EIO))
-    ));
-    assert!(matches!(CONSOLE.lock().phase, Phase::Text));
-    finish_recovery();
-
-    let Poll::Ready(Ok(current)) = open_raw().unwrap().poll(token(13)) else {
-        panic!("reopen")
-    };
     TX.with_borrow_mut(|tx| {
         tx.room = 1;
         tx.corrupt_on_admission = true;
     });
-    assert!(matches!(
-        write(current.clone(), b"x").poll(None),
-        Poll::Ready(Ok(Reply::Io { count: 1, .. }))
-    ));
-    // A fault after admission is visible on the next operation.
-    assert!(matches!(
-        read(current.clone(), 1).poll(None),
-        Poll::Ready(Err(errno::EIO))
-    ));
-    assert!(matches!(open_raw(), Err(errno::EBUSY)));
+    assert_eq!(write(&current, b"x"), Ok(1));
+    assert_eq!(read(&current, &mut data), Err(errno::EIO));
     TX.with_borrow_mut(|tx| tx.room = 4);
-    assert!(matches!(
-        write(current.clone(), cancel).poll(None),
-        Poll::Ready(Ok(Reply::Io { count: 4, .. }))
-    ));
-    // A real TX failure revokes, unlike an RX fault observed during TX.
-    TX.with_borrow_mut(|tx| {
-        tx.room = 1;
-        tx.idle = -1;
-    });
-    assert!(matches!(
-        write(current.clone(), b"x").poll(None),
-        Poll::Ready(Ok(Reply::Io { count: 1, .. }))
-    ));
-    // A fault after admission is visible on the next operation.
-    assert!(matches!(
-        read(current.clone(), 1).poll(None),
-        Poll::Ready(Err(errno::EIO))
-    ));
-    assert!(matches!(CONSOLE.lock().phase, Phase::Text));
+    assert_eq!(write(&current, &[0x18; 4]), Ok(4));
+    assert_eq!(read(&current, &mut data), Err(errno::EIO));
+    drop(current);
+    finish_recovery();
+
+    let current = open_raw().unwrap();
+    TX.with_borrow_mut(|tx| tx.idle = -1);
+    assert_eq!(write(&current, b"x"), Ok(1));
+    assert_eq!(read(&current, &mut data), Err(errno::EIO));
     finish_recovery();
     drop(current);
     check_write_expiry();
     TX.with_borrow_mut(|tx| {
-        tx.idle = 1;
         tx.bytes.clear();
         tx.room = 1;
     });
-    let Poll::Ready(Ok(clean)) = open_raw().unwrap().poll(token(14)) else {
-        panic!("clean open")
-    };
+    let clean = open_raw().unwrap();
     push_rx(b"discard stale batch");
     drop(clean);
     push_rx(b"ls\r");
     on_uart_irq();
-    let mut input = read(parent.get(0).unwrap(), 8);
-    assert!(matches!(
-        input.poll(None),
-        Poll::Ready(Ok(Reply::Io { count: 3, .. }))
-    ));
-    assert_eq!(&input.buffer()[..3], b"ls\r");
-
-    // Only CR fits the FIFO. The caller still completes at admission, and
-    // the refill must not emit a second CR before the retained LF.
-    let mut output = write(parent.get(1).unwrap(), b"\n!");
-    assert!(matches!(
-        output.poll(Some(token(15))),
-        Poll::Ready(Ok(Reply::Io { count: 2, .. }))
-    ));
-    drop(output);
+    assert_eq!(read(&parent.get(0).unwrap(), &mut data), Ok(3));
+    assert_eq!(&data[..3], b"ls\r");
+    assert_eq!(write(&parent.get(1).unwrap(), b"\n!"), Ok(2));
     TX.with_borrow_mut(|tx| tx.room = 2);
-    assert_eq!(transport::refill()[0], None);
-    TX.with_borrow(|tx| assert_eq!(&tx.bytes, b"\r\n!"));
-    check_text_backpressure(&parent);
-    COUNTER_NOW.set(0);
+    on_uart_irq();
+    TX.with_borrow(|tx| assert_eq!(tx.bytes, b"\r\n!"));
+    let bytes = [b'x'; TX_CAPACITY - 1];
+    assert!(try_write_bytes(&bytes));
+    assert!(!try_write_bytes(b"yz"));
+    TX.with_borrow_mut(|tx| tx.room = 1);
+    on_uart_irq();
+    assert_eq!(write(&parent.get(1).unwrap(), b"yz"), Ok(2));
+
+    // At 64 wire bytes per IRQ a full ring of plain text drains exactly here.
+    TX.with_borrow_mut(|tx| tx.room = TX_CAPACITY);
+    for _ in 0..TX_CAPACITY / 64 {
+        transport::refill();
+    }
+    assert!(CONSOLE.lock().tx.idle());
+    TX.with_borrow(|tx| {
+        assert_eq!(&tx.bytes[3..3 + bytes.len()], bytes);
+        assert_eq!(&tx.bytes[3 + bytes.len()..], b"yz");
+    });
 }
 
 fn check_write_expiry() {
-    TX.with_borrow_mut(|tx| tx.idle = 1);
-    let Poll::Ready(Ok(fd)) = open_raw().unwrap().poll(token(22)) else {
-        panic!("open for TX timeout")
-    };
     TX.with_borrow_mut(|tx| {
+        tx.idle = 1;
         tx.room = 0;
         tx.bytes.clear();
     });
+    let fd = open_raw().unwrap();
     let block = [0xff; RX_CAPACITY];
     for _ in 0..TX_CAPACITY / block.len() {
-        assert!(matches!(
-            write(fd.clone(), &block).poll(None),
-            Poll::Ready(Ok(Reply::Io { count, .. })) if count == block.len()
-        ));
+        assert_eq!(write(&fd, &block), Ok(block.len()));
     }
-    let mut output = write(fd.clone(), b"\n\x06");
     let until = COUNTER_NOW.get() + 29_000;
-    assert!(output.poll(Some(token(23))).is_pending());
-    assert_eq!(ARMED_UNTIL.get(), until);
-    COUNTER_NOW.set(until);
-    output.resume(token(23), WaitCause::Timeout);
-    assert!(matches!(
-        output.poll(Some(token(24))),
-        Poll::Ready(Err(errno::ETIMEDOUT))
-    ));
-    drop(output);
-
-    // Reuse the same FD. Only a full request fits, never a partial replay.
-    let mut retry = write(fd.clone(), b"\n\x06");
-    assert!(retry.poll(Some(token(25))).is_pending());
+    assert_eq!(write(&fd, b"\n\x06"), Err(errno::ETIMEDOUT));
+    assert_eq!(COUNTER_NOW.get(), until);
     TX.with_borrow_mut(|tx| tx.room = 1);
-    assert_eq!(transport::refill()[0], None);
+    assert!(!transport::refill());
     TX.with_borrow_mut(|tx| tx.room = 3);
-    assert_eq!(transport::refill()[0], Some(token(25)));
-    retry.resume(token(25), WaitCause::Notified);
-    assert!(matches!(
-        retry.poll(Some(token(26))),
-        Poll::Ready(Ok(Reply::Io { count: 2, .. }))
-    ));
-    drop(retry);
+    assert!(transport::refill());
+    assert_eq!(write(&fd, b"\n\x06"), Ok(2));
     drop(fd);
     assert!(try_write_bytes(b"\n>"));
     TX.with_borrow_mut(|tx| tx.room = TX_CAPACITY + 5);
@@ -442,77 +291,5 @@ fn check_write_expiry() {
     TX.with_borrow(|tx| {
         assert!(tx.bytes[..TX_CAPACITY].iter().all(|&b| b == 0xff));
         assert_eq!(&tx.bytes[TX_CAPACITY..], b"\n\x06\r\n>");
-    });
-}
-
-#[test]
-fn rx_registration_rechecks_data_wakes_bounded_readers_and_cancels_exactly() {
-    let mut rx = Rx::new();
-    let cpu = crate::cpu::CpuId::from_index(0).unwrap();
-    let first = WaitToken::for_profile_test(sched::ThreadId::new(0, 1), cpu, 1);
-    let later = WaitToken::for_profile_test(sched::ThreadId::new(0, 1), cpu, 2);
-    let peer = WaitToken::for_profile_test(sched::ThreadId::new(1, 1), cpu, 3);
-    let mut buffer = [0; 2];
-    assert!(rx.poll_read(&mut buffer, Some(first), None).is_pending());
-    assert!(rx.poll_read(&mut buffer, Some(peer), None).is_pending());
-    let notified = rx.text(b"a"); // IRQ owns bytes, not a chosen consumer.
-    assert_eq!(notified[0], Some(first));
-    assert_eq!(notified[1], Some(peer));
-    assert!(matches!(
-        rx.poll_read(&mut buffer, Some(first), None),
-        Poll::Ready(Ok(1))
-    ));
-    assert_eq!(buffer[0], b'a');
-    assert!(rx.poll_read(&mut buffer, Some(peer), None).is_pending());
-    rx.cancel(peer);
-    assert_eq!(rx.waiters[1], None);
-    assert!(rx.poll_read(&mut buffer, Some(later), None).is_pending());
-    rx.cancel(first); // Old operation cannot cancel the next exact wait.
-    assert_eq!(rx.waiters[0], Some(later));
-    assert_eq!(rx.text(b"b")[0], Some(later));
-    rx.text(b"c"); // Data before registration never leads to Pending.
-    assert!(matches!(
-        rx.poll_read(&mut buffer, Some(first), None),
-        Poll::Ready(Ok(2))
-    ));
-    assert_eq!(&buffer, b"bc");
-    assert!(rx.waiters.iter().all(Option::is_none));
-    for _ in 0..STDIN_RX_CAPACITY {
-        rx.text(b"x");
-    }
-    rx.text(b"y");
-    assert_eq!(rx.overflow_count, 1);
-    let mut full = [0; STDIN_RX_CAPACITY];
-    assert!(matches!(
-        rx.poll_read(&mut full, None, None),
-        Poll::Ready(Ok(STDIN_RX_CAPACITY))
-    ));
-    assert!(full.iter().all(|b| *b == b'x'));
-    assert_eq!(Uart.transfer_len(false, usize::MAX), TX_CAPACITY);
-    assert_eq!(Uart.transfer_len(true, usize::MAX), STDIN_RX_CAPACITY);
-}
-
-fn check_text_backpressure(parent: &FdTable) {
-    let bytes = [b'x'; TX_CAPACITY - 1];
-    assert!(try_write_bytes(&bytes));
-    assert!(!try_write_bytes(b"yz"));
-    let mut output = write(parent.get(1).unwrap(), b"yz");
-    assert!(output.poll(Some(token(16))).is_pending());
-    TX.with_borrow_mut(|tx| tx.room = 1);
-    assert_eq!(transport::refill()[0], Some(token(16)));
-    output.resume(token(16), WaitCause::Notified);
-    assert!(matches!(
-        output.poll(Some(token(17))),
-        Poll::Ready(Ok(Reply::Io { count: 2, .. }))
-    ));
-    TX.with_borrow_mut(|tx| tx.room = TX_CAPACITY);
-    // At 64 wire bytes per IRQ a full ring of plain text drains exactly here.
-    for _ in 0..TX_CAPACITY / 64 {
-        transport::refill();
-    }
-    assert!(CONSOLE.lock().tx.idle());
-    TX.with_borrow(|tx| {
-        assert_eq!(&tx.bytes[3..3 + bytes.len()], bytes);
-        assert_eq!(&tx.bytes[3 + bytes.len()..], b"yz");
     });
 }

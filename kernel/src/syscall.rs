@@ -99,8 +99,8 @@ pub enum DispatchError {
 ///
 /// # Arguments
 ///
-/// * `context` - Exclusive live frame for results, legacy VFS restarts,
-///   fork and exec. Blocking leaves the frame on this thread's stack.
+/// * `context` - Exclusive live frame for results, fork and exec.
+///   Blocking leaves the frame on this thread's stack.
 /// * `request` - Architecture-neutral syscall number and six arguments.
 ///
 /// # Returns

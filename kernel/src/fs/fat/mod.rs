@@ -13,11 +13,10 @@ use crate::block::BlockDevice;
 use crate::{
     block::{BlockError, PartitionEntry},
     errno::{self, Errno},
-    sched::{self, WaitCause, WaitToken},
-    sync::SpinLock,
+    fs::slot::Slot,
 };
 use alloc::{boxed::Box, string::String, sync::Arc, vec, vec::Vec};
-use core::{any::Any, task::Poll};
+use core::any::Any;
 
 const MAX_NODES: usize = 4096;
 const MAX_PATH: usize = 1024;
@@ -137,15 +136,10 @@ struct Volume {
 // concurrent filesystem access. Re-audit this invariant on dependency updates.
 unsafe impl Send for Volume {}
 
-struct State {
-    volume: Option<Box<Volume>>,
-    waiters: [Option<WaitToken>; crate::config::KERNEL_THREAD_CAPACITY],
-}
-
 /// Mounted FAT32 instance with canonical handles and exclusive logical ownership.
 /// Only lease transfer uses a lock; library allocations and I/O are task work.
 pub(crate) struct Fat {
-    state: SpinLock<State>,
+    volume: Slot<Box<Volume>>,
 }
 
 impl Fat {
@@ -173,9 +167,8 @@ impl Fat {
     /// # Returns
     /// Resident filesystem with the physical owner returned to its reservation.
     /// # Errors
-    /// Geometry/media errors as for mount; `EAGAIN` if the disk is reserved.
+    /// Geometry/media errors as for mount. May sleep for the physical driver.
     /// Failed mounting returns the physical owner through adapter RAII.
-    #[cfg(test)]
     pub(crate) fn from_partition(
         parent: Arc<SharedDisk>,
         entry: PartitionEntry,
@@ -184,131 +177,32 @@ impl Fat {
         Self::mount(io::Disk::partition(parent, entry, readonly)?)
     }
 
-    /// Construct a reserved partition's resident filesystem after disk admission.
-    /// Library allocation and I/O run in IRQ-enabled task context, without locks.
-    /// Callers must reserve the source before calling to prevent duplicate caches.
-    /// # Arguments
-    /// * `parent` - Stable physical owner shared by partition volumes.
-    /// * `entry` - Validated primary extent.
-    /// * `readonly` - Additional mount-level write protection.
-    /// * `wake` - Exact prepared token to register on physical contention.
-    /// # Returns
-    /// New filesystem, or `Pending` before any filesystem construction or I/O.
-    /// # Errors
-    /// Geometry, filesystem and device errors; `EAGAIN` only without `wake`.
-    /// Failure returns the physical owner through adapter RAII.
-    pub(super) fn poll_from_partition(
-        parent: Arc<SharedDisk>,
-        entry: PartitionEntry,
-        readonly: bool,
-        wake: Option<WaitToken>,
-    ) -> Poll<Result<Self, Errno>> {
-        let mut disk = io::Disk::partition(parent, entry, readonly)?;
-        match disk.acquire(wake) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
-            Poll::Ready(Ok(())) => Poll::Ready(Self::mount(disk)),
-        }
-    }
-
     fn mount(mut disk: io::Disk) -> Result<Self, Errno> {
-        match disk.acquire(None) {
-            Poll::Ready(result) => result?,
-            Poll::Pending => return Err(errno::EAGAIN),
-        }
+        disk.acquire();
         let mut boot = [0; 512];
         resident_fat::BlockDevice::read(&mut disk, 0, &mut boot).map_err(block_errno)?;
         validate_geometry(&boot)?;
         let mut filesystem = resident_fat::FileSystem::mount(disk).map_err(fat_errno)?;
         let root = filesystem.root_cluster();
-        if let Some(waiters) = filesystem.device_mut().release() {
-            waiters.wake();
-        }
+        filesystem.device_mut().release();
         Ok(Self {
-            state: SpinLock::new(State {
-                volume: Some(Box::new(Volume {
-                    filesystem,
-                    nodes: Registry {
-                        entries: vec![Some(Entry {
-                            id: ROOT.id,
-                            key: None,
-                            handle: Handle::Directory {
-                                cluster: root,
-                                path: String::new(),
-                            },
-                            life: NodeLife::new(),
-                        })],
-                        next_base: MAX_NODES as u64,
-                    },
-                    failed: None,
-                })),
-                waiters: [None; crate::config::KERNEL_THREAD_CAPACITY],
-            }),
+            volume: Slot::new(Box::new(Volume {
+                filesystem,
+                nodes: Registry {
+                    entries: vec![Some(Entry {
+                        id: ROOT.id,
+                        key: None,
+                        handle: Handle::Directory {
+                            cluster: root,
+                            path: String::new(),
+                        },
+                        life: NodeLife::new(),
+                    })],
+                    next_base: MAX_NODES as u64,
+                },
+                failed: None,
+            })),
         })
-    }
-
-    fn acquire(&self, wake: Option<WaitToken>) -> Result<Lease<'_>, Poll<Result<Reply, Errno>>> {
-        let volume = {
-            let mut state = self.state.lock();
-            match state.volume.take() {
-                Some(volume) => volume,
-                None => {
-                    let Some(token) = wake else {
-                        return Err(Poll::Ready(Err(errno::EAGAIN)));
-                    };
-                    state.waiters[token.thread().index()] = Some(token);
-                    return Err(Poll::Pending);
-                }
-            }
-        };
-        let mut lease = Lease {
-            owner: self,
-            volume: Some(volume),
-        };
-        let result = lease
-            .volume
-            .as_mut()
-            .unwrap()
-            .filesystem
-            .device_mut()
-            .acquire(wake);
-        match result {
-            Poll::Ready(Ok(())) => Ok(lease),
-            Poll::Ready(Err(error)) => Err(Poll::Ready(Err(error))),
-            Poll::Pending => Err(Poll::Pending),
-        }
-    }
-}
-
-struct Lease<'a> {
-    owner: &'a Fat,
-    volume: Option<Box<Volume>>,
-}
-
-impl Drop for Lease<'_> {
-    fn drop(&mut self) {
-        let disk_waiters = self
-            .volume
-            .as_mut()
-            .unwrap()
-            .filesystem
-            .device_mut()
-            .release();
-        let waiters = {
-            let mut state = self.owner.state.lock();
-            assert!(state.volume.is_none());
-            state.volume = self.volume.take();
-            core::mem::replace(
-                &mut state.waiters,
-                [None; crate::config::KERNEL_THREAD_CAPACITY],
-            )
-        };
-        if let Some(waiters) = disk_waiters {
-            waiters.wake();
-        }
-        for token in waiters.into_iter().flatten() {
-            let _ = sched::complete_wait(token, WaitCause::Notified);
-        }
     }
 }
 
@@ -317,17 +211,8 @@ impl Backend for Fat {
         ROOT
     }
 
-    fn poll(
-        &self,
-        target: Node,
-        request: &mut Request,
-        wake: Option<WaitToken>,
-    ) -> Poll<Result<Reply, Errno>> {
-        let mut lease = match self.acquire(wake) {
-            Ok(lease) => lease,
-            Err(result) => return result,
-        };
-        Poll::Ready(lease.volume.as_mut().unwrap().operate(target, request))
+    fn execute(&self, target: Node, request: &mut Request) -> Result<Reply, Errno> {
+        self.with_volume(|volume| volume.operate(target, request))
     }
 
     fn close(&self, _node: Node, _state: Option<Box<dyn Any + Send>>) {
@@ -336,6 +221,18 @@ impl Backend for Fat {
     }
 }
 
+impl Fat {
+    fn with_volume<R>(&self, work: impl FnOnce(&mut Volume) -> R) -> R {
+        // Always acquire volume before disk. Keep append's EOF selection and
+        // the entire transfer under the same logical owner, not a spinlock.
+        let mut volume = self.volume.take();
+        volume.filesystem.device_mut().acquire();
+        let result = work(&mut volume);
+        volume.filesystem.device_mut().release();
+        self.volume.put(volume);
+        result
+    }
+}
 impl Volume {
     fn operate(&mut self, target: Node, request: &mut Request) -> Result<Reply, Errno> {
         if let Some(error) = self.failed.or(self.filesystem.device().failure) {

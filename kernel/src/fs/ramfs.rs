@@ -403,124 +403,121 @@ impl super::backend::Backend for MountedRamfs {
         }
     }
 
-    fn poll(
+    fn execute(
         &self,
         target: super::backend::Node,
         request: &mut super::backend::Request,
-        _wake: Option<crate::sched::WaitToken>,
-    ) -> core::task::Poll<Result<super::backend::Reply, crate::errno::Errno>> {
+    ) -> Result<super::backend::Reply, crate::errno::Errno> {
         use super::backend::{DirEntry, Kind, Node, Operation, Reply, Stat, seek_position};
         use crate::errno;
         let node = target;
         let Some(index) = node_index(node) else {
-            return core::task::Poll::Ready(Err(errno::ENOENT));
+            return Err(errno::ENOENT);
         };
         let size = if node.kind == Kind::File {
             self.files.get(index).map(|f| f.data.len() as u64)
         } else {
             self.dirs.get(index).map(|_| 0)
         };
-        let result = (|| {
-            let size = size.ok_or(errno::ENOENT)?;
-            match &request.operation {
-                Operation::Lookup(name) | Operation::CreateExclusive(name) => {
-                    if node.kind != Kind::Directory {
-                        return Err(errno::ENOTDIR);
-                    }
-                    let directory = &self.dirs[index];
-                    let mut path = directory.path.clone();
+
+        let size = size.ok_or(errno::ENOENT)?;
+        match &request.operation {
+            Operation::Lookup(name) | Operation::CreateExclusive(name) => {
+                if node.kind != Kind::Directory {
+                    return Err(errno::ENOTDIR);
+                }
+                let directory = &self.dirs[index];
+                let mut path = directory.path.clone();
+                if path != b"/" {
+                    path.push(b'/');
+                }
+                path.extend_from_slice(name);
+                let found = if let Some(i) = self.lookup_dir(&path) {
+                    Some(Node {
+                        id: dir_ino(i),
+                        kind: Kind::Directory,
+                    })
+                } else {
+                    self.lookup_file(&path).map(|i| Node {
+                        id: file_ino(i),
+                        kind: Kind::File,
+                    })
+                };
+                if matches!(request.operation, Operation::CreateExclusive(_)) {
+                    Err(if found.is_some() {
+                        errno::EEXIST
+                    } else {
+                        errno::EROFS
+                    })
+                } else {
+                    found.map(Reply::Node).ok_or(errno::ENOENT)
+                }
+            }
+            Operation::Open(flags) => {
+                if flags.write || flags.create || flags.truncate || flags.append {
+                    Err(errno::EROFS)
+                } else {
+                    Ok(Reply::Done)
+                }
+            }
+            Operation::Read { offset, limit } => {
+                if node.kind == Kind::Directory {
+                    return Err(errno::EISDIR);
+                }
+                let data = self.files[index].data;
+                let start = usize::try_from(*offset)
+                    .unwrap_or(usize::MAX)
+                    .min(data.len());
+                let count = (*limit).min(request.buffer.len()).min(data.len() - start);
+                request.buffer[..count].copy_from_slice(&data[start..start + count]);
+                Ok(Reply::Io {
+                    count,
+                    next: offset.checked_add(count as u64).ok_or(errno::EOVERFLOW)?,
+                })
+            }
+            Operation::Readdir { offset } => {
+                if node.kind != Kind::Directory {
+                    return Err(errno::ENOTDIR);
+                }
+                let entry = usize::try_from(*offset)
+                    .ok()
+                    .and_then(|i| self.dirs[index].entries.get(i));
+                let entry = entry.map(|entry| {
+                    let mut path = self.dirs[index].path.clone();
                     if path != b"/" {
                         path.push(b'/');
                     }
-                    path.extend_from_slice(name);
-                    let found = if let Some(i) = self.lookup_dir(&path) {
-                        Some(Node {
-                            id: dir_ino(i),
-                            kind: Kind::Directory,
-                        })
-                    } else {
-                        self.lookup_file(&path).map(|i| Node {
-                            id: file_ino(i),
+                    path.extend_from_slice(&entry.name);
+                    let node = match entry.kind {
+                        DirEntryKind::File => Node {
+                            id: file_ino(self.lookup_file(&path).unwrap()),
                             kind: Kind::File,
-                        })
+                        },
+                        DirEntryKind::Directory => Node {
+                            id: dir_ino(self.lookup_dir(&path).unwrap()),
+                            kind: Kind::Directory,
+                        },
                     };
-                    if matches!(request.operation, Operation::CreateExclusive(_)) {
-                        Err(if found.is_some() {
-                            errno::EEXIST
-                        } else {
-                            errno::EROFS
-                        })
-                    } else {
-                        found.map(Reply::Node).ok_or(errno::ENOENT)
+                    DirEntry {
+                        name: entry.name.clone(),
+                        node,
                     }
-                }
-                Operation::Open(flags) => {
-                    if flags.write || flags.create || flags.truncate || flags.append {
-                        Err(errno::EROFS)
-                    } else {
-                        Ok(Reply::Done)
-                    }
-                }
-                Operation::Read { offset, limit } => {
-                    if node.kind == Kind::Directory {
-                        return Err(errno::EISDIR);
-                    }
-                    let data = self.files[index].data;
-                    let start = usize::try_from(*offset)
-                        .unwrap_or(usize::MAX)
-                        .min(data.len());
-                    let count = (*limit).min(request.buffer.len()).min(data.len() - start);
-                    request.buffer[..count].copy_from_slice(&data[start..start + count]);
-                    Ok(Reply::Io {
-                        count,
-                        next: offset.checked_add(count as u64).ok_or(errno::EOVERFLOW)?,
-                    })
-                }
-                Operation::Readdir { offset } => {
-                    if node.kind != Kind::Directory {
-                        return Err(errno::ENOTDIR);
-                    }
-                    let entry = usize::try_from(*offset)
-                        .ok()
-                        .and_then(|i| self.dirs[index].entries.get(i));
-                    let entry = entry.map(|entry| {
-                        let mut path = self.dirs[index].path.clone();
-                        if path != b"/" {
-                            path.push(b'/');
-                        }
-                        path.extend_from_slice(&entry.name);
-                        let node = match entry.kind {
-                            DirEntryKind::File => Node {
-                                id: file_ino(self.lookup_file(&path).unwrap()),
-                                kind: Kind::File,
-                            },
-                            DirEntryKind::Directory => Node {
-                                id: dir_ino(self.lookup_dir(&path).unwrap()),
-                                kind: Kind::Directory,
-                            },
-                        };
-                        DirEntry {
-                            name: entry.name.clone(),
-                            node,
-                        }
-                    });
-                    Ok(Reply::Entry(entry))
-                }
-                Operation::Mkdir(_)
-                | Operation::Remove { .. }
-                | Operation::Create(_)
-                | Operation::Truncate { .. }
-                | Operation::Write { .. } => Err(errno::EROFS),
-                Operation::Seek {
-                    current,
-                    displacement,
-                    whence,
-                } => seek_position(*current, size, *displacement, *whence),
-                Operation::Stat => Ok(Reply::Stat(Stat { node, size })),
-                Operation::Sync => Ok(Reply::Done),
+                });
+                Ok(Reply::Entry(entry))
             }
-        })();
-        core::task::Poll::Ready(result)
+            Operation::Mkdir(_)
+            | Operation::Remove { .. }
+            | Operation::Create(_)
+            | Operation::Truncate { .. }
+            | Operation::Write { .. } => Err(errno::EROFS),
+            Operation::Seek {
+                current,
+                displacement,
+                whence,
+            } => seek_position(*current, size, *displacement, *whence),
+            Operation::Stat => Ok(Reply::Stat(Stat { node, size })),
+            Operation::Sync => Ok(Reply::Done),
+        }
     }
 
     fn close(

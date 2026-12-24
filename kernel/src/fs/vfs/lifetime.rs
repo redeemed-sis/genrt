@@ -83,7 +83,7 @@ impl Removal {
 
 impl Drop for Removal {
     fn drop(&mut self) {
-        // An error or cancelled pending request reopens admission; an already
+        // Dropping an uncommitted reservation reopens admission; an already
         // committed removal must never bring the old identity back to life.
         let _ = self
             .0

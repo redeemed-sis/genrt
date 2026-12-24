@@ -310,8 +310,6 @@ extern "C" fn arch_kernel_context_init_fork_child(
 #[unsafe(no_mangle)]
 extern "C" fn arch_active_context_set_syscall_result(_frame: *mut c_void, _value: isize) {}
 #[unsafe(no_mangle)]
-extern "C" fn arch_active_context_restart_syscall(_frame: *mut c_void) {}
-#[unsafe(no_mangle)]
 extern "C" fn arch_active_context_replace_user(_frame: *mut c_void, _entry: usize, _sp: usize) {}
 #[unsafe(no_mangle)]
 extern "C" fn arch_switch_to(

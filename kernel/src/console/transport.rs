@@ -1,16 +1,12 @@
 //! Shared byte transport. Only the producer that primes an idle UART or the
 //! CPU0 refill IRQ may feed the FIFO. Neither holds the line lock during TX.
 
-use super::{CONSOLE, Waiters, console_putc_polled, console_tx_barrier};
-#[cfg(not(test))]
-use crate::time::TimedEvent;
+use super::{CONSOLE, console_putc_polled, console_tx_barrier};
 use crate::{
     errno::{self, Errno},
-    sched::WaitToken,
     sync::IrqSpinLockGuard,
     time,
 };
-use core::task::Poll;
 
 pub(super) const RX_CAPACITY: usize = 2048;
 pub(super) const TX_CAPACITY: usize = 32 * 1024;
@@ -88,7 +84,7 @@ impl Transport {
 
     // The IRQ and both ownership boundaries use the same short lock for
     // sampling the FIFO and routing it. There can be no old batch in flight.
-    pub(super) fn drain_rx(&mut self, discard: bool) -> Waiters {
+    pub(super) fn drain_rx(&mut self, discard: bool) -> bool {
         let mut bytes = [0; BATCH];
         let mut error = false;
         #[cfg(not(test))]
@@ -98,12 +94,12 @@ impl Transport {
         #[cfg(test)]
         let count = super::tests::receive(&mut bytes, &mut error);
         if discard || (count == 0 && !error) {
-            return Waiters::default();
+            return false;
         }
         self.receive(&bytes[..count], error)
     }
 
-    pub(super) fn receive(&mut self, bytes: &[u8], error: bool) -> Waiters {
+    pub(super) fn receive(&mut self, bytes: &[u8], error: bool) -> bool {
         match self.phase {
             Phase::Text if self.recover_until == 0 || time::now_counter() >= self.recover_until => {
                 self.recover_until = 0;
@@ -115,9 +111,9 @@ impl Transport {
             }
             Phase::Text => {
                 self.recover_until = deadline(time::now_counter(), super::raw::RECOVERY_SECONDS);
-                Waiters::default()
+                false
             }
-            Phase::Opening(_) => Waiters::default(),
+            Phase::Opening(_) => false,
         }
     }
 }
@@ -172,7 +168,6 @@ enum Health {
 
 pub(super) struct Rx {
     ring: Ring<RX_CAPACITY>,
-    pub waiters: Waiters,
     // The exclusive endpoint has only one leased operation at a time.
     deadline: Option<u64>,
     health: Health,
@@ -183,7 +178,6 @@ impl Rx {
     pub(super) const fn new() -> Self {
         Self {
             ring: Ring::new(),
-            waiters: [None; super::KERNEL_THREAD_CAPACITY],
             deadline: None,
             health: Health::Clean,
             overflow_count: 0,
@@ -192,7 +186,6 @@ impl Rx {
 
     pub(super) fn clear(&mut self) {
         self.ring.len = 0;
-        self.waiters = Waiters::default();
         self.deadline = None;
         self.health = Health::Clean;
     }
@@ -213,17 +206,17 @@ impl Rx {
         }
     }
 
-    pub(super) fn text(&mut self, bytes: &[u8]) -> Waiters {
+    pub(super) fn text(&mut self, bytes: &[u8]) -> bool {
         let count = bytes.len().min(super::STDIN_RX_CAPACITY - self.ring.len);
         self.overflow_count = self.overflow_count.saturating_add(bytes.len() - count);
         if count == 0 {
-            return Waiters::default();
+            return false;
         }
         self.ring.push(&bytes[..count]);
-        core::mem::take(&mut self.waiters)
+        true
     }
 
-    pub(super) fn binary(&mut self, bytes: &[u8], error: bool, now: u64) -> Waiters {
+    pub(super) fn binary(&mut self, bytes: &[u8], error: bool, now: u64) -> bool {
         if !self.damaged() && (error || !self.ring.push(bytes)) {
             self.health = Health::Unreported;
             self.ring.len = 0;
@@ -231,42 +224,38 @@ impl Rx {
         if (self.damaged() || self.ring.len != 0) && self.deadline.is_some_and(|until| now < until)
         {
             self.deadline = None;
-            return core::mem::take(&mut self.waiters);
+            return true;
         }
-        Waiters::default()
+        false
     }
 
-    pub(super) fn poll_read(
-        &mut self,
-        out: &mut [u8],
-        wake: Option<WaitToken>,
-        deadline: Option<u64>,
-    ) -> Poll<Result<usize, Errno>> {
+    pub(super) fn ready(&self) -> bool {
+        self.ring.len != 0
+    }
+
+    pub(super) fn read(&mut self, out: &mut [u8]) -> usize {
         let n = self.ring.peek(out);
-        if n > 0 || out.is_empty() {
-            self.ring.consume(n);
-            return Poll::Ready(Ok(n));
-        }
-        let Some(token) = wake else {
-            return Poll::Ready(Err(errno::EAGAIN));
-        };
-        self.waiters[token.thread().index()] = Some(token);
-        self.deadline = deadline;
-        Poll::Pending
+        self.ring.consume(n);
+        n
     }
 
-    pub(super) fn cancel(&mut self, token: WaitToken) {
-        let slot = &mut self.waiters[token.thread().index()];
-        if *slot == Some(token) {
-            *slot = None;
-            self.deadline = None;
-        }
+    // One raw descriptor lease serializes reads. Only a pre-deadline IRQ
+    // clears this marker; later arrivals remain queued for the next call.
+    pub(super) fn arm_read(&mut self, until: u64) {
+        self.deadline = Some(until);
+    }
+
+    pub(super) fn read_notified(&self) -> bool {
+        self.deadline.is_none()
+    }
+
+    pub(super) fn disarm_read(&mut self) {
+        self.deadline = None;
     }
 }
 
 pub(super) struct Tx {
     pub ring: Ring<TX_CAPACITY>,
-    pub(super) waiters: Waiters,
     // Smallest blocked write. A canceled waiter can only wake peers early.
     space_needed: usize,
     // Raw open drains all previous output. After close, pending raw bytes
@@ -283,7 +272,6 @@ impl Tx {
     pub(super) const fn new() -> Self {
         Self {
             ring: Ring::new(),
-            waiters: [None; super::KERNEL_THREAD_CAPACITY],
             space_needed: usize::MAX,
             raw_prefix: 0,
             cr_sent: false,
@@ -297,26 +285,16 @@ impl Tx {
         !self.pumping && self.ring.len == 0
     }
 
-    pub(super) fn wait_for_irq(&mut self, token: WaitToken) -> bool {
-        if self.armed {
-            self.waiters[token.thread().index()] = Some(token);
-        }
+    pub(super) fn armed(&self) -> bool {
         self.armed
     }
 
-    fn wait_for_space(&mut self, token: WaitToken, bytes: usize) -> bool {
-        if !self.wait_for_irq(token) {
-            return false;
+    fn has_space(&mut self, bytes: usize) -> bool {
+        if TX_CAPACITY - self.ring.len >= bytes {
+            return true;
         }
         self.space_needed = self.space_needed.min(bytes);
-        true
-    }
-
-    pub(super) fn cancel(&mut self, token: WaitToken) {
-        let slot = &mut self.waiters[token.thread().index()];
-        if *slot == Some(token) {
-            *slot = None;
-        }
+        false
     }
 
     fn arm(&mut self, enabled: bool) {
@@ -336,39 +314,57 @@ impl Tx {
         self.raw_prefix = 0;
         self.space_needed = usize::MAX;
         self.cr_sent = false;
-        self.waiters = Waiters::default();
         self.failed = false;
     }
 }
 
-// The caller checked line ownership under this same guard. Pending always
-// means zero bytes submitted, so a restart never replays a prefix.
+// Ownership was checked under this guard. EAGAIN admits no prefix.
+
 pub(super) fn enqueue(
     mut line: IrqSpinLockGuard<'static, Transport>,
     bytes: &[u8],
-    wait: Option<(WaitToken, &mut Timer)>,
-    until: Option<u64>,
-) -> Poll<Result<usize, Errno>> {
-    if line.tx.ring.push(bytes) {
-        if matches!(line.phase, Phase::Active { .. }) {
-            line.tx.raw_prefix = line.tx.ring.len;
-            line.raw_activity = true;
-        }
-        prime(line);
-        return Poll::Ready(Ok(bytes.len()));
+) -> Result<usize, Errno> {
+    if !line.tx.ring.push(bytes) {
+        return Err(errno::EAGAIN);
     }
-    let Some((token, timer)) = wait else {
-        return Poll::Ready(Err(errno::EAGAIN));
+    if matches!(line.phase, Phase::Active { .. }) {
+        line.tx.raw_prefix = line.tx.ring.len;
+        line.raw_activity = true;
+    }
+    prime(line);
+    Ok(bytes.len())
+}
+
+// A concurrent prime may finish without another IRQ. Only that case and
+// physical-idle sampling need a short timer in addition to the user's limit.
+pub(super) fn recheck_at(until: u64) -> u64 {
+    const IDLE_RECHECK_US: u64 = 100;
+    until.min(
+        time::now_counter()
+            .saturating_add(time::counter_freq_hz().div_ceil(1_000_000 / IDLE_RECHECK_US)),
+    )
+}
+
+pub(super) fn wait_for_space(phase: Phase, bytes: usize, until: Option<u64>) {
+    let armed = CONSOLE.lock().tx.armed;
+    let ready = || {
+        let mut line = CONSOLE.lock();
+        line.phase != phase
+            || line.tx.failed
+            || (armed && !line.tx.armed)
+            || line.tx.has_space(bytes)
     };
-    let armed = line.tx.wait_for_space(token, bytes.len());
-    drop(line);
     if !armed {
-        // A concurrent prime may finish without arming the refill interrupt.
-        timer.retry(token, time::now_counter(), until.unwrap_or(u64::MAX));
-    } else if let Some(until) = until {
-        timer.arm(token, until);
+        super::wait_until(
+            &super::TX_READY,
+            recheck_at(until.unwrap_or(u64::MAX)),
+            ready,
+        );
+    } else if let Some(end) = until {
+        super::wait_until(&super::TX_READY, end, ready);
+    } else {
+        super::TX_READY.wait_until(ready);
     }
-    Poll::Pending
 }
 
 // Claim the pump in the same critical section as enqueue. A delayed producer
@@ -379,19 +375,18 @@ pub(super) fn prime(line: IrqSpinLockGuard<'static, Transport>) {
     }
 }
 
-// Producers may log while holding other locks. Only the IRQ detaches TX
-// waiters and the caller notifies them after the line lock has been dropped.
-pub(super) fn refill() -> Waiters {
+// Signal only after pump returns the line lock and the caller drops it.
+pub(super) fn refill() -> bool {
     let line = CONSOLE.lock();
     if !line.tx.armed || line.tx.pumping {
-        return Waiters::default();
+        return false;
     }
     let mut line = pump(line);
     if !line.tx.armed || TX_CAPACITY - line.tx.ring.len >= line.tx.space_needed {
         line.tx.space_needed = usize::MAX;
-        return core::mem::take(&mut line.tx.waiters);
+        return true;
     }
-    Waiters::default()
+    false
 }
 
 fn pump(mut line: IrqSpinLockGuard<'static, Transport>) -> IrqSpinLockGuard<'static, Transport> {
@@ -461,41 +456,4 @@ fn pump(mut line: IrqSpinLockGuard<'static, Transport>) -> IrqSpinLockGuard<'sta
     line.tx.pumping = false;
     line.tx.arm(pending);
     line
-}
-
-#[derive(Default)]
-pub(super) struct Timer(pub Option<WaitToken>);
-
-impl Timer {
-    pub(super) fn arm(&mut self, token: WaitToken, until: u64) {
-        debug_assert!(self.0.is_none());
-        self.0 = Some(token);
-        #[cfg(not(test))]
-        time::schedule_event(until, TimedEvent::wait_deadline(token));
-        #[cfg(test)]
-        super::tests::ARMED_UNTIL.set(until);
-    }
-
-    // Neither port signals the final stop bit. Only recheck the shift
-    // register (or a simultaneous prime) once the IRQ queue is gone.
-    pub(super) fn retry(&mut self, token: WaitToken, now: u64, until: u64) {
-        const IDLE_RECHECK_US: u64 = 100;
-        let next =
-            now.saturating_add(time::counter_freq_hz().div_ceil(1_000_000 / IDLE_RECHECK_US));
-        self.arm(token, until.min(next));
-    }
-
-    pub(super) fn clear(&mut self) {
-        if let Some(_token) = self.0.take() {
-            CONSOLE.lock().tx.cancel(_token);
-            #[cfg(not(test))]
-            time::cancel_event(TimedEvent::wait_deadline(_token));
-        }
-    }
-}
-
-impl Drop for Timer {
-    fn drop(&mut self) {
-        self.clear();
-    }
 }

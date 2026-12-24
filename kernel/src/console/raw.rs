@@ -1,8 +1,9 @@
 //! Exclusive ownership of the physical console line, not a transfer protocol.
 
 use super::{
-    CONSOLE, EMERGENCY_GENERATION, EMERGENCY_WRITERS, Waiters,
-    transport::{self, Phase, RX_CAPACITY, Timer, deadline, tx_idle},
+    CONSOLE, EMERGENCY_GENERATION, EMERGENCY_WRITERS, RX_READY, TX_READY,
+    transport::{self, Phase, RX_CAPACITY, deadline, tx_idle},
+    wait_until,
 };
 use crate::{
     errno::{self, Errno},
@@ -10,11 +11,10 @@ use crate::{
         backend::{Operation, Reply, Request},
         io::{Descriptor, Endpoint, IoObject},
     },
-    sched::{self, WaitCause, WaitToken},
     time,
 };
-use alloc::{boxed::Box, sync::Arc};
-use core::{sync::atomic::Ordering, task::Poll};
+use alloc::sync::Arc;
+use core::sync::atomic::Ordering;
 
 pub(super) const RECOVERY_SECONDS: u64 = 12;
 
@@ -80,51 +80,38 @@ impl Session {
         line.rx.check(read).map_err(IoFailure::Keep)
     }
 
-    fn read(
-        &self,
-        request: &mut Request,
-        progress: &mut Progress,
-        wake: Option<WaitToken>,
-    ) -> Poll<Result<usize, IoFailure>> {
-        let until = *progress
-            .until
-            .get_or_insert_with(|| time::now_counter().saturating_add(self.read_ticks));
-        {
-            let mut line = CONSOLE.lock();
+    fn read(&self, out: &mut [u8]) -> Result<usize, IoFailure> {
+        let mut line = CONSOLE.lock();
+        let until = time::now_counter().saturating_add(self.read_ticks);
+        self.check(&mut line, true)?;
+        if !line.rx.ready() && !out.is_empty() {
+            line.rx.arm_read(until);
+            drop(line);
+            let notified = wait_until(&RX_READY, until, || CONSOLE.lock().rx.read_notified());
+            line = CONSOLE.lock();
+            line.rx.disarm_read();
             self.check(&mut line, true)?;
-            if progress.rx_timed_out {
-                return Poll::Ready(Err(IoFailure::Keep(errno::ETIMEDOUT)));
-            }
-            if let Poll::Ready(result) = line.rx.poll_read(&mut request.buffer, wake, Some(until)) {
-                return Poll::Ready(result.map_err(IoFailure::Keep));
+            if !notified {
+                return Err(IoFailure::Keep(errno::ETIMEDOUT));
             }
         }
-        progress.timer.arm(wake.unwrap(), until);
-        Poll::Pending
+        Ok(line.rx.read(out))
     }
 
-    fn write(
-        &self,
-        bytes: &[u8],
-        progress: &mut Progress,
-        wake: Option<WaitToken>,
-    ) -> Poll<Result<usize, IoFailure>> {
-        let mut line = CONSOLE.lock();
-        self.check(&mut line, false)?;
-        let now = time::now_counter();
-        let until = *progress
-            .until
-            .get_or_insert_with(|| now.saturating_add(self.write_ticks));
-        if now >= until {
-            return Poll::Ready(Err(IoFailure::Keep(errno::ETIMEDOUT)));
+    fn write(&self, bytes: &[u8]) -> Result<usize, IoFailure> {
+        let until = time::now_counter().saturating_add(self.write_ticks);
+        loop {
+            let mut line = CONSOLE.lock();
+            self.check(&mut line, false)?;
+            if time::now_counter() >= until {
+                return Err(IoFailure::Keep(errno::ETIMEDOUT));
+            }
+            let phase = line.phase;
+            match transport::enqueue(line, bytes) {
+                Err(errno::EAGAIN) => transport::wait_for_space(phase, bytes.len(), Some(until)),
+                result => return result.map_err(IoFailure::Keep),
+            }
         }
-        transport::enqueue(
-            line,
-            bytes,
-            wake.map(|token| (token, &mut progress.timer)),
-            Some(until),
-        )
-        .map_err(IoFailure::Keep)
     }
 }
 
@@ -134,66 +121,25 @@ impl Drop for Session {
     }
 }
 
-#[derive(Default)]
-struct Progress {
-    timer: Timer,
-    rx_timed_out: bool,
-    // Absolute deadline for this leased read or write, retained across restarts.
-    until: Option<u64>,
-}
-
 impl IoObject for Session {
     fn abandon(&self) {
         self.release(true);
     }
 
-    fn poll(&self, request: &mut Request, wake: Option<WaitToken>) -> Poll<Result<Reply, Errno>> {
-        // Move only the boxed metadata, so read may borrow the staging buffer.
-        let mut private = request.open.take().unwrap();
-        let progress = private.downcast_mut::<Progress>().unwrap();
+    fn execute(&self, request: &mut Request) -> Result<Reply, Errno> {
         let result = match request.operation {
-            Operation::Read { .. } => self.read(request, progress, wake),
-            Operation::Write { .. } => self.write(&request.buffer, progress, wake),
-            _ => Poll::Ready(Err(IoFailure::Keep(errno::EINVAL))),
+            Operation::Read { .. } => self.read(&mut request.buffer),
+            Operation::Write { .. } => self.write(&request.buffer),
+            _ => return Err(errno::EINVAL),
         };
-        request.open = Some(private);
-        result.map(|result| match result {
+        match result {
             Ok(count) => Ok(Reply::Io { count, next: 0 }),
             Err(IoFailure::Keep(error)) => Err(error),
             Err(IoFailure::Revoke(error)) => {
                 self.release(true);
                 Err(error)
             }
-        })
-    }
-
-    fn resume(&self, request: &mut Request, token: WaitToken, cause: WaitCause) {
-        let progress = request
-            .open
-            .as_mut()
-            .unwrap()
-            .downcast_mut::<Progress>()
-            .unwrap();
-        if progress.timer.0 == Some(token) {
-            progress.timer.clear();
-            if matches!(request.operation, Operation::Read { .. }) {
-                CONSOLE.lock().rx.cancel(token);
-                progress.rx_timed_out = cause == WaitCause::Timeout;
-            }
         }
-    }
-
-    fn reset(&self, request: &mut Request, wait: Option<WaitToken>) {
-        if let Some(token) = wait {
-            CONSOLE.lock().rx.cancel(token);
-        }
-        let progress = request
-            .open
-            .as_mut()
-            .unwrap()
-            .downcast_mut::<Progress>()
-            .unwrap();
-        *progress = Progress::default();
     }
 
     fn transfer_len(&self, _read: bool, requested: usize) -> usize {
@@ -201,129 +147,97 @@ impl IoObject for Session {
     }
 }
 
-/// Restartable syscall-28 acquisition; drops its reservation if not installed.
-pub(crate) struct OpenRaw {
-    timer: Timer,
-    session: Option<Session>,
-    until: u64,
-}
-
-impl OpenRaw {
-    /// Reserve admission atomically across CPUs; earlier text TX may drain.
-    /// # Arguments
-    /// * `read_ms` - Positive timeout for each raw read, in milliseconds.
-    /// * `write_ms` - Milliseconds to wait for queue space per raw write.
-    /// * `open_ms` - Milliseconds to drain all previous TX after reservation.
-    /// # Returns
-    /// Owned open intent. Wakes detached exact text waiters outside the console
-    /// lock so interrupted reads can return EBUSY and release endpoint leases.
-    /// No waiting or allocation.
-    /// # Errors
-    /// `EINVAL` for any timeout outside 1..=INT_MAX milliseconds;
-    /// `EBUSY` while opening, active, or recovering; `EIO`
-    /// if emergency output owns the transmitter.
-    pub(crate) fn begin(read_ms: usize, write_ms: usize, open_ms: usize) -> Result<Self, Errno> {
-        let (open, waiters) = Self::reserve(read_ms, write_ms, open_ms)?;
-        for token in waiters.into_iter().flatten() {
-            let _ = sched::complete_wait(token, WaitCause::Notified);
-        }
-        Ok(open)
+/// Reserve the console and wait for queued text and the physical FIFO to drain.
+/// # Arguments
+/// * `read_ms` - Per-read timeout in milliseconds.
+/// * `write_ms` - Per-write admission timeout in milliseconds.
+/// * `open_ms` - Drain timeout in milliseconds.
+/// # Returns
+/// Image-private descriptor. Sleeps and allocates only in unlocked task context.
+/// # Errors
+/// Invalid limits, busy/recovering line, emergency activity, drain timeout,
+/// unsupported idle detection or staging allocation failure.
+pub(crate) fn open_raw(
+    read_ms: usize,
+    write_ms: usize,
+    open_ms: usize,
+) -> Result<Arc<Descriptor>, Errno> {
+    let read_ticks = timeout_ticks(read_ms)?;
+    let write_ticks = timeout_ticks(write_ms)?;
+    let open_ticks = timeout_ticks(open_ms)?;
+    let emergency = EMERGENCY_GENERATION.load(Ordering::SeqCst);
+    let mut console = CONSOLE.lock();
+    if console.phase != Phase::Text || time::now_counter() < console.recover_until {
+        return Err(errno::EBUSY);
     }
+    if !emergency_unchanged(emergency) {
+        return Err(errno::EIO);
+    }
+    let id = console
+        .epoch
+        .checked_add(1)
+        .expect("console: RX epoch exhausted");
+    console.transition(Phase::Opening(id));
 
-    pub(super) fn reserve(
-        read_ms: usize,
-        write_ms: usize,
-        open_ms: usize,
-    ) -> Result<(Self, Waiters), Errno> {
-        let read_ticks = timeout_ticks(read_ms)?;
-        let write_ticks = timeout_ticks(write_ms)?;
-        let open_ticks = timeout_ticks(open_ms)?;
-        let emergency = EMERGENCY_GENERATION.load(Ordering::SeqCst);
-        let mut console = CONSOLE.lock();
-        if console.phase != Phase::Text || time::now_counter() < console.recover_until {
-            return Err(errno::EBUSY);
-        }
+    let until = time::now_counter().saturating_add(open_ticks);
+    let session = Session {
+        id,
+        emergency,
+        read_ticks,
+        write_ticks,
+    };
+    drop(console);
+    RX_READY.wake_all();
+    TX_READY.wake_all();
+
+    loop {
         if !emergency_unchanged(emergency) {
             return Err(errno::EIO);
         }
-        let id = console
-            .epoch
-            .checked_add(1)
-            .expect("console: RX epoch exhausted");
-        console.transition(Phase::Opening(id));
-        let waiters = core::mem::take(&mut console.rx.waiters);
-        let open = Self {
-            timer: Timer::default(),
-            session: Some(Session {
-                id,
-                emergency,
-                read_ticks,
-                write_ticks,
-            }),
-            until: time::now_counter().saturating_add(open_ticks),
+        if time::now_counter() >= until {
+            return Err(errno::ETIMEDOUT);
+        }
+        let (idle, armed) = {
+            let line = CONSOLE.lock();
+            (line.tx.idle(), line.tx.armed())
         };
-        Ok((open, waiters))
+        if !idle {
+            let end = if armed {
+                until
+            } else {
+                transport::recheck_at(until)
+            };
+            wait_until(&TX_READY, end, || CONSOLE.lock().tx.idle());
+            continue;
+        }
+        match tx_idle() {
+            1 => break,
+            0 => {
+                wait_until(&TX_READY, transport::recheck_at(until), || false);
+            }
+            _ => return Err(errno::ENOTSUP),
+        }
     }
 
-    /// Check software drain and physical TX idle without waiting inline.
-    /// # Arguments
-    /// * `token` - Prepared exact syscall wait for a timed status recheck.
-    /// # Returns
-    /// A private bidirectional descriptor, or Pending with a timer armed.
-    /// Allocates reusable staging only on acquisition in a task window.
-    /// # Errors
-    /// `ETIMEDOUT` if prior text cannot drain, `EIO` for emergency
-    /// invalidation, `ENOTSUP` if no UART is configured, or endpoint `ENOMEM`.
-    pub(crate) fn poll(&mut self, token: WaitToken) -> Poll<Result<Arc<Descriptor>, Errno>> {
-        self.timer.clear();
-        let session = self.session.as_ref().unwrap();
-        if !emergency_unchanged(session.emergency) {
-            return Poll::Ready(Err(errno::EIO));
-        }
-        let now = time::now_counter();
-        if now >= self.until {
-            return Poll::Ready(Err(errno::ETIMEDOUT));
-        }
-        let drained = {
-            let mut line = CONSOLE.lock();
-            if line.tx.wait_for_irq(token) {
-                drop(line);
-                self.timer.arm(token, self.until);
-                return Poll::Pending;
-            }
-            line.tx.idle()
-        };
-        if drained {
-            match tx_idle() {
-                1 => {
-                    let mut console = CONSOLE.lock();
-                    if !emergency_unchanged(session.emergency) {
-                        return Poll::Ready(Err(errno::EIO));
-                    }
-                    console.drain_rx(true);
-                    console.rx.clear();
-                    console.recover_until = 0;
-                    console.raw_activity = false;
-                    console.transition(Phase::Active {
-                        id: session.id,
-                        emergency: session.emergency,
-                    });
-                    drop(console);
-                    let mut request = Request::new(Operation::Sync);
-                    request.open = Some(Box::new(Progress::default()));
-                    return Poll::Ready(Endpoint::descriptor(
-                        Arc::new(self.session.take().unwrap()),
-                        true,
-                        true,
-                        false,
-                        request,
-                    ));
-                }
-                0 => {}
-                _ => return Poll::Ready(Err(errno::ENOTSUP)),
-            }
-        }
-        self.timer.retry(token, now, self.until);
-        Poll::Pending
+    let mut console = CONSOLE.lock();
+    if !emergency_unchanged(emergency) {
+        return Err(errno::EIO);
     }
+    // The opener could have been preempted after sampling physical idle.
+    if time::now_counter() >= until {
+        return Err(errno::ETIMEDOUT);
+    }
+    console.drain_rx(true);
+    console.rx.clear();
+    console.recover_until = 0;
+    console.raw_activity = false;
+    console.transition(Phase::Active { id, emergency });
+    drop(console);
+    Endpoint::descriptor(
+        Arc::new(session),
+        true,
+        true,
+        false,
+        Request::new(Operation::Sync),
+    )
 }

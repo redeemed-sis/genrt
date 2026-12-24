@@ -5,7 +5,6 @@ const KERNEL_CONTEXT_STORAGE_ALIGN: usize = 16;
 
 unsafe extern "C" {
     fn arch_active_context_set_syscall_result(frame: *mut c_void, value: isize);
-    fn arch_active_context_restart_syscall(frame: *mut c_void);
     fn arch_active_context_replace_user(frame: *mut c_void, user_entry: usize, user_sp: usize);
     fn arch_kernel_context_init_kernel(
         saved: *mut KernelContext,
@@ -82,22 +81,6 @@ impl<'a> ActiveContext<'a> {
         // SAFETY: construction guarantees that `frame` is the exclusively
         // borrowed live frame expected by the selected architecture hook.
         unsafe { arch_active_context_set_syscall_result(self.frame.as_ptr(), value) }
-    }
-
-    /// Rewind the live context so the current userspace syscall executes again.
-    ///
-    /// # Returns
-    ///
-    /// Returns no value. The architecture owns instruction-width and resume-PC
-    /// semantics. This operation is bounded and does not allocate or block.
-    ///
-    /// # Panics
-    ///
-    /// The architecture hook may panic if the saved resume address cannot be
-    /// rewound without underflow.
-    pub(crate) fn restart_current_syscall(&mut self) {
-        // SAFETY: construction guarantees exclusive access to a live frame.
-        unsafe { arch_active_context_restart_syscall(self.frame.as_ptr()) }
     }
 
     /// Replace the EL0-visible state after committing a new process image.

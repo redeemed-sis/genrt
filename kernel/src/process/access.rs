@@ -1,7 +1,7 @@
 use super::table::{current_process_id, table_mut};
 use crate::{
     errno::{self, Errno},
-    fs::{backend::Kind, call::PendingFileCall, io::Descriptor, vfs::Location},
+    fs::{backend::Kind, io::Descriptor, vfs::Location},
 };
 use alloc::sync::Arc;
 
@@ -153,52 +153,4 @@ pub(crate) fn dup_current_fd(fd: usize, target: Option<usize>) -> Result<usize, 
     };
     drop(removed);
     Ok(result)
-}
-
-/// Extract retained syscall ownership for resume outside the table lock.
-/// # Returns
-/// Pending call or none; allocation-free and no destructor work.
-pub(crate) fn take_file_call() -> Option<PendingFileCall> {
-    let pid = current_process_id()?;
-    table_mut()
-        .slot_mut(pid)?
-        .process
-        .resources
-        .files
-        .pending
-        .take()
-}
-
-/// Publish owned continuation before committing its exact scheduler wait.
-/// # Arguments
-/// * `call` - Fully owned call; no borrowed stack/frame/user data.
-/// # Returns
-/// Nothing; bounded move under short table ownership.
-/// # Panics
-/// Missing process or duplicate continuation violates single-thread ownership.
-pub(crate) fn store_file_call(call: PendingFileCall) {
-    let pid = current_process_id().expect("vfs: pending call without process");
-    let mut table = table_mut();
-    let pending = &mut table.slot_mut(pid).unwrap().process.resources.files.pending;
-    assert!(pending.is_none());
-    *pending = Some(call);
-}
-
-/// Record the early-consumed exact wait's cause in its retained continuation.
-/// # Arguments
-/// * `cause` - First-wins result already consumed by scheduler commit.
-/// # Returns
-/// Nothing; bounded mutation, no allocation or backend work.
-pub(crate) fn early_file_call(cause: crate::sched::WaitCause) {
-    let pid = current_process_id().unwrap();
-    table_mut()
-        .slot_mut(pid)
-        .unwrap()
-        .process
-        .resources
-        .files
-        .pending
-        .as_mut()
-        .unwrap()
-        .early = Some(cause);
 }

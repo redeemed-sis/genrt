@@ -1,12 +1,9 @@
-//! Owned, restartable backend submissions. No backend callback may sleep.
+//! Pinned targets and synchronous, potentially blocking backend operations.
 
 use super::vfs::NodePin;
-use crate::{
-    errno::{self, Errno},
-    sched::WaitToken,
-};
+use crate::errno::{self, Errno};
 use alloc::{boxed::Box, vec::Vec};
-use core::{any::Any, task::Poll};
+use core::any::Any;
 
 /// Maximum component size in bytes, keeping every dirent within bounded usercopy.
 pub(crate) const NAME_MAX: usize = 255;
@@ -66,7 +63,7 @@ pub(crate) struct OpenFlags {
     pub(crate) directory: bool,
 }
 
-/// One backend operation. Inputs remain stable across `Pending` resumes.
+/// One backend operation. Inputs remain stable while the caller sleeps.
 pub(crate) enum Operation {
     Lookup(Vec<u8>),
     Create(Vec<u8>),
@@ -135,7 +132,7 @@ pub(super) fn seek_position(
     Ok(Reply::Position(next as u64))
 }
 
-/// Backend completion, separate from its private open and continuation state.
+/// Backend completion, separate from its private open state.
 #[allow(dead_code)] // Metadata completion is consumed by kernel callers/tests.
 pub(crate) enum Reply {
     /// Permanent node (e.g. immutable ramfs). VFS never submits its removal.
@@ -153,7 +150,7 @@ pub(crate) enum Reply {
     Stat(Stat),
 }
 
-/// Retained operation state, never borrowed from a syscall stack across handoff.
+/// One operation with exclusive access to its reusable staging.
 /// The caller's pinned location selects the backend and target node separately.
 pub(crate) struct Request {
     /// Immutable request inputs.
@@ -162,11 +159,6 @@ pub(crate) struct Request {
     pub(crate) buffer: Vec<u8>,
     /// Backend-specific per-open state, exclusively leased from the OFD.
     pub(crate) open: Option<Box<dyn Any + Send>>,
-    /// Backend continuation, or none when reusable progress lives in `open`.
-    /// `Pending` must retain submitted effects in one of these owned resources
-    /// and resume them exactly once. Read/write resources are prepared on open.
-    #[allow(dead_code)] // Used by deferred backends; production ramfs is synchronous.
-    pub(crate) continuation: Option<Box<dyn Any + Send>>,
 }
 
 impl Request {
@@ -180,54 +172,28 @@ impl Request {
             operation,
             buffer: Vec::new(),
             open: None,
-            continuation: None,
         }
     }
 }
 
-/// Filesystem instance contract. Every callback is finite and nonblocking.
-///
-/// Calls run outside process, scheduler, and OFD locks. Runtime task work has
-/// IRQs enabled and preemption excluded only to protect a live EL0 frame.
-/// Exclusive bootstrap traversal is synchronous and may run with IRQs masked.
-/// Future drivers submit work, return `Pending`, and complete the exact token
-/// after publishing result storage. No user pointers may be retained.
+/// Filesystem instance. Runtime operations may sleep on the caller's stack;
+/// no process, scheduler or descriptor lock spans a callback. Bootstrap only
+/// uses operations known to complete without sleeping.
 pub(crate) trait Backend: Send + Sync {
     /// Return the immutable instance root.
     /// # Returns
     /// A pinned directory node, without allocation or blocking.
     fn root(&self) -> Node;
 
-    /// Submit or resume one owned operation; must not sleep. Open must prepare
-    /// private/continuation resources needed by subsequent allocation-free I/O.
-    /// Read/write may grow retained storage only beyond IO_CAPACITY when its
-    /// existing capacity is insufficient; they must not allocate ephemeral state.
+    /// Execute once in task context. Prepare reusable I/O resources on open.
     /// # Arguments
-    /// * `target` - Instance-local node selected by the caller's pinned location;
-    ///   parent directory for lookup/create. Keep the same location on resume.
-    /// * `request` - Exclusive retained request, including prior continuation.
-    /// * `wake` - Exact prepared wait to publish before returning `Pending`.
-    ///   `None` permits synchronous bootstrap/host calls only.
+    /// * `target` - Pinned node, or parent for component operations.
+    /// * `request` - Exclusive inputs, staging and private open state.
     /// # Returns
-    /// `Ready` with one completion, or `Pending` only after arranging an exact
-    /// token completion. A resume may use a fresh token if still incomplete.
+    /// Completed operation. Small reads and writes reuse existing storage.
     /// # Errors
-    /// Backend errno, including `ENOTSUP` for unsupported operations. Without
-    /// `wake`, operations that need a wait must return `ENOTSUP`, not `Pending`.
-    fn poll(
-        &self,
-        target: Node,
-        request: &mut Request,
-        wake: Option<WaitToken>,
-    ) -> Poll<Result<Reply, Errno>>;
-
-    /// Reset completed or abandoned operation state before publishing its lease.
-    /// # Arguments
-    /// * `_request` - Exclusively owned request; preserve its open resources.
-    /// # Returns
-    /// Nothing. Runs outside owner locks, without blocking or allocating.
-    /// Read/write resources must be retained for reuse, including cancellation.
-    fn reset(&self, _request: &mut Request) {}
+    /// Propagates operation, storage and device errors.
+    fn execute(&self, target: Node, request: &mut Request) -> Result<Reply, Errno>;
 
     /// Release final open state; must neither block nor allocate unbounded work.
     /// Durable flushing belongs to explicit `Sync`, not destructor context.

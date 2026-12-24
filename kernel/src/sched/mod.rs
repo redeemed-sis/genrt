@@ -485,7 +485,11 @@ fn log_switch(cpu: CpuId, prev: ThreadId, next: ThreadId) {
 /// # Returns
 /// True when at least 4 KiB remain on every stack. Test-only, nonblocking;
 /// no scheduler lock is held during the bounded scan.
-#[cfg(any(feature = "qemu-test-kernel-runtime", feature = "qemu-test-smp-boot"))]
+#[cfg(any(
+    feature = "qemu-test-kernel-runtime",
+    feature = "qemu-test-smp-boot",
+    feature = "qemu-test-vfs"
+))]
 pub(crate) fn stack_margin_for_test() -> bool {
     unsafe extern "C" {
         fn arch_stack_unused_for_test(base: usize, size: usize) -> usize;

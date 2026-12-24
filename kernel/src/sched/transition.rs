@@ -162,7 +162,11 @@ fn boxed_zeroed_stack() -> Box<OwnedKernelStack> {
             0,
             core::mem::size_of::<OwnedKernelStack>(),
         );
-        #[cfg(any(feature = "qemu-test-kernel-runtime", feature = "qemu-test-smp-boot"))]
+        #[cfg(any(
+            feature = "qemu-test-kernel-runtime",
+            feature = "qemu-test-smp-boot",
+            feature = "qemu-test-vfs"
+        ))]
         core::ptr::write_bytes(boxed.as_mut_ptr().cast::<u8>(), 0xa5, THREAD_STACK_SIZE);
         boxed.assume_init()
     }
@@ -951,7 +955,11 @@ impl Scheduler {
             .map(UserThreadResources::stack)
     }
 
-    #[cfg(any(feature = "qemu-test-kernel-runtime", feature = "qemu-test-smp-boot"))]
+    #[cfg(any(
+        feature = "qemu-test-kernel-runtime",
+        feature = "qemu-test-smp-boot",
+        feature = "qemu-test-vfs"
+    ))]
     pub(super) fn stack_bases(&self) -> [usize; crate::config::KERNEL_THREAD_CAPACITY] {
         core::array::from_fn(|i| {
             let slot = &self.lifecycle.slots[i];

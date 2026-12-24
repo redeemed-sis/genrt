@@ -1,19 +1,16 @@
 use crate::{
-    config::KERNEL_THREAD_CAPACITY,
     errno::{self, Errno},
     fs::{
         backend::{Operation, Reply, Request},
         fd::FdTable,
         io::{Endpoint, IoObject},
     },
-    sched::{self, WaitCause, WaitToken},
-    sync::IrqSpinLock,
+    sync::{IrqSpinLock, WaitQueue},
 };
-use alloc::{boxed::Box, sync::Arc};
+use alloc::sync::Arc;
 use core::{
     fmt::{self, Write},
     sync::atomic::{AtomicUsize, Ordering},
-    task::Poll,
 };
 
 mod raw;
@@ -21,8 +18,8 @@ mod raw;
 mod tests;
 mod transport;
 
-pub(crate) use raw::OpenRaw;
-use transport::{Phase, Ring, TX_CAPACITY, Timer, Transport};
+pub(crate) use raw::open_raw;
+use transport::{Phase, Ring, TX_CAPACITY, Transport};
 
 #[cfg(not(test))]
 unsafe extern "C" {
@@ -73,7 +70,23 @@ fn console_tx_barrier() {
 
 /// Natural maximum currently available stdin data, not a usercopy byte limit.
 pub(crate) const STDIN_RX_CAPACITY: usize = 256;
-type Waiters = [Option<WaitToken>; KERNEL_THREAD_CAPACITY];
+static RX_READY: WaitQueue = WaitQueue::new();
+static TX_READY: WaitQueue = WaitQueue::new();
+
+#[cfg(not(test))]
+fn wait_until(queue: &WaitQueue, until: u64, ready: impl FnMut() -> bool) -> bool {
+    queue.wait_until_counter(until, ready)
+}
+
+// No scheduler on the host: advance the mock clock to a silent peer's deadline.
+#[cfg(test)]
+fn wait_until(_: &WaitQueue, until: u64, mut ready: impl FnMut() -> bool) -> bool {
+    if ready() {
+        return true;
+    }
+    crate::test_arch_stubs::COUNTER_NOW.set(until);
+    false
+}
 
 static CONSOLE: IrqSpinLock<Transport> = IrqSpinLock::new(Transport::new());
 
@@ -153,35 +166,29 @@ pub fn write_bytes(bytes: &[u8]) {
 /// because the queue is full or reserved for raw I/O.
 /// Allocation-free; queue copying briefly masks IRQs, UART drain does not.
 pub(crate) fn try_write_bytes(bytes: &[u8]) -> bool {
-    matches!(enqueue_text(bytes, None, None), Poll::Ready(Ok(_)))
-}
-
-// Diagnostics cannot wait. A descriptor can wait for admission, but never
-// needs a restart once the queue owns its bytes.
-fn enqueue_text(
-    bytes: &[u8],
-    mut timer: Option<&mut Timer>,
-    wake: Option<WaitToken>,
-) -> Poll<Result<usize, Errno>> {
     console_init_once();
     let line = CONSOLE.lock();
-    if line.phase != Phase::Text {
-        return Poll::Ready(Err(errno::EBUSY));
+    line.phase == Phase::Text && transport::enqueue(line, bytes).is_ok()
+}
+
+fn write_text(bytes: &[u8]) -> Result<usize, Errno> {
+    console_init_once();
+    loop {
+        let line = CONSOLE.lock();
+        if line.phase != Phase::Text {
+            return Err(errno::EBUSY);
+        }
+        let until = line.recover_until;
+        if until != 0 && crate::time::now_counter() < until {
+            drop(line);
+            wait_until(&TX_READY, until, || CONSOLE.lock().phase != Phase::Text);
+            continue;
+        }
+        match transport::enqueue(line, bytes) {
+            Err(errno::EAGAIN) => transport::wait_for_space(Phase::Text, bytes.len(), None),
+            result => return result,
+        }
     }
-    // Only an abandoned or damaged raw transfer delays the shell prompt.
-    let until = line.recover_until;
-    if let Some(timer) = timer.as_mut()
-        && until != 0
-        && crate::time::now_counter() < until
-    {
-        drop(line);
-        let Some(token) = wake else {
-            return Poll::Ready(Err(errno::EAGAIN));
-        };
-        timer.arm(token, until);
-        return Poll::Pending;
-    }
-    transport::enqueue(line, bytes, wake.zip(timer), None)
 }
 
 /// Try to format one indivisible normal console message.
@@ -247,83 +254,47 @@ pub fn invalidate_raw_uart() {
 /// Service the combined CPU0 UART interrupt.
 /// # Returns
 /// Nothing. RX routing and TX refill are bounded and allocation-free.
-/// Only exact waiter identities leave the transport lock for notification.
+
+/// Publish readiness after releasing the transport lock.
 pub fn on_uart_irq() {
     let readers = CONSOLE.lock().drain_rx(false);
     let writers = transport::refill();
-    for token in readers.into_iter().chain(writers).flatten() {
-        let _ = sched::complete_wait(token, WaitCause::Notified);
+    if readers {
+        RX_READY.wake_all();
+    }
+    if writers {
+        TX_READY.wake_all();
     }
 }
 
 struct Uart;
 
-// A reservation invalidates even a notified read that runs after text resumes.
-struct StdinRead {
-    waiting_epoch: Option<u64>,
-}
-
-fn stdin_read(request: &mut Request, wake: Option<WaitToken>) -> Poll<Result<usize, Errno>> {
-    let read = request
-        .open
-        .as_mut()
-        .unwrap()
-        .downcast_mut::<StdinRead>()
-        .unwrap();
-    let mut console = CONSOLE.lock();
-    let epoch = console.epoch;
-    if !matches!(console.phase, Phase::Text)
-        || read.waiting_epoch.is_some_and(|previous| previous != epoch)
-    {
-        return Poll::Ready(Err(errno::EBUSY));
+fn stdin_read(bytes: &mut [u8]) -> Result<usize, Errno> {
+    let epoch = CONSOLE.lock().epoch;
+    loop {
+        let mut line = CONSOLE.lock();
+        if line.phase != Phase::Text || line.epoch != epoch {
+            return Err(errno::EBUSY);
+        }
+        if line.rx.ready() || bytes.is_empty() {
+            return Ok(line.rx.read(bytes));
+        }
+        drop(line);
+        RX_READY.wait_until(|| {
+            let line = CONSOLE.lock();
+            line.epoch != epoch || line.rx.ready()
+        });
     }
-    let result = console.rx.poll_read(&mut request.buffer, wake, None);
-    if result.is_pending() {
-        read.waiting_epoch = Some(epoch);
-    }
-    result
 }
 
 impl IoObject for Uart {
-    fn poll(&self, request: &mut Request, wake: Option<WaitToken>) -> Poll<Result<Reply, Errno>> {
-        let result = match request.operation {
-            Operation::Read { .. } => stdin_read(request, wake),
-            Operation::Write { .. } => {
-                let timer = request
-                    .open
-                    .as_mut()
-                    .unwrap()
-                    .downcast_mut::<Timer>()
-                    .unwrap();
-                timer.clear();
-                enqueue_text(&request.buffer, Some(timer), wake)
-            }
-            _ => return Poll::Ready(Err(errno::EINVAL)),
+    fn execute(&self, request: &mut Request) -> Result<Reply, Errno> {
+        let count = match request.operation {
+            Operation::Read { .. } => stdin_read(&mut request.buffer)?,
+            Operation::Write { .. } => write_text(&request.buffer)?,
+            _ => return Err(errno::EINVAL),
         };
-        result.map_ok(|count| Reply::Io { count, next: 0 })
-    }
-
-    fn reset(&self, request: &mut Request, wait: Option<WaitToken>) {
-        if let Some(timer) = request
-            .open
-            .as_mut()
-            .and_then(|state| state.downcast_mut::<Timer>())
-        {
-            timer.clear();
-            if let Some(token) = wait {
-                CONSOLE.lock().tx.cancel(token);
-            }
-        }
-        if let Some(read) = request
-            .open
-            .as_mut()
-            .and_then(|state| state.downcast_mut::<StdinRead>())
-        {
-            read.waiting_epoch = None;
-            if let Some(token) = wait {
-                CONSOLE.lock().rx.cancel(token);
-            }
-        }
+        Ok(Reply::Io { count, next: 0 })
     }
 
     fn transfer_len(&self, read: bool, requested: usize) -> usize {
@@ -345,14 +316,7 @@ pub(crate) fn stdio() -> Result<FdTable, Errno> {
     let object: Arc<dyn IoObject> = Arc::new(Uart);
     let mut table = FdTable::new();
     for fd in 0..3 {
-        let mut request = Request::new(Operation::Sync);
-        if fd == 0 {
-            request.open = Some(Box::new(StdinRead {
-                waiting_epoch: None,
-            }));
-        } else {
-            request.open = Some(Box::new(Timer::default()));
-        }
+        let request = Request::new(Operation::Sync);
         let mut descriptor = Some(Endpoint::descriptor(
             object.clone(),
             fd == 0,

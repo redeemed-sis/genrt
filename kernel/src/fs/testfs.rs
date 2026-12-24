@@ -1,12 +1,11 @@
-//! Opt-in contract fixture. Never linked into production builds.
-
+//! Feature-only fixture. Suspend after observable effects to test exactly-once calls.
 use super::backend::*;
+use super::slot::Slot;
 #[cfg(feature = "qemu-test-vfs")]
 use super::vfs::Namespace;
 use crate::{
     errno::{self, Errno},
-    sched::{self, WaitCause, WaitToken},
-    sync::SpinLock,
+    sync::{SpinLock, WaitQueue},
 };
 #[cfg(feature = "qemu-test-vfs")]
 use alloc::sync::Arc;
@@ -15,7 +14,6 @@ use core::{
     any::Any,
     fmt::{self, Write},
     sync::atomic::{AtomicUsize, Ordering},
-    task::Poll,
 };
 
 struct File {
@@ -26,25 +24,12 @@ struct File {
 struct Store {
     files: Vec<File>,
 }
-struct State {
-    store: Option<Store>,
-    waiters: [Option<WaitToken>; crate::config::KERNEL_THREAD_CAPACITY],
-    pending_released: bool,
-    pending_waiters: [Option<WaitToken>; crate::config::KERNEL_THREAD_CAPACITY],
+
+struct Gate {
+    released: bool,
+    sleepers: usize,
 }
 
-struct Deferred {
-    reply: Reply,
-    stage: Option<usize>,
-}
-
-#[derive(Default)]
-struct OpenPrivate {
-    pending_read: Option<WaitToken>,
-    io_reply: Option<Reply>,
-}
-
-// Large enough for all decimal usize counters even on a 64-bit target.
 struct Generated {
     bytes: [u8; 512],
     length: usize,
@@ -60,19 +45,6 @@ impl Write for Generated {
     }
 }
 
-fn arm_delay(token: WaitToken) {
-    #[cfg(not(test))]
-    {
-        let delay = crate::time::monotonic_duration_to_counts(0, 10_000_000).unwrap();
-        crate::time::schedule_event(
-            crate::time::now_counter() + delay,
-            crate::time::TimedEvent::wait_deadline(token),
-        );
-    }
-    #[cfg(test)]
-    let _ = token;
-}
-
 #[cfg(not(test))]
 fn assert_task_callback() {
     unsafe extern "C" {
@@ -85,15 +57,17 @@ fn assert_task_callback() {
     drop(guard);
     assert!(enabled, "testfs: backend callback entered IRQ-masked");
     assert!(
-        crate::sync::preempt::is_disabled(),
-        "testfs: unprotected live frame"
+        !crate::sync::preempt::is_disabled(),
+        "testfs: preemption disabled in blocking callback"
     );
 }
 
 /// Independently owned writable fixture instance with generated files and delay.
 pub(crate) struct TestFs {
     label: &'static str,
-    state: SpinLock<State>,
+    store: Slot<Store>,
+    gate: SpinLock<Gate>,
+    ready: WaitQueue,
     opens: AtomicUsize,
     closes: AtomicUsize,
     live: AtomicUsize,
@@ -113,18 +87,18 @@ impl TestFs {
     pub(crate) fn new(label: &'static str) -> Self {
         Self {
             label,
-            state: SpinLock::new(State {
-                store: Some(Store {
-                    files: vec![File {
-                        parent: 2,
-                        name: b"seed".to_vec(),
-                        data: format!("seed:{label}\n").into_bytes(),
-                    }],
-                }),
-                waiters: [None; crate::config::KERNEL_THREAD_CAPACITY],
-                pending_released: false,
-                pending_waiters: [None; crate::config::KERNEL_THREAD_CAPACITY],
+            store: Slot::new(Store {
+                files: vec![File {
+                    parent: 2,
+                    name: b"seed".to_vec(),
+                    data: format!("seed:{label}\n").into_bytes(),
+                }],
             }),
+            gate: SpinLock::new(Gate {
+                released: false,
+                sleepers: 0,
+            }),
+            ready: WaitQueue::new(),
             opens: AtomicUsize::new(0),
             closes: AtomicUsize::new(0),
             live: AtomicUsize::new(0),
@@ -168,71 +142,26 @@ impl TestFs {
     }
 
     fn control_pending(&self, release: bool) -> Result<(), Errno> {
-        let waiters = {
-            let mut state = self.state.lock();
-            if !release && state.pending_waiters.iter().any(Option::is_some) {
-                return Err(errno::EBUSY);
-            }
-            state.pending_released = release;
-            core::mem::replace(
-                &mut state.pending_waiters,
-                [None; crate::config::KERNEL_THREAD_CAPACITY],
-            )
-        };
-        // Publish the gate before notifying exact waits, outside fixture locks.
-        #[cfg(not(test))]
-        for token in waiters.into_iter().flatten() {
-            let _ = sched::complete_wait(token, WaitCause::Notified);
+        let mut gate = self.gate.lock();
+        if !release && gate.sleepers != 0 {
+            return Err(errno::EBUSY);
         }
-        // Host fixtures poll manually without booting the global scheduler.
-        #[cfg(test)]
-        let _ = waiters;
+        gate.released = release;
+        drop(gate);
+        if release {
+            self.ready.wake_all();
+        }
         Ok(())
     }
 
-    fn access(
-        &self,
-        wake: Option<WaitToken>,
-    ) -> Result<StoreLease<'_>, Poll<Result<Reply, Errno>>> {
-        let store = {
-            let mut state = self.state.lock();
-            match state.store.take() {
-                Some(store) => store,
-                None => {
-                    let Some(token) = wake else {
-                        return Err(Poll::Ready(Err(errno::EAGAIN)));
-                    };
-                    state.waiters[token.thread().index()] = Some(token);
-                    return Err(Poll::Pending);
-                }
-            }
-        };
-        Ok(StoreLease {
-            fs: self,
-            store: Some(store),
-        })
-    }
-}
-
-// Runtime allocation, parsing and byte copies use exclusive logical ownership,
-// not a held SpinLock. This also serializes EOF selection+write across OFDs.
-struct StoreLease<'a> {
-    fs: &'a TestFs,
-    store: Option<Store>,
-}
-impl Drop for StoreLease<'_> {
-    fn drop(&mut self) {
-        let waiters = {
-            let mut state = self.fs.state.lock();
-            assert!(state.store.is_none());
-            state.store = self.store.take();
-            core::mem::replace(
-                &mut state.waiters,
-                [None; crate::config::KERNEL_THREAD_CAPACITY],
-            )
-        };
-        for token in waiters.into_iter().flatten() {
-            let _ = sched::complete_wait(token, WaitCause::Notified);
+    fn wait_for_peer(&self) {
+        let mut gate = self.gate.lock();
+        if !gate.released {
+            gate.sleepers += 1;
+            self.pending.fetch_add(1, Ordering::SeqCst);
+            drop(gate);
+            self.ready.wait_until(|| self.gate.lock().released);
+            self.gate.lock().sleepers -= 1;
         }
     }
 }
@@ -258,82 +187,41 @@ impl Backend for TestFs {
         node(1)
     }
 
-    fn poll(
-        &self,
-        target: Node,
-        request: &mut Request,
-        wake: Option<WaitToken>,
-    ) -> Poll<Result<Reply, Errno>> {
+    fn execute(&self, target: Node, request: &mut Request) -> Result<Reply, Errno> {
         #[cfg(not(test))]
-        if wake.is_some() {
-            assert_task_callback();
-        }
-        if request
-            .continuation
-            .as_ref()
-            .is_some_and(|c| c.is::<Deferred>())
-        {
-            let saved = request
-                .continuation
-                .take()
-                .unwrap()
-                .downcast::<Deferred>()
-                .unwrap();
-            if let Some(stage) = saved.stage {
-                self.resumed[stage].fetch_add(1, Ordering::SeqCst);
-            }
-            return Poll::Ready(Ok(saved.reply));
-        }
+        assert_task_callback();
         if target.id == 8
             && let Operation::Write { offset, .. } = request.operation
         {
-            return Poll::Ready((|| {
-                let release = match request.buffer.as_slice() {
-                    b"0" => false,
-                    b"1" => true,
-                    _ => return Err(errno::EINVAL),
-                };
-                let next = offset.checked_add(1).ok_or(errno::EOVERFLOW)?;
-                self.control_pending(release)?;
-                Ok(Reply::Io { count: 1, next })
-            })());
-        }
-        if matches!(
-            request.operation,
-            Operation::Read { .. } | Operation::Write { .. }
-        ) {
-            let private = request
-                .open
-                .as_mut()
-                .unwrap()
-                .downcast_mut::<OpenPrivate>()
-                .unwrap();
-            if let Some(reply) = private.io_reply.take() {
-                if matches!(request.operation, Operation::Write { .. }) {
-                    self.resumed[3].fetch_add(1, Ordering::SeqCst);
+            // The supervisor's final case has joined its workers at this point.
+            #[cfg(all(feature = "qemu-test-vfs", not(test)))]
+            if request.buffer == b"stack" {
+                if !crate::sched::stack_margin_for_test() {
+                    return Err(errno::EOVERFLOW);
                 }
-                return Poll::Ready(Ok(reply));
+                return Ok(Reply::Io {
+                    count: 5,
+                    next: offset.checked_add(5).ok_or(errno::EOVERFLOW)?,
+                });
             }
-            if target.id == 4 {
-                let mut state = self.state.lock();
-                if !state.pending_released {
-                    let Some(token) = wake else {
-                        return Poll::Ready(Err(errno::ENOTSUP));
-                    };
-                    if private.pending_read.is_none() {
-                        self.pending.fetch_add(1, Ordering::SeqCst);
-                    }
-                    private.pending_read = Some(token);
-                    state.pending_waiters[token.thread().index()] = Some(token);
-                    return Poll::Pending;
-                }
-            }
+            let release = match request.buffer.as_slice() {
+                b"0" => false,
+                b"1" => true,
+                _ => return Err(errno::EINVAL),
+            };
+            let next = offset.checked_add(1).ok_or(errno::EOVERFLOW)?;
+            self.control_pending(release)?;
+            return Ok(Reply::Io { count: 1, next });
         }
-        let mut lease = match self.access(wake) {
-            Ok(lease) => lease,
-            Err(result) => return result,
-        };
-        let store = lease.store.as_mut().unwrap();
+        if target.id == 4
+            && matches!(
+                request.operation,
+                Operation::Read { .. } | Operation::Write { .. }
+            )
+        {
+            self.wait_for_peer();
+        }
+        let mut store = self.store.take();
         let id = target.id;
         let deferred_name = match &request.operation {
             Operation::Create(name) | Operation::CreateExclusive(name) => {
@@ -367,9 +255,7 @@ impl Backend for TestFs {
                 .checked_sub(16)
                 .and_then(|i| store.files.get(i as usize))
                 .is_some_and(|file| file.name == b"deferred-record");
-        if (stage.is_some() || deferred_capture || deferred_seek) && wake.is_none() {
-            return Poll::Ready(Err(errno::ENOTSUP));
-        }
+
         let result = (|| match &request.operation {
             Operation::Mkdir(_) | Operation::Remove { .. } => Err(errno::ENOTSUP),
             Operation::Lookup(name)
@@ -422,7 +308,7 @@ impl Backend for TestFs {
             Operation::Open(flags) => {
                 self.opens.fetch_add(1, Ordering::Relaxed);
                 self.live.fetch_add(1, Ordering::Relaxed);
-                request.open = Some(Box::new(OpenPrivate::default()));
+                request.open = Some(Box::new(()));
                 if let Some(file) = id
                     .checked_sub(16)
                     .and_then(|i| store.files.get_mut(i as usize))
@@ -599,58 +485,28 @@ impl Backend for TestFs {
                 }
             }
         })();
-        // Preserve the completed result across the real scheduler restart. The
-        // mutation and private-open allocation must never run again on resume.
-        if (stage.is_some() || deferred_capture || deferred_seek)
-            && let Ok(reply) = result
-        {
-            if stage == Some(3) || matches!(request.operation, Operation::Read { .. }) {
-                request
-                    .open
-                    .as_mut()
-                    .unwrap()
-                    .downcast_mut::<OpenPrivate>()
-                    .unwrap()
-                    .io_reply = Some(reply);
-            } else {
-                request.continuation = Some(Box::new(Deferred { reply, stage }));
-            }
+
+        self.store.put(store);
+        if result.is_ok() && (stage.is_some() || deferred_capture || deferred_seek) {
             if let Some(stage) = stage {
                 self.deferred[stage].fetch_add(1, Ordering::SeqCst);
             }
-            drop(lease);
-            arm_delay(wake.unwrap());
-            return Poll::Pending;
+            // The completed reply stays on this thread's stack through a real switch.
+            #[cfg(not(test))]
+            crate::sched::msleep(10);
+            if let Some(stage) = stage {
+                self.resumed[stage].fetch_add(1, Ordering::SeqCst);
+            }
         }
-        Poll::Ready(result)
+        result
     }
 
     fn close(&self, _node: Node, state: Option<Box<dyn Any + Send>>) {
-        #[cfg(not(test))]
-        assert_task_callback();
         if state.is_some() {
             self.live.fetch_sub(1, Ordering::Relaxed);
             self.closes.fetch_add(1, Ordering::Relaxed);
         }
         drop(state);
-    }
-
-    fn reset(&self, request: &mut Request) {
-        if let Some(private) = request
-            .open
-            .as_mut()
-            .and_then(|s| s.downcast_mut::<OpenPrivate>())
-        {
-            if let Some(token) = private.pending_read.take() {
-                let mut state = self.state.lock();
-                let waiter = &mut state.pending_waiters[token.thread().index()];
-                if *waiter == Some(token) {
-                    *waiter = None;
-                }
-            }
-            private.io_reply = None;
-        }
-        request.continuation = None;
     }
 }
 

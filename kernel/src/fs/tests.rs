@@ -2,15 +2,14 @@
 
 use super::{
     backend::*,
-    fd::{FdTable, Open, Transaction},
-    io::Descriptor,
+    fd::FdTable,
+    io::{Descriptor, IoTransaction as Transaction},
     ramfs::{MountedRamfs, RamFile},
     testfs::TestFs,
-    vfs::{Location, Namespace, Resolver},
+    vfs::{Location, Namespace},
 };
 use crate::errno;
 use alloc::{sync::Arc, vec, vec::Vec};
-use core::task::Poll;
 
 fn root(directories: Vec<Vec<u8>>) -> Arc<dyn Backend> {
     Arc::new(
@@ -35,12 +34,8 @@ fn fixture() -> (Namespace, Arc<TestFs>, Arc<TestFs>) {
 }
 
 fn resolve(ns: &Namespace, cwd: Location, path: &[u8]) -> Result<Location, isize> {
-    match Resolver::new(cwd, path, false)?.poll(ns, None) {
-        Poll::Ready(result) => result,
-        Poll::Pending => panic!("unexpected pending resolver"),
-    }
+    ns.resolve(cwd, path, OpenFlags::default())
 }
-
 fn flags() -> OpenFlags {
     OpenFlags {
         read: true,
@@ -49,13 +44,8 @@ fn flags() -> OpenFlags {
 }
 
 fn open(ns: &Namespace, path: &[u8], flags: OpenFlags) -> Arc<super::fd::OpenDescription> {
-    let mut open = Open::new(ns.root(), path, flags).unwrap();
-    match open.poll(ns, None) {
-        Poll::Ready(result) => result.unwrap(),
-        Poll::Pending => panic!("unexpected pending open"),
-    }
+    super::fd::open(ns, ns.root(), path, flags).unwrap()
 }
-
 fn descriptor(ns: &Namespace, path: &[u8], flags: OpenFlags) -> Arc<Descriptor> {
     Arc::new(Descriptor::Vfs(open(ns, path, flags)))
 }
@@ -69,15 +59,11 @@ fn table_vfs(table: &FdTable, fd: usize) -> Arc<super::fd::OpenDescription> {
 }
 
 fn complete(tx: &mut Transaction) -> Result<Reply, isize> {
-    match tx.poll(None) {
-        Poll::Ready(result) => result,
-        Poll::Pending => panic!("unexpected pending IO"),
-    }
+    tx.execute()
 }
-
 fn read(fd: Arc<super::fd::OpenDescription>, count: usize, commit: bool) -> Vec<u8> {
-    let mut tx = Transaction::new(
-        fd,
+    let mut tx = Transaction::file(
+        &fd,
         Operation::Read {
             offset: 0,
             limit: count,
@@ -96,8 +82,8 @@ fn read(fd: Arc<super::fd::OpenDescription>, count: usize, commit: bool) -> Vec<
 }
 
 fn write(fd: Arc<super::fd::OpenDescription>, data: &[u8]) {
-    let mut tx = Transaction::new(
-        fd,
+    let mut tx = Transaction::file(
+        &fd,
         Operation::Write {
             offset: 0,
             append: false,
@@ -105,13 +91,7 @@ fn write(fd: Arc<super::fd::OpenDescription>, data: &[u8]) {
         data.len(),
     )
     .unwrap();
-    assert!(matches!(
-        tx.prepare(None, |buffer| {
-            buffer.copy_from_slice(data);
-            Ok(())
-        }),
-        Poll::Ready(Ok(()))
-    ));
+    tx.buffer_mut().copy_from_slice(data);
     assert!(matches!(complete(&mut tx), Ok(Reply::Io { count, .. }) if count == data.len()));
     tx.commit();
 }
@@ -185,7 +165,7 @@ fn location_dispatch_selects_the_mount_and_node_without_a_request_target() {
     let mut request = Request::new(Operation::Stat);
     let (_, counts) = crate::test_arch_stubs::allocations(|| {
         for (location, size) in [(&a, 3), (&b, 7), (&other, 9), (&a, 3)] {
-            let Poll::Ready(Ok(Reply::Stat(stat))) = location.poll(&mut request, None) else {
+            let Ok(Reply::Stat(stat)) = location.execute(&mut request) else {
                 panic!("stat completion");
             };
             assert_eq!(stat.node, location.node());
@@ -242,7 +222,7 @@ fn runtime_mount_keeps_old_locations_and_rejects_stale_publication() {
         Err(errno::ENOENT)
     ));
     assert!(resolve(&ns, ns.root(), b"/m/dynamic").is_ok());
-    let mut directory = Transaction::new(old_dir, Operation::Readdir { offset: 0 }, 512).unwrap();
+    let mut directory = Transaction::file(&old_dir, Operation::Readdir { offset: 0 }, 512).unwrap();
     assert!(
         matches!(complete(&mut directory), Ok(Reply::Entry(Some(entry))) if entry.name == b"old")
     );
@@ -294,10 +274,11 @@ fn concurrent_mounts_publish_once_and_preserve_bounded_capacity() {
 }
 
 #[test]
-fn resolver_retains_one_topology_snapshot_across_pending() {
+fn traversal_retains_one_topology_snapshot_across_concurrent_mount() {
     use core::sync::atomic::{AtomicBool, Ordering};
     struct Paused {
-        ready: AtomicBool,
+        pause: AtomicBool,
+        barrier: std::sync::Barrier,
         inner: Arc<dyn Backend>,
     }
     impl Backend for Paused {
@@ -307,20 +288,18 @@ fn resolver_retains_one_topology_snapshot_across_pending() {
         fn root(&self) -> Node {
             self.inner.root()
         }
-        fn poll(
-            &self,
-            target: Node,
-            request: &mut Request,
-            wake: Option<crate::sched::WaitToken>,
-        ) -> Poll<Result<Reply, isize>> {
-            if !self.ready.load(Ordering::Acquire) {
-                return Poll::Pending;
+
+        fn execute(&self, target: Node, request: &mut Request) -> Result<Reply, isize> {
+            if self.pause.swap(false, Ordering::AcqRel) {
+                self.barrier.wait();
+                self.barrier.wait();
             }
-            self.inner.poll(target, request, wake)
+            self.inner.execute(target, request)
         }
     }
     let backend = Arc::new(Paused {
-        ready: AtomicBool::new(false),
+        pause: AtomicBool::new(true),
+        barrier: std::sync::Barrier::new(2),
         inner: Arc::new(
             MountedRamfs::new(
                 vec![RamFile {
@@ -333,12 +312,15 @@ fn resolver_retains_one_topology_snapshot_across_pending() {
         ),
     });
     let ns = Namespace::new(backend.clone()).unwrap();
-    let mut lookup = Resolver::new(ns.root(), b"/gate/m/old", false).unwrap();
-    assert!(lookup.poll(&ns, None).is_pending());
-    backend.ready.store(true, Ordering::Release);
-    let target = resolve(&ns, ns.root(), b"/gate/m").unwrap();
-    assert!(ns.attach(target, root(Vec::new())).unwrap());
-    assert!(matches!(lookup.poll(&ns, None), Poll::Ready(Ok(_))));
+
+    std::thread::scope(|scope| {
+        let lookup = scope.spawn(|| resolve(&ns, ns.root(), b"/gate/m/old"));
+        backend.barrier.wait();
+        let target = resolve(&ns, ns.root(), b"/gate/m").unwrap();
+        assert!(ns.attach(target, root(Vec::new())).unwrap());
+        backend.barrier.wait();
+        assert!(lookup.join().unwrap().is_ok());
+    });
     assert!(matches!(
         resolve(&ns, ns.root(), b"/gate/m/old"),
         Err(errno::ENOENT)
@@ -348,17 +330,18 @@ fn resolver_retains_one_topology_snapshot_across_pending() {
 #[test]
 fn readonly_errors_and_ordinary_reads_preserve_archive_bytes() {
     let (ns, _, _) = fixture();
-    let mut op = Open::new(
+    let op = super::fd::open(
+        &ns,
         ns.root(),
         b"/hello",
         OpenFlags {
             write: true,
             ..flags()
         },
-    )
-    .unwrap();
-    assert!(matches!(op.poll(&ns, None), Poll::Ready(Err(errno::EROFS))));
-    let mut op = Open::new(
+    );
+    assert!(matches!(op, Err(errno::EROFS)));
+    let op = super::fd::open(
+        &ns,
         ns.root(),
         b"/missing",
         OpenFlags {
@@ -366,13 +349,12 @@ fn readonly_errors_and_ordinary_reads_preserve_archive_bytes() {
             write: true,
             ..flags()
         },
-    )
-    .unwrap();
-    assert!(matches!(op.poll(&ns, None), Poll::Ready(Err(errno::EROFS))));
+    );
+    assert!(matches!(op, Err(errno::EROFS)));
     let fd = open(&ns, b"/hello", flags());
     assert!(matches!(
-        Transaction::new(
-            fd.clone(),
+        Transaction::file(
+            &fd,
             Operation::Write {
                 offset: 0,
                 append: false
@@ -382,7 +364,7 @@ fn readonly_errors_and_ordinary_reads_preserve_archive_bytes() {
         Err(errno::EBADF)
     ));
     assert!(matches!(
-        Transaction::new(fd, Operation::Truncate { size: 0 }, 0),
+        Transaction::file(&fd, Operation::Truncate { size: 0 }, 0),
         Err(errno::EBADF)
     ));
     assert_eq!(read(open(&ns, b"/hello", flags()), 8, true), b"hello");
@@ -410,15 +392,15 @@ fn fork_tables_share_exact_offsets_but_separate_opens_do_not() {
         Ok(3)
     );
     let copied = child.clone();
-    let mut tx =
-        Transaction::new(table_vfs(&child, 3), Operation::Readdir { offset: 0 }, 0).unwrap();
+    let dir = table_vfs(&child, 3);
+    let mut tx = Transaction::file(&dir, Operation::Readdir { offset: 0 }, 0).unwrap();
     let Reply::Entry(Some(first)) = complete(&mut tx).unwrap() else {
         panic!("entry");
     };
     tx.commit();
     drop(tx);
-    let mut tx =
-        Transaction::new(table_vfs(&copied, 3), Operation::Readdir { offset: 0 }, 0).unwrap();
+    let dir = table_vfs(&copied, 3);
+    let mut tx = Transaction::file(&dir, Operation::Readdir { offset: 0 }, 0).unwrap();
     let Reply::Entry(Some(second)) = complete(&mut tx).unwrap() else {
         panic!("entry");
     };
@@ -467,12 +449,12 @@ fn unsuccessful_copy_rolls_back_file_and_directory_positions() {
     assert_eq!(read(fd.clone(), 2, false), b"he");
     assert_eq!(read(fd, 2, true), b"he");
     let fd = open(&ns, b"/m", flags());
-    let mut tx = Transaction::new(fd.clone(), Operation::Readdir { offset: 0 }, 0).unwrap();
+    let mut tx = Transaction::file(&fd, Operation::Readdir { offset: 0 }, 0).unwrap();
     let Reply::Entry(Some(first)) = complete(&mut tx).unwrap() else {
         panic!("entry");
     };
     drop(tx); // EFAULT/too-small output never calls commit.
-    let mut tx = Transaction::new(fd, Operation::Readdir { offset: 0 }, 0).unwrap();
+    let mut tx = Transaction::file(&fd, Operation::Readdir { offset: 0 }, 0).unwrap();
     let Reply::Entry(Some(retry)) = complete(&mut tx).unwrap() else {
         panic!("entry");
     };
@@ -523,8 +505,8 @@ fn create_truncate_append_seek_sync_stat_and_instance_isolation() {
         b"dynamic:b\n"
     );
     let fd = open(&ns, b"/m/new", writable);
-    let mut tx = Transaction::new(
-        fd.clone(),
+    let mut tx = Transaction::file(
+        &fd,
         Operation::Seek {
             current: 0,
             displacement: -2,
@@ -537,13 +519,13 @@ fn create_truncate_append_seek_sync_stat_and_instance_isolation() {
     tx.commit();
     drop(tx);
     assert_eq!(read(fd.clone(), 99, true), b"12");
-    let mut tx = Transaction::new(fd.clone(), Operation::Stat, 0).unwrap();
+    let mut tx = Transaction::file(&fd, Operation::Stat, 0).unwrap();
     assert!(matches!(
         complete(&mut tx),
         Ok(Reply::Stat(Stat { size: 8, .. }))
     ));
     drop(tx);
-    let mut tx = Transaction::new(fd, Operation::Sync, 0).unwrap();
+    let mut tx = Transaction::file(&fd, Operation::Sync, 0).unwrap();
     assert!(matches!(complete(&mut tx), Ok(Reply::Done)));
     drop(tx);
     drop(open(
@@ -561,7 +543,8 @@ fn create_truncate_append_seek_sync_stat_and_instance_isolation() {
 fn no_create_side_effect_for_invalid_directory_flags_or_overlong_canonical_path() {
     let (ns, a, _) = fixture();
     assert!(matches!(
-        Open::new(
+        super::fd::open(
+            &ns,
             ns.root(),
             b"/m/missing",
             OpenFlags {
@@ -583,7 +566,8 @@ fn no_create_side_effect_for_invalid_directory_flags_or_overlong_canonical_path(
     let a = Arc::new(TestFs::new("a"));
     ns.mount(&long, a.clone()).unwrap();
     let cwd = resolve(&ns, ns.root(), &long).unwrap();
-    let mut op = Open::new(
+    let op = super::fd::open(
+        &ns,
         cwd,
         b"xx",
         OpenFlags {
@@ -591,12 +575,8 @@ fn no_create_side_effect_for_invalid_directory_flags_or_overlong_canonical_path(
             write: true,
             ..flags()
         },
-    )
-    .unwrap();
-    assert!(matches!(
-        op.poll(&ns, None),
-        Poll::Ready(Err(errno::ENAMETOOLONG))
-    ));
+    );
+    assert!(matches!(op, Err(errno::ENAMETOOLONG)));
     assert_eq!(a.creates(), 0);
 }
 
@@ -610,11 +590,8 @@ fn bounded_names_reject_before_creation_and_remain_enumerable() {
     };
     let mut path = b"/m/".to_vec();
     path.resize(path.len() + NAME_MAX + 1, b'q');
-    let mut op = Open::new(ns.root(), &path, writable).unwrap();
-    assert!(matches!(
-        op.poll(&ns, None),
-        Poll::Ready(Err(errno::ENAMETOOLONG))
-    ));
+    let op = super::fd::open(&ns, ns.root(), &path, writable);
+    assert!(matches!(op, Err(errno::ENAMETOOLONG)));
     assert_eq!(a.creates(), 0);
     path.pop();
     let file = open(&ns, &path, writable);
@@ -624,8 +601,7 @@ fn bounded_names_reject_before_creation_and_remain_enumerable() {
     let directory = open(&ns, b"/m", flags());
     let mut found = false;
     for _ in 0..16 {
-        let mut tx =
-            Transaction::new(directory.clone(), Operation::Readdir { offset: 0 }, 0).unwrap();
+        let mut tx = Transaction::file(&directory, Operation::Readdir { offset: 0 }, 0).unwrap();
         let Reply::Entry(entry) = complete(&mut tx).unwrap() else {
             panic!("not a directory entry");
         };
@@ -663,12 +639,8 @@ fn ramfs_validates_components_and_preserves_nonzero_inode_identity() {
     let ns = Namespace::new(root(vec![])).unwrap();
     let file = resolve(&ns, ns.root(), b"/hello").unwrap();
     assert_eq!(file.node().id, 1);
-    let mut tx = Transaction::new(
-        open(&ns, b"/", flags()),
-        Operation::Readdir { offset: 0 },
-        0,
-    )
-    .unwrap();
+    let root_dir = open(&ns, b"/", flags());
+    let mut tx = Transaction::file(&root_dir, Operation::Readdir { offset: 0 }, 0).unwrap();
     let Reply::Entry(Some(entry)) = complete(&mut tx).unwrap() else {
         panic!("missing archive entry");
     };
@@ -677,71 +649,21 @@ fn ramfs_validates_components_and_preserves_nonzero_inode_identity() {
 }
 
 #[test]
-fn pending_transaction_retains_lease_and_zero_length_skips_backend() {
+fn shared_description_serializes_offset_across_host_threads() {
     let (ns, _, _) = fixture();
-    let fd = open(&ns, b"/m/pending", flags());
-    let control = open(
-        &ns,
-        b"/m/pending-control",
-        OpenFlags {
-            write: true,
-            ..flags()
-        },
-    );
-    let mut zero = Transaction::new(
-        fd.clone(),
-        Operation::Read {
-            offset: 0,
-            limit: 0,
-        },
-        0,
-    )
-    .unwrap();
-    assert!(matches!(
-        zero.poll(None),
-        Poll::Ready(Ok(Reply::Io { count: 0, .. }))
-    ));
-    drop(zero);
-    let cpu = crate::cpu::CpuId::from_index(0).unwrap();
-    let token =
-        crate::sched::WaitToken::for_profile_test(crate::sched::ThreadId::new(0, 1), cpu, 1);
-    let mut tx = Transaction::new(
-        fd.clone(),
-        Operation::Read {
-            offset: 0,
-            limit: 99,
-        },
-        99,
-    )
-    .unwrap();
-    assert!(tx.poll(Some(token)).is_pending());
-    let mut peer = Transaction::new(
-        fd,
-        Operation::Read {
-            offset: 0,
-            limit: 99,
-        },
-        99,
-    )
-    .unwrap();
-    assert!(matches!(peer.poll(None), Poll::Ready(Err(errno::EAGAIN))));
-    for _ in 0..4 {
-        assert!(tx.poll(Some(token)).is_pending());
-        assert_eq!(
-            read(open(&ns, b"/n/dynamic", flags()), 99, true),
-            b"dynamic:b\n"
-        );
-    }
-    write(control, b"1");
-    assert!(matches!(
-        tx.poll(Some(token)),
-        Poll::Ready(Ok(Reply::Io { count: 10, .. }))
-    ));
-    assert_eq!(&tx.buffer()[..10], b"pending:a\n");
-    tx.commit();
-    drop(tx);
+    let fd = open(&ns, b"/hello", flags());
+    let bytes = std::thread::scope(|scope| {
+        let first = scope.spawn(|| read(fd.clone(), 3, true));
+        let second = read(fd.clone(), 3, true);
+        let mut parts = [first.join().unwrap(), second];
+        parts.sort_by_key(|bytes| core::cmp::Reverse(bytes.len()));
+        parts.concat()
+    });
+    assert_eq!(bytes, b"hello");
+    let mut empty = read_transaction(&fd, 0);
+    assert!(matches!(empty.execute(), Ok(Reply::Io { count: 0, .. })));
+    assert!(empty.staging_identity().is_none());
 }
-
 #[test]
 fn fixed_fd_capacity_rejection_keeps_owned_description_for_unlocked_cleanup() {
     let (ns, _, _) = fixture();
@@ -775,12 +697,9 @@ fn final_reference_and_partial_open_failure_release_private_state_exactly_once()
     assert_eq!(a.counts(), (1, 0, 1));
     drop(alias);
     assert_eq!(a.counts(), (1, 1, 0));
-    let mut failed = Open::new(ns.root(), b"/m/open-error", flags()).unwrap();
-    assert!(matches!(
-        failed.poll(&ns, None),
-        Poll::Ready(Err(errno::EIO))
-    ));
-    drop(failed);
+    let failed = super::fd::open(&ns, ns.root(), b"/m/open-error", flags());
+    assert!(matches!(failed, Err(errno::EIO)));
+
     assert_eq!(a.counts(), (2, 2, 0));
     let errors = open(
         &ns,
@@ -790,8 +709,8 @@ fn final_reference_and_partial_open_failure_release_private_state_exactly_once()
             ..flags()
         },
     );
-    let mut tx = Transaction::new(
-        errors,
+    let mut tx = Transaction::file(
+        &errors,
         Operation::Read {
             offset: 0,
             limit: 1,
@@ -801,6 +720,7 @@ fn final_reference_and_partial_open_failure_release_private_state_exactly_once()
     .unwrap();
     assert!(matches!(complete(&mut tx), Err(errno::EIO)));
     drop(tx);
+    drop(errors);
     assert_eq!(a.counts(), (3, 3, 0));
 }
 
@@ -821,34 +741,7 @@ fn concurrent_distinct_append_descriptions_never_overwrite_or_split_records() {
         .map(|(owner, fd)| {
             std::thread::spawn(move || {
                 for _ in 0..64 {
-                    let mut tx = Transaction::new(
-                        fd.clone(),
-                        Operation::Write {
-                            offset: 0,
-                            append: false,
-                        },
-                        8,
-                    )
-                    .unwrap();
-                    assert!(matches!(
-                        tx.prepare(None, |buffer| {
-                            buffer.fill(owner as u8);
-                            Ok(())
-                        }),
-                        Poll::Ready(Ok(()))
-                    ));
-                    // Synchronous host calls have no scheduler token. Only this
-                    // test harness retries EAGAIN, yielding to the host OS.
-                    loop {
-                        match tx.poll(None) {
-                            Poll::Ready(Ok(Reply::Io { count: 8, .. })) => {
-                                tx.commit();
-                                break;
-                            }
-                            Poll::Ready(Err(errno::EAGAIN)) => std::thread::yield_now(),
-                            _ => panic!("unexpected concurrent append result"),
-                        }
-                    }
+                    write(fd.clone(), &[owner as u8; 8]);
                 }
             })
         })
@@ -875,105 +768,25 @@ fn concurrent_distinct_append_descriptions_never_overwrite_or_split_records() {
 }
 
 #[test]
-fn pending_create_open_truncate_and_write_resume_without_repeating_side_effects() {
-    let backend = Arc::new(TestFs::new("deferred"));
-    let mut ns = Namespace::new(root(vec![b"/m".to_vec()])).unwrap();
-    ns.mount(b"/m", backend.clone()).unwrap();
-    let cpu = crate::cpu::CpuId::from_index(0).unwrap();
-    let token =
-        crate::sched::WaitToken::for_profile_test(crate::sched::ThreadId::new(0, 1), cpu, 1);
-    let mut operation = Open::new(
-        ns.root(),
-        b"/m/deferred-new",
+fn deferred_operations_execute_once() {
+    let (ns, a, _) = fixture();
+    let fd = open(
+        &ns,
+        b"/m/deferred-record",
         OpenFlags {
-            read: true,
-            write: true,
             create: true,
             truncate: true,
-            ..OpenFlags::default()
+            write: true,
+            ..flags()
         },
-    )
-    .unwrap();
-    for _ in 0..3 {
-        assert!(operation.poll(&ns, Some(token)).is_pending());
-    }
-    let Poll::Ready(Ok(description)) = operation.poll(&ns, Some(token)) else {
-        panic!("open completion");
-    };
-    let mut input = *b"once";
-    let (_, counts) = crate::test_arch_stubs::allocations(|| {
-        let mut tx = Transaction::new(
-            description.clone(),
-            Operation::Write {
-                offset: 0,
-                append: false,
-            },
-            input.len(),
-        )
-        .unwrap();
-        assert!(matches!(
-            tx.prepare(Some(token), |buffer| {
-                buffer.copy_from_slice(&input);
-                Ok(())
-            }),
-            Poll::Ready(Ok(()))
-        ));
-        assert!(tx.poll(Some(token)).is_pending());
-        let mut zero = write_transaction(&description, 0);
-        assert!(matches!(
-            zero.prepare(None, |_| panic!("zero write copied")),
-            Poll::Ready(Ok(()))
-        ));
-        assert!(matches!(
-            zero.poll(None),
-            Poll::Ready(Ok(Reply::Io { count: 0, .. }))
-        ));
-        assert_eq!(zero.staging_identity(), None);
-        let peer_token =
-            crate::sched::WaitToken::for_profile_test(crate::sched::ThreadId::new(1, 1), cpu, 2);
-        let mut peer = write_transaction(&description, 4);
-        assert!(
-            peer.prepare(Some(peer_token), |_| panic!("busy write copied"))
-                .is_pending()
-        );
-        assert_eq!(peer.staging_identity(), None);
-        assert_eq!(
-            description.take_waiter_for_test(peer_token.thread().index()),
-            Some(peer_token)
-        );
-        input.fill(b'x');
-        assert!(matches!(
-            tx.prepare(Some(token), |_| panic!("input copied twice")),
-            Poll::Ready(Ok(()))
-        ));
-        assert!(matches!(
-            tx.poll(Some(token)),
-            Poll::Ready(Ok(Reply::Io { count: 4, next: 4 }))
-        ));
-        tx.commit();
-    });
-    assert_eq!(counts, (0, 0, 0));
-    assert_eq!(backend.deferred_counts(), ([1; 4], [1; 4]));
-    assert_eq!(backend.creates(), 1);
-    let mut seek = Transaction::new(
-        description.clone(),
-        Operation::Seek {
-            current: 0,
-            displacement: 0,
-            whence: 0,
-        },
-        0,
-    )
-    .unwrap();
-    complete(&mut seek).unwrap();
-    seek.commit();
-    drop(seek);
-    assert_eq!(read(description, 99, true), b"once");
+    );
+    write(fd, b"record");
+    assert_eq!(a.deferred_counts(), ([1; 4], [1; 4]));
 }
 
-fn read_transaction(fd: &Arc<super::fd::OpenDescription>, length: usize) -> Transaction {
-    Transaction::new(
-        fd.clone(),
+fn read_transaction(fd: &Arc<super::fd::OpenDescription>, length: usize) -> Transaction<'_> {
+    Transaction::file(
+        &fd,
         Operation::Read {
             offset: 0,
             limit: length,
@@ -983,9 +796,9 @@ fn read_transaction(fd: &Arc<super::fd::OpenDescription>, length: usize) -> Tran
     .unwrap()
 }
 
-fn write_transaction(fd: &Arc<super::fd::OpenDescription>, length: usize) -> Transaction {
-    Transaction::new(
-        fd.clone(),
+fn write_transaction(fd: &Arc<super::fd::OpenDescription>, length: usize) -> Transaction<'_> {
+    Transaction::file(
+        &fd,
         Operation::Write {
             offset: 0,
             append: false,
@@ -1022,13 +835,7 @@ fn first_and_repeated_small_io_reuse_request_without_any_heap_operations() {
         let mut identity = None;
         for length in [1, 64, IO_CAPACITY, 7, IO_CAPACITY] {
             let mut write = write_transaction(&fd, length);
-            assert!(matches!(
-                write.prepare(None, |bytes| {
-                    bytes.fill(0x5a);
-                    Ok(())
-                }),
-                Poll::Ready(Ok(()))
-            ));
+            write.buffer_mut().fill(0x5a);
             let current = write.staging_identity().unwrap();
             assert!(current.2 >= IO_CAPACITY);
             assert_eq!(*identity.get_or_insert(current), current);
@@ -1057,17 +864,11 @@ fn first_and_repeated_small_io_reuse_request_without_any_heap_operations() {
             assert!(matches!(complete(&mut tx), Err(errno::EIO)));
             drop(tx);
             let mut tx = write_transaction(&errors, 1);
-            assert!(matches!(
-                tx.prepare(None, |bytes| {
-                    bytes[0] = 1;
-                    Ok(())
-                }),
-                Poll::Ready(Ok(()))
-            ));
+            tx.buffer_mut()[0] = 1;
             assert!(matches!(complete(&mut tx), Err(errno::EIO)));
             assert!(matches!(
-                Transaction::new(
-                    archive.clone(),
+                Transaction::file(
+                    &archive,
                     Operation::Write {
                         offset: 0,
                         append: false
@@ -1095,13 +896,7 @@ fn write_fault_submits_nothing_and_short_reads_do_not_expose_old_staging() {
     );
     let (_, counts) = crate::test_arch_stubs::allocations(|| {
         let mut tx = write_transaction(&fd, IO_CAPACITY);
-        assert!(matches!(
-            tx.prepare(None, |bytes| {
-                bytes.fill(0xa5);
-                Err(errno::EFAULT)
-            }),
-            Poll::Ready(Err(errno::EFAULT))
-        ));
+        tx.buffer_mut().fill(0xa5);
         drop(tx); // Failed syscall never submits a backend operation.
         let mut tx = read_transaction(&fd, IO_CAPACITY);
         assert!(matches!(
@@ -1113,13 +908,7 @@ fn write_fault_submits_nothing_and_short_reads_do_not_expose_old_staging() {
         assert!(tx.buffer().iter().all(|b| *b == 0xa5));
         drop(tx);
         let mut tx = write_transaction(&fd, 3);
-        assert!(matches!(
-            tx.prepare(None, |bytes| {
-                bytes.copy_from_slice(b"abc");
-                Ok(())
-            }),
-            Poll::Ready(Ok(()))
-        ));
+        tx.buffer_mut().copy_from_slice(b"abc");
         assert!(matches!(
             complete(&mut tx),
             Ok(Reply::Io { count: 3, next: 3 })
@@ -1177,13 +966,7 @@ fn large_io_grows_once_then_reuses_both_staging_and_backing_capacity() {
     let length = IO_CAPACITY * 2 + 1;
     let (grown, counts) = crate::test_arch_stubs::allocations(|| {
         let mut tx = write_transaction(&fd, length);
-        assert!(matches!(
-            tx.prepare(None, |bytes| {
-                bytes.fill(0x37);
-                Ok(())
-            }),
-            Poll::Ready(Ok(()))
-        ));
+        tx.buffer_mut().fill(0x37);
         assert!(matches!(complete(&mut tx), Ok(Reply::Io { count, .. }) if count == length));
         tx.staging_identity().unwrap()
     });
@@ -1198,23 +981,22 @@ fn large_io_grows_once_then_reuses_both_staging_and_backing_capacity() {
             assert!(tx.buffer().iter().all(|b| *b == 0x37));
             drop(tx);
             let mut tx = write_transaction(&fd, size);
-            assert!(matches!(
-                tx.prepare(None, |bytes| {
-                    bytes.fill(0x37);
-                    Ok(())
-                }),
-                Poll::Ready(Ok(()))
-            ));
+            tx.buffer_mut().fill(0x37);
             complete(&mut tx).unwrap();
             assert_eq!(tx.staging_identity(), Some(grown));
         }
         // Deterministic capacity overflow must return the acquired lease on drop.
-        let mut tx = read_transaction(&fd, usize::MAX);
         assert!(matches!(
-            tx.prepare(None, |_| unreachable!()),
-            Poll::Ready(Err(errno::ENOMEM))
+            Transaction::file(
+                &fd,
+                Operation::Read {
+                    offset: 0,
+                    limit: usize::MAX
+                },
+                usize::MAX
+            ),
+            Err(errno::ENOMEM)
         ));
-        drop(tx);
         let mut tx = read_transaction(&fd, 1);
         complete(&mut tx).unwrap();
         assert_eq!(tx.staging_identity(), Some(grown));
@@ -1225,15 +1007,14 @@ fn large_io_grows_once_then_reuses_both_staging_and_backing_capacity() {
 #[test]
 fn allocation_failure_on_open_closes_once_and_growth_failure_returns_the_lease() {
     let (ns, backend, _) = fixture();
-    let mut opening = Open::new(ns.root(), b"/m/dynamic", flags()).unwrap();
+
     crate::test_arch_stubs::failing_allocation(IO_CAPACITY, || {
         assert!(matches!(
-            opening.poll(&ns, None),
-            Poll::Ready(Err(errno::ENOMEM))
+            super::fd::open(&ns, ns.root(), b"/m/dynamic", flags()),
+            Err(errno::ENOMEM)
         ));
     });
-    assert_eq!(backend.counts(), (1, 0, 1));
-    drop(opening);
+
     assert_eq!(backend.counts(), (1, 1, 0));
     let fd = open(&ns, b"/m/dynamic", flags());
     let mut tx = read_transaction(&fd, 1);
@@ -1242,12 +1023,17 @@ fn allocation_failure_on_open_closes_once_and_growth_failure_returns_the_lease()
     drop(tx);
     let (_, counts) = crate::test_arch_stubs::allocations(|| {
         crate::test_arch_stubs::failing_allocation(IO_CAPACITY + 1, || {
-            let mut tx = read_transaction(&fd, IO_CAPACITY + 1);
             assert!(matches!(
-                tx.prepare(None, |_| unreachable!()),
-                Poll::Ready(Err(errno::ENOMEM))
+                Transaction::file(
+                    &fd,
+                    Operation::Read {
+                        offset: 0,
+                        limit: IO_CAPACITY + 1
+                    },
+                    IO_CAPACITY + 1
+                ),
+                Err(errno::ENOMEM)
             ));
-            assert_eq!(tx.staging_identity(), identity);
         });
         let mut tx = read_transaction(&fd, 1);
         assert!(matches!(
@@ -1260,155 +1046,4 @@ fn allocation_failure_on_open_closes_once_and_growth_failure_returns_the_lease()
     assert_eq!(counts, (0, 1, 0));
     drop(fd);
     assert_eq!(backend.counts(), (2, 2, 0));
-}
-
-#[test]
-fn pending_busy_zero_and_abandoned_io_reuse_the_same_exclusive_request() {
-    let (ns, a, _) = fixture();
-    let control = open(
-        &ns,
-        b"/m/pending-control",
-        OpenFlags {
-            write: true,
-            ..flags()
-        },
-    );
-    let mut parent = crate::console::stdio().unwrap();
-    parent
-        .install(&mut Some(descriptor(&ns, b"/m/pending", flags())))
-        .unwrap();
-    let mut child = parent.clone();
-    let fd = table_vfs(&parent, 3);
-    let cpu = crate::cpu::CpuId::from_index(0).unwrap();
-    let token =
-        crate::sched::WaitToken::for_profile_test(crate::sched::ThreadId::new(0, 1), cpu, 1);
-    let peer_token =
-        crate::sched::WaitToken::for_profile_test(crate::sched::ThreadId::new(1, 1), cpu, 2);
-    let (_, counts) = crate::test_arch_stubs::allocations(|| {
-        let mut tx = read_transaction(&fd, 5);
-        assert!(tx.poll(Some(token)).is_pending());
-        let identity = tx.staging_identity();
-        let mut peer = read_transaction(&table_vfs(&child, 3), 5);
-        assert!(
-            peer.prepare(Some(peer_token), |_| panic!("busy request touched"))
-                .is_pending()
-        );
-        assert_eq!(peer.staging_identity(), None);
-        assert_eq!(
-            fd.take_waiter_for_test(peer_token.thread().index()),
-            Some(peer_token)
-        );
-        assert!(matches!(peer.poll(None), Poll::Ready(Err(errno::EAGAIN))));
-        let mut zero = read_transaction(&fd, 0);
-        assert!(matches!(
-            zero.prepare(None, |_| panic!("zero copied")),
-            Poll::Ready(Ok(()))
-        ));
-        assert!(matches!(
-            zero.poll(None),
-            Poll::Ready(Ok(Reply::Io { count: 0, .. }))
-        ));
-        assert_eq!(zero.staging_identity(), None);
-        write(control.clone(), b"1");
-        assert!(matches!(
-            tx.poll(Some(token)),
-            Poll::Ready(Ok(Reply::Io { count: 5, next: 5 }))
-        ));
-        assert_eq!(tx.buffer(), b"pendi");
-        tx.commit();
-        drop(tx);
-        assert!(matches!(
-            peer.poll(Some(peer_token)),
-            Poll::Ready(Ok(Reply::Io { count: 5, next: 10 }))
-        ));
-        assert_eq!(peer.staging_identity(), identity);
-        assert_eq!(peer.buffer(), b"ng:a\n");
-        drop(peer); // No commit: retain offset 5 after failed read usercopy.
-        write(control.clone(), b"0");
-        let mut abandoned = read_transaction(&fd, 5);
-        assert!(abandoned.poll(Some(token)).is_pending());
-        drop(abandoned);
-        let mut retry = read_transaction(&fd, 5);
-        assert!(retry.poll(Some(token)).is_pending()); // Fresh operation, not stale marker.
-        write(control.clone(), b"1");
-        assert!(matches!(
-            retry.poll(Some(token)),
-            Poll::Ready(Ok(Reply::Io { count: 5, next: 10 }))
-        ));
-        assert_eq!(retry.buffer(), b"ng:a\n");
-        assert_eq!(retry.staging_identity(), identity);
-    });
-    assert_eq!(counts, (0, 0, 0));
-    drop(control);
-    drop(parent.take(3).unwrap());
-    drop(child.take(3).unwrap());
-    assert_eq!(a.counts(), (2, 1, 1));
-    drop(fd);
-    assert_eq!(a.counts(), (2, 2, 0));
-}
-
-#[test]
-fn pending_gate_validates_controls_and_cleans_up_replaced_waits() {
-    let (ns, _, _) = fixture();
-    let control = open(
-        &ns,
-        b"/m/pending-control",
-        OpenFlags {
-            write: true,
-            ..flags()
-        },
-    );
-    let fd = open(&ns, b"/m/pending", flags());
-    let cpu = crate::cpu::CpuId::from_index(0).unwrap();
-    let thread = crate::sched::ThreadId::new(0, 1);
-    let token = crate::sched::WaitToken::for_profile_test(thread, cpu, 1);
-    let replacement = crate::sched::WaitToken::for_profile_test(thread, cpu, 2);
-    let mut tx = read_transaction(&fd, 5);
-    assert!(tx.poll(Some(token)).is_pending());
-    assert!(tx.poll(Some(replacement)).is_pending());
-    let mut hold = Transaction::new(
-        control.clone(),
-        Operation::Write {
-            offset: 0,
-            append: false,
-        },
-        1,
-    )
-    .unwrap();
-    assert!(matches!(
-        hold.prepare(None, |buffer| {
-            buffer.copy_from_slice(b"0");
-            Ok(())
-        }),
-        Poll::Ready(Ok(()))
-    ));
-    assert!(matches!(complete(&mut hold), Err(errno::EBUSY)));
-    drop(hold);
-    let mut invalid = Transaction::new(
-        control.clone(),
-        Operation::Write {
-            offset: 0,
-            append: false,
-        },
-        1,
-    )
-    .unwrap();
-    assert!(matches!(
-        invalid.prepare(None, |buffer| {
-            buffer.copy_from_slice(b"x");
-            Ok(())
-        }),
-        Poll::Ready(Ok(()))
-    ));
-    assert!(matches!(complete(&mut invalid), Err(errno::EINVAL)));
-    drop(invalid);
-    assert!(tx.poll(Some(replacement)).is_pending());
-    drop(tx);
-    // Abandonment must detach the latest exact token, not only the first one.
-    write(control.clone(), b"0");
-    // Release before submission must not require an artificial timer wake.
-    write(control.clone(), b"1");
-    assert_eq!(read(fd.clone(), 5, true), b"pendi");
-    write(control.clone(), b"1");
-    assert_eq!(read(fd, 5, true), b"ng:a\n");
 }

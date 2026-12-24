@@ -1,81 +1,26 @@
-//! Logical physical-disk reservation shared by independent partition volumes.
-
+//! One physical owner shared by all partition adapters.
 use crate::block::BlockDevice;
-use crate::{
-    config::KERNEL_THREAD_CAPACITY,
-    errno::{self, Errno},
-    sched::{self, WaitCause, WaitToken},
-    sync::SpinLock,
-};
+use crate::fs::slot::Slot;
 use alloc::boxed::Box;
-use core::task::Poll;
 
-struct State {
-    device: Option<Box<dyn BlockDevice>>,
-    waiters: [Option<WaitToken>; KERNEL_THREAD_CAPACITY],
-}
-
-/// Transfer-only physical owner; no lock is retained over device operations.
+/// Device geometry remains available while a partition owns the driver.
 pub(crate) struct SharedDisk {
-    state: SpinLock<State>,
+    device: Slot<Box<dyn BlockDevice>>,
     capacity: u64,
     readonly: bool,
 }
 
-/// Detached exact notifications, completed only after all owners are published.
-pub(crate) struct DiskWaiters([Option<WaitToken>; KERNEL_THREAD_CAPACITY]);
-
-impl DiskWaiters {
-    /// Notify claimed waiters outside owner locks, without allocation or I/O.
-    /// # Returns
-    /// Nothing; stale or already-completed exact tokens are harmless.
-    pub(crate) fn wake(self) {
-        for token in self.0.into_iter().flatten() {
-            let _ = sched::complete_wait(token, WaitCause::Notified);
-        }
-    }
-}
-
 impl SharedDisk {
-    /// Remove only an abandoned exact physical-disk registration.
+    /// Publish a device without performing I/O.
     /// # Arguments
-    /// * `token` - Registration owned by the cancelled mount continuation.
+    /// * `device` - Exclusive boot driver.
     /// # Returns
-    /// Nothing; a replaced or already claimed token is left untouched. Bounded
-    /// task-context lock work only, without I/O, allocation or notification.
-    pub(in crate::fs) fn cancel_wait(&self, token: WaitToken) {
-        let mut state = self.state.lock();
-        let waiter = &mut state.waiters[token.thread().index()];
-        if *waiter == Some(token) {
-            *waiter = None;
-        }
-    }
-    /// Detach a test wait without invoking the uninitialized host scheduler.
-    /// # Arguments
-    /// * `index` - Bounded thread slot whose exact registration is inspected.
-    /// # Returns
-    /// Registered token or none, without allocation, I/O or blocking.
-    /// # Panics
-    /// Panics if `index` exceeds kernel thread capacity.
-    #[cfg(test)]
-    pub(in crate::fs) fn take_waiter(&self, index: usize) -> Option<WaitToken> {
-        self.state.lock().waiters[index].take()
-    }
-
-    /// Cache stable device properties and stage its exclusive owner.
-    /// Ordinary-task only; no allocation, I/O, or IRQ changes.
-    /// # Arguments
-    /// * `device` - Physical driver owner, never concurrently accessible.
-    /// # Returns
-    /// Available reservation with bounded inline waiter storage.
+    /// Idle owner; no allocation or blocking.
     pub(crate) fn new(device: Box<dyn BlockDevice>) -> Self {
         Self {
             capacity: device.capacity_sectors(),
             readonly: device.is_read_only(),
-            state: SpinLock::new(State {
-                device: Some(device),
-                waiters: [None; KERNEL_THREAD_CAPACITY],
-            }),
+            device: Slot::new(device),
         }
     }
 
@@ -93,43 +38,18 @@ impl SharedDisk {
         self.readonly
     }
 
-    /// Attempt ownership before any filesystem operation, never sleeping.
-    /// # Arguments
-    /// * `wake` - Exact prepared wait to register atomically on contention.
-    /// # Returns
-    /// Exclusive device, or `Pending` with a registered token. The short lock
-    /// only transfers ownership; no allocation, destruction, or I/O occurs.
-    /// # Errors
-    /// `EAGAIN` if busy and `wake` is absent (exclusive bootstrap callers).
-    pub(crate) fn acquire(
-        &self,
-        wake: Option<WaitToken>,
-    ) -> Poll<Result<Box<dyn BlockDevice>, Errno>> {
-        let mut state = self.state.lock();
-        if let Some(device) = state.device.take() {
-            return Poll::Ready(Ok(device));
-        }
-        let Some(token) = wake else {
-            return Poll::Ready(Err(errno::EAGAIN));
-        };
-        state.waiters[token.thread().index()] = Some(token);
-        Poll::Pending
+    /// Borrow the physical owner, sleeping until available. Pair with restore.
+    pub(in crate::fs) fn acquire(&self) -> Box<dyn BlockDevice> {
+        self.device.take()
     }
 
-    /// Restore physical ownership without notifying yet; no I/O or allocation.
-    /// # Arguments
-    /// * `device` - Exact owner previously acquired from this reservation.
-    /// # Returns
-    /// Claimed waiters; publish volume availability before calling `wake`.
-    /// # Panics
-    /// Panics if an owner is already present, violating exclusive transfer.
-    pub(crate) fn restore(&self, device: Box<dyn BlockDevice>) -> DiskWaiters {
-        let mut state = self.state.lock();
-        assert!(state.device.is_none());
-        state.device = Some(device);
-        DiskWaiters(core::mem::replace(
-            &mut state.waiters,
-            [None; KERNEL_THREAD_CAPACITY],
-        ))
+    #[cfg(test)]
+    pub(in crate::fs) fn wait_for_contention(&self) {
+        self.device.wait_for_contention();
+    }
+
+    /// Return the driver before any subsequent volume acquisition.
+    pub(in crate::fs) fn restore(&self, device: Box<dyn BlockDevice>) {
+        self.device.put(device);
     }
 }

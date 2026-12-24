@@ -1,5 +1,5 @@
-//! Task IRQ windows: ordinary syscalls can be preempted; pending VFS
-//! registration and VM publication still require explicit exclusion.
+//! Task IRQ windows: ordinary syscalls can be preempted; usercopy
+//! and VM publication still require explicit exclusion.
 
 use super::preempt::PreemptGuard;
 
@@ -29,8 +29,7 @@ impl Drop for SyscallWindow {
 }
 
 /// Admit IRQ progress inside an explicitly non-preemptible transaction.
-/// Never retain this guard over a scheduler blocking handoff or commit. Backend
-/// submissions must return `Pending`, not sleep inside this window.
+/// Never call a blocking backend or cross a scheduler handoff under this guard.
 pub(crate) struct TaskWindow {
     _irq: SyscallWindow,
     _preempt: PreemptGuard,

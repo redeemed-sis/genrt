@@ -2,16 +2,14 @@
 
 use super::{
     fat::{Fat, SharedDisk},
-    vfs::{Location, Namespace, Resolver},
+    vfs::Namespace,
 };
 use crate::{
-    block::{self, Mbr, PartitionEntry},
+    block::{self, Mbr},
     errno::{self, Errno},
-    sched::WaitToken,
     sync::{OncePublication, SpinLock},
 };
-use alloc::{boxed::Box, sync::Arc, vec::Vec};
-use core::task::Poll;
+use alloc::{boxed::Box, sync::Arc};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Source {
@@ -96,164 +94,55 @@ pub(super) fn register(count: usize) -> Result<(), Errno> {
     DISKS.publish(registry).map_err(|_| errno::EBUSY)
 }
 
-/// Owned runtime mount state, retained by the process over exact disk/path waits.
-/// No borrowed userspace memory or live exception context is retained.
-pub(super) struct MountCall {
-    // Field drop order is deliberate: unpublished filesystem/cache destruction
-    // must finish before another caller can reserve this source.
-    resolver: Option<Resolver>,
-    filesystem: Option<Arc<Fat>>,
-    reservation: Reservation,
-    entry: Option<PartitionEntry>,
-    target: Vec<u8>,
-    readonly: bool,
-    waiting: Option<WaitToken>,
+/// Reserve a partition, construct its filesystem once and publish it atomically.
+pub(super) fn mount(
+    namespace: &Namespace,
+    source: &[u8],
+    target: &[u8],
+    fstype: &[u8],
+    flags: usize,
+    data: usize,
+) -> Result<(), Errno> {
+    let registry = DISKS.get().ok_or(errno::ENOENT)?;
+    mount_with(namespace, registry, source, target, fstype, flags, data)
 }
 
-impl MountCall {
-    /// Validate copied mount arguments and exclusively reserve the source.
-    /// Allocates in task context, without I/O or holding namespace/disk locks.
-    /// # Arguments
-    /// * `source` - Logical `/dev/diskNpM` selector, not a VFS path.
-    /// * `target` - Absolute existing-directory path, resolved during polling.
-    /// * `fstype` - `vfat` or `fat32` only.
-    /// * `flags` - Zero or one (`MS_RDONLY`).
-    /// * `data` - Must be zero; no option payload is supported.
-    /// # Returns
-    /// Owned continuation with source reserved before any FAT cache exists.
-    /// # Errors
-    /// `EINVAL` for arguments/selectors, `ENOTSUP` for filesystem type,
-    /// `ENOENT` for an absent registry/disk, `EBUSY` for a claimed source,
-    /// and resolver path-validation errors.
-    pub(super) fn new(
-        source: &[u8],
-        target: &[u8],
-        fstype: &[u8],
-        flags: usize,
-        data: usize,
-    ) -> Result<Self, Errno> {
-        Self::with_registry(
-            DISKS.get().ok_or(errno::ENOENT)?.clone(),
-            source,
-            target,
-            fstype,
-            flags,
-            data,
-        )
+fn mount_with(
+    namespace: &Namespace,
+    registry: &Arc<Registry>,
+    source: &[u8],
+    target: &[u8],
+    fstype: &[u8],
+    flags: usize,
+    data: usize,
+) -> Result<(), Errno> {
+    if flags > 1 || data != 0 || !target.starts_with(b"/") || target.contains(&0) {
+        return Err(errno::EINVAL);
+    }
+    if target.len() > crate::config::GENRT_PATH_MAX {
+        return Err(errno::ENAMETOOLONG);
+    }
+    if !matches!(fstype, b"vfat" | b"fat32") {
+        return Err(errno::ENOTSUP);
     }
 
-    fn with_registry(
-        registry: Arc<Registry>,
-        source: &[u8],
-        target: &[u8],
-        fstype: &[u8],
-        flags: usize,
-        data: usize,
-    ) -> Result<Self, Errno> {
-        if flags > 1 || data != 0 || !target.starts_with(b"/") || target.contains(&0) {
-            return Err(errno::EINVAL);
-        }
-        if target.len() > crate::config::GENRT_PATH_MAX {
-            return Err(errno::ENAMETOOLONG);
-        }
-        if !matches!(fstype, b"vfat" | b"fat32") {
-            return Err(errno::ENOTSUP);
-        }
-        let reservation = registry.reserve(parse_source(source)?)?;
-        Ok(Self {
-            resolver: None,
-            filesystem: None,
-            reservation,
-            entry: None,
-            target: target.to_vec(),
-            readonly: flags == 1,
-            waiting: None,
-        })
+    let mut reservation = registry.reserve(parse_source(source)?)?;
+    let disk = reservation.disk();
+    let mut device = disk.acquire();
+    let table = Mbr::read(&mut *device).map_err(super::fat::block_errno);
+    disk.restore(device);
+    let entry = table?.entries()[reservation.source.slot].ok_or(errno::ENOENT)?;
+    if !matches!(entry.partition_type, 0x0b | 0x0c) {
+        return Err(errno::ENOTSUP);
     }
-
-    /// Advance disk admission, filesystem construction, target lookup and commit.
-    /// All I/O, traversal, allocation and callbacks run in ordinary task context
-    /// outside locks. Physical ownership is returned before target traversal.
-    /// # Arguments
-    /// * `namespace` - Global namespace to attach to; root cannot be replaced.
-    /// * `wake` - Exact prepared token for physical contention or backend lookup.
-    /// # Returns
-    /// Success only after atomic publication, or `Pending` with owned progress.
-    /// Never returns `Pending` after commit. A stale topology re-resolves the
-    /// target from root while retaining the original resident FAT instance.
-    /// # Errors
-    /// MBR/partition, filesystem, resolver and mount conflict/capacity errors.
-    /// `EAGAIN` on physical contention only if `wake` is absent. Drop completed
-    /// or failed calls in task context to release reservations and staging.
-    pub(super) fn poll(
-        &mut self,
-        namespace: &Namespace,
-        wake: Option<WaitToken>,
-    ) -> Poll<Result<(), Errno>> {
-        if let Some(token) = self.waiting.take() {
-            self.reservation.disk().cancel_wait(token);
-        }
-        let result = self.advance(namespace, wake);
-        if result.is_pending() {
-            self.waiting = wake;
-        }
-        result
-    }
-
-    fn advance(
-        &mut self,
-        namespace: &Namespace,
-        wake: Option<WaitToken>,
-    ) -> Poll<Result<(), Errno>> {
-        if self.entry.is_none() {
-            let disk = self.reservation.disk();
-            let mut device = match disk.acquire(wake) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(result) => result?,
-            };
-            let table = Mbr::read(&mut *device).map_err(super::fat::block_errno);
-            disk.restore(device).wake();
-            let entry = table?.entries()[self.reservation.source.slot].ok_or(errno::ENOENT)?;
-            if !matches!(entry.partition_type, 0x0b | 0x0c) {
-                return Poll::Ready(Err(errno::ENOTSUP));
-            }
-            self.entry = Some(entry);
-        }
-        if self.filesystem.is_none() {
-            let filesystem = match Fat::poll_from_partition(
-                self.reservation.disk().clone(),
-                self.entry.unwrap(),
-                self.readonly,
-                wake,
-            ) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(result) => result?,
-            };
-            self.filesystem = Some(Arc::new(filesystem));
-        }
-        loop {
-            if self.resolver.is_none() {
-                self.resolver = Some(Resolver::new(namespace.root(), &self.target, false)?);
-            }
-            let location: Location = match self.resolver.as_mut().unwrap().poll(namespace, wake) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(result) => result?,
-            };
-            if namespace.attach(location, self.filesystem.as_ref().unwrap().clone())? {
-                // Infallible transition: source was already reserved, and the
-                // namespace now pins the filesystem. No waits follow commit.
-                self.reservation.mounted = true;
-                return Poll::Ready(Ok(()));
-            }
-            self.resolver = None;
-        }
-    }
-}
-
-impl Drop for MountCall {
-    fn drop(&mut self) {
-        if let Some(token) = self.waiting.take() {
-            self.reservation.disk().cancel_wait(token);
+    let filesystem = Arc::new(Fat::from_partition(disk.clone(), entry, flags == 1)?);
+    // Traversal may itself need the same disk. Only retry a stale target;
+    // the source reservation and initialized volume survive that race.
+    loop {
+        let location = namespace.resolve(namespace.root(), target, Default::default())?;
+        if namespace.attach(location, filesystem.clone())? {
+            reservation.mounted = true;
+            return Ok(());
         }
     }
 }
@@ -291,11 +180,12 @@ fn parse_source(source: &[u8]) -> Result<Source, Errno> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fs::vfs::Location;
     use crate::{
         block::{BlockDevice, BlockError},
         fs::{backend::*, ramfs::MountedRamfs},
     };
-    use alloc::vec;
+    use alloc::{vec, vec::Vec};
     use core::sync::atomic::{AtomicUsize, Ordering};
     use fatfs::Write;
     use std::sync::Mutex;
@@ -391,21 +281,17 @@ mod tests {
     }
 
     fn call(
+        ns: &Namespace,
         registry: &Arc<Registry>,
         source: &[u8],
         target: &[u8],
         flags: usize,
-    ) -> Result<MountCall, Errno> {
-        MountCall::with_registry(registry.clone(), source, target, b"vfat", flags, 0)
+    ) -> Result<(), Errno> {
+        mount_with(ns, registry, source, target, b"vfat", flags, 0)
     }
-
     fn resolve(ns: &Namespace, path: &[u8]) -> Result<Location, Errno> {
-        match Resolver::new(ns.root(), path, false)?.poll(ns, None) {
-            Poll::Ready(result) => result,
-            Poll::Pending => panic!("unexpected pending lookup"),
-        }
+        ns.resolve(ns.root(), path, Default::default())
     }
-
     fn read(ns: &Namespace, path: &[u8]) -> Vec<u8> {
         let location = resolve(ns, path).unwrap();
         let mut request = Request::new(Operation::Read {
@@ -413,7 +299,7 @@ mod tests {
             limit: 64,
         });
         request.buffer = vec![0; 64];
-        let Poll::Ready(Ok(Reply::Io { count, .. })) = location.poll(&mut request, None) else {
+        let Ok(Reply::Io { count, .. }) = location.execute(&mut request) else {
             panic!("read")
         };
         request.buffer.truncate(count);
@@ -437,48 +323,34 @@ mod tests {
             b"/dev/diskp1",
         ] {
             assert!(matches!(
-                call(&registry, source, b"/mnt/disk", 0),
+                call(&ns, &registry, source, b"/mnt/disk", 0),
                 Err(errno::EINVAL)
             ));
         }
         assert!(matches!(
-            call(&registry, b"/dev/disk1p1", b"/mnt/disk", 0),
+            call(&ns, &registry, b"/dev/disk1p1", b"/mnt/disk", 0),
             Err(errno::ENOENT)
         ));
         assert!(matches!(
-            call(&registry, b"/dev/disk0p1", b"relative", 0),
+            call(&ns, &registry, b"/dev/disk0p1", b"relative", 0),
             Err(errno::EINVAL)
         ));
         assert!(matches!(
-            call(&registry, b"/dev/disk0p1", b"/mnt/disk", 2),
+            call(&ns, &registry, b"/dev/disk0p1", b"/mnt/disk", 2),
             Err(errno::EINVAL)
         ));
         assert!(matches!(
-            MountCall::with_registry(
-                registry.clone(),
-                b"/dev/disk0p1",
-                b"/mnt/disk",
-                b"ext4",
-                0,
-                0
-            ),
+            mount_with(&ns, &registry, b"/dev/disk0p1", b"/mnt/disk", b"ext4", 0, 0),
             Err(errno::ENOTSUP)
         ));
         assert!(matches!(
-            MountCall::with_registry(
-                registry.clone(),
-                b"/dev/disk0p1",
-                b"/mnt/disk",
-                b"vfat",
-                0,
-                1
-            ),
+            mount_with(&ns, &registry, b"/dev/disk0p1", b"/mnt/disk", b"vfat", 0, 1),
             Err(errno::EINVAL)
         ));
         let barrier = std::sync::Barrier::new(2);
         std::thread::scope(|scope| {
             let reserve = || {
-                let result = call(&registry, b"/dev/disk0p1", b"/mnt/disk", 0);
+                let result = registry.reserve(Source { disk: 0, slot: 0 });
                 barrier.wait();
                 result
             };
@@ -489,13 +361,9 @@ mod tests {
             assert_eq!(usize::from(first.is_ok()) + usize::from(second.is_ok()), 1);
         });
         assert_eq!(reads.load(Ordering::Relaxed), 0);
-        let mut failed = call(&registry, b"/dev/disk0p1", b"/mnt/disk", 0).unwrap();
-        assert!(matches!(
-            failed.poll(&ns, None),
-            Poll::Ready(Err(errno::EIO))
-        ));
-        drop(failed);
-        assert!(call(&registry, b"/dev/disk0p1", b"/mnt/disk", 0).is_ok());
+        let failed = call(&ns, &registry, b"/dev/disk0p1", b"/mnt/disk", 0);
+        assert!(matches!(failed, Err(errno::EIO)));
+        assert!(registry.reserve(Source { disk: 0, slot: 0 }).is_ok());
         assert_eq!(ns.mount_count(), 0);
     }
 
@@ -503,123 +371,58 @@ mod tests {
     fn runtime_mount_selects_original_slots_and_rolls_back_conflicts_and_failures() {
         let (registry, _) = registry(image());
         let ns = namespace();
-        let mut empty = call(&registry, b"/dev/disk0p1", b"/mnt/disk", 0).unwrap();
-        assert!(matches!(
-            empty.poll(&ns, None),
-            Poll::Ready(Err(errno::ENOENT))
-        ));
-        drop(empty);
-        let mut failed = call(&registry, b"/dev/disk0p2", b"/missing", 0).unwrap();
-        assert!(matches!(
-            failed.poll(&ns, None),
-            Poll::Ready(Err(errno::ENOENT))
-        ));
-        drop(failed);
+        let empty = call(&ns, &registry, b"/dev/disk0p1", b"/mnt/disk", 0);
+        assert!(matches!(empty, Err(errno::ENOENT)));
+        let failed = call(&ns, &registry, b"/dev/disk0p2", b"/missing", 0);
+        assert!(matches!(failed, Err(errno::ENOENT)));
         assert_eq!(ns.mount_count(), 0);
-        let mut first = call(&registry, b"/dev/disk0p2", b"/mnt/disk", 0).unwrap();
+        let first = call(&ns, &registry, b"/dev/disk0p2", b"/mnt/disk", 0);
         assert!(matches!(
-            call(&registry, b"/dev/disk00p02", b"/mnt/other", 1),
+            call(&ns, &registry, b"/dev/disk00p02", b"/mnt/other", 1),
             Err(errno::EBUSY)
         ));
-        assert_eq!(first.poll(&ns, None), Poll::Ready(Ok(())));
-        drop(first);
+        assert_eq!(first, Ok(()));
         assert!(matches!(
-            call(&registry, b"/dev/disk0p2", b"/mnt/other", 0),
+            call(&ns, &registry, b"/dev/disk0p2", b"/mnt/other", 0),
             Err(errno::EBUSY)
         ));
         assert_eq!(read(&ns, b"/mnt/disk/MARKER"), b"first");
         assert_eq!(read(&ns, b"/mnt/disk/fstab"), b"invalid kernel policy");
-        let mut conflict = call(&registry, b"/dev/disk0p4", b"/mnt/disk", 0).unwrap();
-        assert_eq!(conflict.poll(&ns, None), Poll::Ready(Err(errno::EBUSY)));
-        drop(conflict);
-        let mut second = call(&registry, b"/dev/disk0p4", b"/mnt/disk/EXTRA", 1).unwrap();
-        assert_eq!(second.poll(&ns, None), Poll::Ready(Ok(())));
-        drop(second);
+        let conflict = call(&ns, &registry, b"/dev/disk0p4", b"/mnt/disk", 0);
+        assert_eq!(conflict, Err(errno::EBUSY));
+        let second = call(&ns, &registry, b"/dev/disk0p4", b"/mnt/disk/EXTRA", 1);
+        assert_eq!(second, Ok(()));
         assert_eq!(read(&ns, b"/mnt/disk/EXTRA/MARKER"), b"second");
         let node = resolve(&ns, b"/mnt/disk/EXTRA/MARKER").unwrap();
         assert!(matches!(
-            node.poll(&mut Request::new(Operation::Truncate { size: 0 }), None),
-            Poll::Ready(Err(errno::EROFS))
+            node.execute(&mut Request::new(Operation::Truncate { size: 0 })),
+            Err(errno::EROFS)
         ));
         let node = resolve(&ns, b"/mnt/disk/MARKER").unwrap();
         assert!(matches!(
-            node.poll(&mut Request::new(Operation::Truncate { size: 0 }), None),
-            Poll::Ready(Ok(Reply::Done))
+            node.execute(&mut Request::new(Operation::Truncate { size: 0 })),
+            Ok(Reply::Done)
         ));
     }
 
     #[test]
-    fn stale_target_is_reresolved_without_reconstructing_the_reserved_filesystem() {
-        let bytes = image();
-        let table =
-            Mbr::parse(bytes[..512].try_into().unwrap(), (bytes.len() / 512) as u64).unwrap();
-        let (registry, _) = registry(bytes);
+    fn mount_waits_for_disk_and_releases_it_before_traversing_parent_volume() {
+        let (registry, _) = registry(image());
         let ns = namespace();
-        let mut child = call(&registry, b"/dev/disk0p4", b"/mnt/disk/EXTRA", 1).unwrap();
-        child.entry = table.entries()[3];
-        child.filesystem = Some(Arc::new(
-            match Fat::poll_from_partition(
-                child.reservation.disk().clone(),
-                child.entry.unwrap(),
-                true,
-                None,
-            ) {
-                Poll::Ready(Ok(fs)) => fs,
-                _ => panic!("filesystem construction"),
-            },
-        ));
-        let original = child.filesystem.as_ref().unwrap().clone();
-        let mut resolver = Resolver::new(ns.root(), &child.target, false).unwrap();
-        assert!(matches!(resolver.poll(&ns, None), Poll::Ready(Ok(_))));
-        child.resolver = Some(resolver);
-        let mut parent = call(&registry, b"/dev/disk0p2", b"/mnt/disk", 0).unwrap();
-        assert_eq!(parent.poll(&ns, None), Poll::Ready(Ok(())));
-        assert_eq!(child.poll(&ns, None), Poll::Ready(Ok(())));
-        assert!(Arc::ptr_eq(&original, child.filesystem.as_ref().unwrap()));
+        call(&ns, &registry, b"/dev/disk0p2", b"/mnt/disk", 0).unwrap();
+        let disk = registry.disks[0].as_ref().unwrap();
+        std::thread::scope(|scope| {
+            let device = disk.acquire();
+            let mount =
+                scope.spawn(|| call(&ns, &registry, b"/dev/disk0p4", b"/mnt/disk/EXTRA", 1));
+            disk.wait_for_contention();
+            disk.restore(device);
+            mount.join().unwrap().unwrap();
+        });
         assert_eq!(read(&ns, b"/mnt/disk/EXTRA/MARKER"), b"second");
         assert_eq!(
             resolve(&ns, b"/mnt/disk/EXTRA/..").unwrap().path(),
             b"/mnt/disk"
         );
-    }
-
-    #[test]
-    fn disk_contention_during_mbr_and_fat_construction_uses_exact_cancellable_waits() {
-        let bytes = image();
-        let table =
-            Mbr::parse(bytes[..512].try_into().unwrap(), (bytes.len() / 512) as u64).unwrap();
-        let (registry, reads) = registry(bytes);
-        let ns = namespace();
-        let disk = registry.disks[0].as_ref().unwrap();
-        let cpu = crate::cpu::CpuId::from_index(0).unwrap();
-        let token = WaitToken::for_profile_test(crate::sched::ThreadId::new(0, 1), cpu, 71);
-        for entry in [None, table.entries()[1]] {
-            let device = match disk.acquire(None) {
-                Poll::Ready(Ok(device)) => device,
-                _ => panic!("owner"),
-            };
-            let mut pending = call(&registry, b"/dev/disk0p2", b"/mnt/disk", 0).unwrap();
-            pending.entry = entry;
-            assert_eq!(pending.poll(&ns, Some(token)), Poll::Pending);
-            assert_eq!(reads.load(Ordering::Relaxed), 0);
-            assert!(pending.filesystem.is_none());
-            assert!(matches!(
-                call(&registry, b"/dev/disk0p2", b"/mnt/other", 0),
-                Err(errno::EBUSY)
-            ));
-            drop(pending);
-            assert_eq!(disk.take_waiter(token.thread().index()), None);
-            disk.restore(device).wake();
-        }
-        let mut resumed = call(&registry, b"/dev/disk0p2", b"/mnt/disk", 0).unwrap();
-        let device = match disk.acquire(None) {
-            Poll::Ready(Ok(device)) => device,
-            _ => panic!("owner"),
-        };
-        assert_eq!(resumed.poll(&ns, Some(token)), Poll::Pending);
-        assert_eq!(disk.take_waiter(token.thread().index()), Some(token));
-        disk.restore(device).wake();
-        assert_eq!(resumed.poll(&ns, Some(token)), Poll::Ready(Ok(())));
-        assert_eq!(read(&ns, b"/mnt/disk/MARKER"), b"first");
     }
 }
