@@ -33,6 +33,9 @@ const SECONDARY_START_TIMEOUT_MS: u64 = 5_000;
 pub struct CpuId(usize);
 
 impl CpuId {
+    /// Logical boot CPU, reserved before the runtime CPU registry is published.
+    pub const BOOT: Self = Self(0);
+
     /// Construct a logical ID for one bounded per-CPU storage slot.
     ///
     /// # Arguments

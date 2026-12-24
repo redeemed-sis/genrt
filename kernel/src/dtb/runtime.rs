@@ -18,6 +18,90 @@ pub enum DtbError {
     Unsupported,
 }
 
+/// Select one specifier in a device's single-parent interrupt list.
+pub enum Interrupt<'a> {
+    /// Binding requires exactly one combined interrupt.
+    Only,
+    /// Zero-based position in firmware order.
+    Index(usize),
+    /// Unique entry in the parallel interrupt-names property.
+    Name(&'a str),
+}
+
+impl Interrupt<'_> {
+    /// Read one tuple without allocation or MMIO. The selected controller
+    /// supplies the tuple width and interprets the returned cells.
+    /// # Arguments
+    /// * `node` - Device in the validated runtime tree.
+    /// * `parent` - Expected inherited interrupt-controller phandle.
+    /// # Returns
+    /// The selected N host-endian cells.
+    /// # Errors
+    /// Unsupported for a different parent or extended topology, Malformed
+    /// for bad tuple/name framing or an ambiguous selection, MissingResource
+    /// for an absent interrupt.
+    pub fn cells<const N: usize>(
+        &self,
+        node: &Node<'_>,
+        parent: u32,
+    ) -> Result<[u32; N], DtbError> {
+        if parent == 0
+            || node.interrupt_parent() != Some(parent.into())
+            || node.find_property("interrupts-extended").is_some()
+        {
+            return Err(DtbError::Unsupported);
+        }
+        let property = node
+            .find_property("interrupts")
+            .ok_or(DtbError::MissingResource)?;
+        let width = N
+            .checked_mul(4)
+            .filter(|n| *n != 0)
+            .ok_or(DtbError::Malformed)?;
+        if property.is_empty() || !property.len().is_multiple_of(width) {
+            return Err(DtbError::Malformed);
+        }
+        let count = property.len() / width;
+        let mut selected = match self {
+            Self::Only if count != 1 => return Err(DtbError::Malformed),
+            Self::Only => Some(0),
+            Self::Index(index) => Some(*index),
+            Self::Name(_) => None,
+        };
+        if let Some(names) = node.find_property("interrupt-names") {
+            let data = names.data();
+            let list = data
+                .as_slice()
+                .strip_suffix(&[0])
+                .ok_or(DtbError::Malformed)?;
+            let mut seen = 0;
+            for name in list.split(|byte| *byte == 0) {
+                if name.is_empty() {
+                    return Err(DtbError::Malformed);
+                }
+                if matches!(self, Self::Name(wanted) if wanted.as_bytes() == name)
+                    && selected.replace(seen).is_some()
+                {
+                    return Err(DtbError::Malformed);
+                }
+                seen += 1;
+            }
+            if seen != count {
+                return Err(DtbError::Malformed);
+            }
+        }
+        let index = selected
+            .filter(|i| *i < count)
+            .ok_or(DtbError::MissingResource)?;
+        let mut cells = property.as_u32_iter().skip(index * N);
+        let mut tuple = [0; N];
+        for cell in &mut tuple {
+            *cell = cells.next().ok_or(DtbError::Malformed)?;
+        }
+        Ok(tuple)
+    }
+}
+
 /// Checked physical extent decoded from a device's register resources.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MmioRange {

@@ -1,7 +1,7 @@
 //! Shared runtime firmware reader and generic boot memory interpretation.
 
 mod runtime;
-pub use runtime::{DtbError, MmioRange, RuntimeDtb};
+pub use runtime::{DtbError, Interrupt, MmioRange, RuntimeDtb};
 
 use bootinfo::{MemoryRegion, MemoryRegionKind};
 use fdt_raw::Fdt;
