@@ -11,6 +11,8 @@ use core::{
     sync::atomic::{AtomicU8, Ordering},
 };
 
+#[cfg(feature = "platform-raspberrypi-3b-plus")]
+mod bcm2835_dma;
 mod block;
 mod boot_dtb;
 pub(crate) mod bootstrap;

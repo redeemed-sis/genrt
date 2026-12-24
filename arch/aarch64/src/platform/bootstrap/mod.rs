@@ -3,9 +3,13 @@
 #[cfg(feature = "platform-raspberrypi-3b-plus")]
 mod bcm2837;
 #[cfg(feature = "platform-raspberrypi-3b-plus")]
+mod dma;
+#[cfg(feature = "platform-raspberrypi-3b-plus")]
 mod firmware;
 #[cfg(not(feature = "platform-raspberrypi-3b-plus"))]
 mod interrupts;
+#[cfg(feature = "platform-raspberrypi-3b-plus")]
+mod pi;
 #[cfg(feature = "platform-raspberrypi-3b-plus")]
 mod sdhost;
 #[cfg(not(feature = "platform-raspberrypi-3b-plus"))]
@@ -165,8 +169,8 @@ pub(crate) fn init_devices() -> i32 {
         let Some(tree) = kernel::dtb::runtime() else {
             return -1;
         };
-        sdhost::init(tree).unwrap_or_else(|error| {
-            kernel::warn!("sdhost: initialization failed: {error:?}");
+        init_pi(tree).unwrap_or_else(|error| {
+            kernel::warn!("pi: initialization failed: {error:?}");
             -1
         })
     }
@@ -176,5 +180,58 @@ pub(crate) fn init_devices() -> i32 {
             return -1;
         };
         storage::init(tree).unwrap_or(-1)
+    }
+}
+
+#[cfg(feature = "platform-raspberrypi-3b-plus")]
+fn init_pi(tree: &kernel::dtb::RuntimeDtb<'_>) -> Result<i32, kernel::block::BlockError> {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use kernel::{block::BlockError, dma::DmaDevice};
+    static INITIALIZED: AtomicBool = AtomicBool::new(false);
+    if INITIALIZED.swap(true, Ordering::AcqRel) {
+        return Err(BlockError::Unsupported);
+    }
+    let platform = super::info().ok_or(BlockError::Unsupported)?;
+    let super::InterruptMap::Bcm2837 { gpu_phandle, .. } = platform.interrupts;
+    let mapped = MmioRange {
+        start: platform.device_mmio.start,
+        size: platform.device_mmio.size,
+    };
+    let fw = pi::firmware(tree, mapped, gpu_phandle).map_err(|_| BlockError::Unsupported)?;
+    if !super::bcm2837_interrupts::gpu_irq_is_masked(fw.irq[0], fw.irq[1]) {
+        return Err(BlockError::Unsupported);
+    }
+    // SAFETY: one validated 32-bit bus aperture; Pi normal RAM uses explicit
+    // PoC synchronization and isolated pages, not an assumed coherent alias.
+    let ram = fw.ram;
+    let device = unsafe {
+        DmaDevice::new(
+            ram.cpu,
+            ram.bus,
+            ram.size,
+            Some(super::raspberrypi_cache::dma_sync),
+        )
+    }
+    .map_err(|_| BlockError::Unsupported)?;
+    let mut mailbox =
+        firmware::Mailbox::new(crate::mmu::phys_to_hva(fw.mailbox.start as usize), &device)?;
+    let host = pi::discover(tree, mapped, gpu_phandle).map_err(|_| BlockError::Unsupported)?;
+    let clocks = host.as_ref().map(|_| mailbox.clocks()).transpose()?;
+    // An optional DMA failure must not invalidate previously checked clocks.
+    match pi::dma(tree, mapped, gpu_phandle) {
+        Ok(Some(resources)) => match mailbox.channels() {
+            Ok(mask) => {
+                if let Err(error) = dma::init(resources, device, mask) {
+                    kernel::warn!("dma: initialization failed: {error:?}");
+                }
+            }
+            Err(error) => kernel::warn!("dma: unavailable firmware mask: {error:?}"),
+        },
+        Err(error) => kernel::warn!("dma: invalid firmware resources: {error:?}"),
+        Ok(None) => {}
+    }
+    match (host, clocks) {
+        (Some(host), Some(clocks)) => sdhost::init(host, clocks),
+        _ => Ok(0),
     }
 }

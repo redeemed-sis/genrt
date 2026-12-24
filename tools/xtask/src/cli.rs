@@ -96,6 +96,9 @@ pub(crate) enum Commands {
     /// Build the Pi 3B+ runtime with kernel, DTB and production initramfs (FIT).
     #[command(name = "build-raspberrypi-3b-plus")]
     BuildRaspberrypi3bPlus {
+        /// Run finite DMA copy checks and a timed memory-copy load in a separate Pi FIT.
+        #[arg(long, conflicts_with = "wake_profile")]
+        dma_test: bool,
         #[arg(long)]
         wake_profile: bool,
     },

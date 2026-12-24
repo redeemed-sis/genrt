@@ -1,50 +1,22 @@
 //! Late Pi-only resource adoption and binding of the concrete PIO owner.
 
-mod resources;
-
-use super::firmware;
+use super::{firmware, pi};
 use crate::{
     mmio, mmu,
     platform::{self, block::bcm2835_sdhost},
 };
-use core::{
-    ptr::NonNull,
-    sync::atomic::{AtomicBool, Ordering},
-};
-use kernel::{
-    block::BlockError,
-    dtb::{MmioRange, RuntimeDtb},
-};
-
-static INITIALIZED: AtomicBool = AtomicBool::new(false);
+use core::ptr::NonNull;
+use kernel::block::BlockError;
 
 /// Bind the enabled SDHOST controller once, after VM and heap initialization.
 /// # Arguments
-/// * `tree` - The shared resident DTB containing GPIO, clock and mailbox links.
+/// * `r` - Validated SDHOST resources.
+/// * `clocks` - Firmware clock bounds.
 /// # Returns
-/// Zero for absent hardware, one after transferring the ready owner to block.
-/// Allocates and polls only in CPU0's IRQ-enabled init task, outside locks.
+/// One on successful installation. Allocates in the init task.
 /// # Errors
-/// Unsupported resources/pinmux/IRQ/clock, allocation or driver initialization
-/// failure. No formatting, filesystem work, or card data writes occur here.
-pub(super) fn init(tree: &RuntimeDtb<'_>) -> Result<i32, BlockError> {
-    if INITIALIZED.swap(true, Ordering::AcqRel) {
-        return Err(BlockError::Unsupported);
-    }
-    let platform = platform::info().ok_or(BlockError::Unsupported)?;
-    let platform::InterruptMap::Bcm2837 { gpu_phandle, .. } = platform.interrupts;
-    let Some(r) = resources::discover(
-        tree,
-        MmioRange {
-            start: platform.device_mmio.start,
-            size: platform.device_mmio.size,
-        },
-        gpu_phandle,
-    )
-    .map_err(|_| BlockError::Unsupported)?
-    else {
-        return Ok(0);
-    };
+/// Unsupported pinmux, clock or IRQ state, or driver failure.
+pub(super) fn init(r: pi::Resources, clocks: firmware::ClockLimits) -> Result<i32, BlockError> {
     let read = |pa| {
         // SAFETY: complete DTB extents are contained in the existing Device map.
         unsafe { mmio::mmio_read32(mmu::phys_to_hva(pa as usize)) }
@@ -55,18 +27,9 @@ pub(super) fn init(tree: &RuntimeDtb<'_>) -> Result<i32, BlockError> {
             return Err(BlockError::Unsupported);
         }
     }
-    // Poll status latches internally; neither controller may enter GPU dispatch.
-    for [bank, line] in [r.mailbox_irq, r.host_irq] {
-        if !platform::bcm2837_interrupts::gpu_irq_is_masked(bank, line) {
-            return Err(BlockError::Unsupported);
-        }
+    if !platform::bcm2837_interrupts::gpu_irq_is_masked(r.host_irq[0], r.host_irq[1]) {
+        return Err(BlockError::Unsupported);
     }
-    let clocks = firmware::core_clock_limits(
-        mmu::phys_to_hva(r.mailbox.start as usize),
-        r.ram.bus,
-        r.ram.cpu,
-        r.ram.size,
-    )?;
     let divisor = clocks
         .maximum
         .div_ceil(bcm2835_sdhost::IDENTIFICATION_HZ)

@@ -7,7 +7,7 @@ use std::process::Command;
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 
-use crate::artifacts::{AARCH64_TARGET, verify_kernel_composition};
+use crate::artifacts::{AARCH64_TARGET, verify_diagnostics};
 
 const BOARD_NAME: &str = "raspberrypi-3b-plus";
 /// Explicit Cargo feature used by ordinary Pi builds, including releases.
@@ -35,6 +35,7 @@ pub(crate) struct Artifacts {
 ///
 /// # Arguments
 ///
+/// * `dma_test` - Select the separate finite Pi DMA exercise FIT.
 /// * `wake_profile` - Opt in to diagnostic code in an isolated output directory.
 ///
 /// # Returns
@@ -52,8 +53,8 @@ pub(crate) struct Artifacts {
 /// image metadata or size, nonidentical repeated FITs, or a failed post-link
 /// check. Requires Cargo, LLD, LLVM objcopy/nm/objdump, readelf, dtc, fdtget,
 /// mkimage, and dumpimage.
-pub(crate) fn build(wake_profile: bool) -> Result<()> {
-    build_inner(wake_profile, None).map(|_| ())
+pub(crate) fn build(wake_profile: bool, dma_test: bool) -> Result<()> {
+    build_inner(wake_profile, dma_test, None).map(|_| ())
 }
 
 /// Build an ordinary Pi FIT using the exact release-verified initramfs.
@@ -67,14 +68,24 @@ pub(crate) fn build(wake_profile: bool) -> Result<()> {
 /// Returns an error for invalid production input, tool/build failure, or failed
 /// composition, image, component-identity, or deterministic-serialization checks.
 pub(crate) fn build_release(initramfs: &Path) -> Result<Artifacts> {
-    build_inner(false, Some(initramfs))
+    build_inner(false, false, Some(initramfs))
 }
 
-fn build_inner(wake_profile: bool, prebuilt_initramfs: Option<&Path>) -> Result<Artifacts> {
+fn build_inner(
+    wake_profile: bool,
+    dma_test: bool,
+    prebuilt_initramfs: Option<&Path>,
+) -> Result<Artifacts> {
     let name = BOARD_NAME;
     let directory = format!(
         "target/{name}{}",
-        if wake_profile { "/wake-profile" } else { "" }
+        if dma_test {
+            "/dma-test"
+        } else if wake_profile {
+            "/wake-profile"
+        } else {
+            ""
+        }
     );
     let source = format!("arch/aarch64/platform/{name}");
     fs::create_dir_all(&directory)?;
@@ -91,7 +102,13 @@ fn build_inner(wake_profile: bool, prebuilt_initramfs: Option<&Path>) -> Result<
             "--features",
             &format!(
                 "{RELEASE_FEATURE}{}",
-                if wake_profile { ",wake-profile" } else { "" }
+                if dma_test {
+                    ",dma-test"
+                } else if wake_profile {
+                    ",wake-profile"
+                } else {
+                    ""
+                }
             ),
         ])
         .arg("--target-dir")
@@ -112,7 +129,7 @@ fn build_inner(wake_profile: bool, prebuilt_initramfs: Option<&Path>) -> Result<
         .arg(&library)
         .arg("--no-whole-archive"))?;
     crate::workflow::verify_aarch64_kernel(&elf)?;
-    verify_kernel_composition(&elf, wake_profile)?;
+    verify_diagnostics(&elf, wake_profile, dma_test)?;
     let symbols = output(
         Command::new("llvm-nm")
             .args(["--defined-only", "-C"])
@@ -556,16 +573,26 @@ mod tests {
             )
             .is_err()
         );
-        let sd =
-            crate::sdhost_discovery_checks::discover(&tree, peripheral_window, irq.gpu_phandle)
-                .unwrap()
-                .unwrap();
+        let sd = crate::pi_discovery_checks::discover(&tree, peripheral_window, irq.gpu_phandle)
+            .unwrap()
+            .unwrap();
         assert_eq!(sd.host.start, 0x3f20_2000);
-        assert_eq!(sd.mailbox.start, 0x3f00_b880);
-        assert_eq!((sd.host_irq, sd.mailbox_irq), ([2, 24], [0, 1]));
-        assert_eq!((sd.ram.bus, sd.ram.cpu), (0xc000_0000, 0));
+        let fw = crate::pi_discovery_checks::firmware(&tree, peripheral_window, irq.gpu_phandle)
+            .unwrap();
+        let dma = crate::pi_discovery_checks::dma(&tree, peripheral_window, irq.gpu_phandle)
+            .unwrap()
+            .unwrap();
+        assert_eq!(dma.permitted(0xffff), 0x7f35);
+        assert_eq!(dma.permitted(0x0003), 1);
+        assert_eq!(dma.permitted(0), 0);
+        assert_eq!(dma.registers.start, 0x3f00_7000);
+        assert_eq!(dma.interrupts[11..], [[1, 27]; 4]);
+        assert_eq!(dma.sd_fifo, Some((0x7e20_2040, 13)));
+        assert_eq!(fw.mailbox.start, 0x3f00_b880);
+        assert_eq!((sd.host_irq, fw.irq), ([2, 24], [0, 1]));
+        assert_eq!((fw.ram.bus, fw.ram.cpu), (0xc000_0000, 0));
         assert!(
-            crate::sdhost_discovery_checks::discover(
+            crate::pi_discovery_checks::discover(
                 &tree,
                 crate::dtb::MmioRange {
                     start: peripheral_window.start,
@@ -618,7 +645,7 @@ mod tests {
         );
         fs::write(&dtb, &bytes).unwrap();
         assert!(
-            crate::sdhost_discovery_checks::discover(&tree, peripheral_window, irq.gpu_phandle + 1)
+            crate::pi_discovery_checks::discover(&tree, peripheral_window, irq.gpu_phandle + 1)
                 .is_err()
         );
         // A compiled, relocated tree must feed the same selected domain to SDHOST.
@@ -650,13 +677,9 @@ mod tests {
         assert_eq!(irq.gpu.start, 0x3f00_c200);
         assert_eq!(irq.cascade_mask, 1 << 9);
         assert!(
-            crate::sdhost_discovery_checks::discover(
-                &relocated,
-                peripheral_window,
-                irq.gpu_phandle
-            )
-            .unwrap()
-            .is_some()
+            crate::pi_discovery_checks::discover(&relocated, peripheral_window, irq.gpu_phandle)
+                .unwrap()
+                .is_some()
         );
         assert!(
             crate::bcm2837_interrupt_discovery_checks::discover(
@@ -750,7 +773,8 @@ mod tests {
         assert!(matches!(
             pi.command,
             Commands::BuildRaspberrypi3bPlus {
-                wake_profile: false
+                wake_profile: false,
+                dma_test: false
             }
         ));
     }

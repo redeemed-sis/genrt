@@ -47,6 +47,19 @@ pub(crate) fn verify_production_kernel(path: &Path) -> Result<()> {
 ///
 /// Returns an error for filesystem failures, test bytes, or marker mismatch.
 pub(crate) fn verify_kernel_composition(path: &Path, wake_profile: bool) -> Result<()> {
+    verify_diagnostics(path, wake_profile, false)
+}
+
+/// Check independently selected kernel diagnostic markers.
+/// # Arguments
+/// * `path` - Linked kernel.
+/// * `wake_profile` - Expected wake tracing.
+/// * `dma_test` - Expected Pi DMA exercise.
+/// # Returns
+/// Success only for an exact match; reads the artifact in host memory.
+/// # Errors
+/// Filesystem, test marker or diagnostic mismatch.
+pub(crate) fn verify_diagnostics(path: &Path, wake_profile: bool, dma_test: bool) -> Result<()> {
     let bytes = fs::read(path)
         .with_context(|| format!("failed to read production kernel {}", path.display()))?;
     for marker in TEST_ARTIFACT_MARKERS {
@@ -57,6 +70,13 @@ pub(crate) fn verify_kernel_composition(path: &Path, wake_profile: bool) -> Resu
                 String::from_utf8_lossy(marker)
             );
         }
+    }
+    let marker = b"GENRT_DMA_EXERCISE_V1";
+    if bytes.windows(marker.len()).any(|w| w == marker) != dma_test {
+        bail!(
+            "kernel {} has unexpected DMA diagnostic identity",
+            path.display()
+        );
     }
     let profiled = bytes
         .windows(PROFILE_MARKER.len())
@@ -288,6 +308,9 @@ mod tests {
         fs::write(&elf, PROFILE_MARKER).unwrap();
         assert!(verify_production_kernel(&elf).is_err());
         verify_kernel_composition(&elf, true).unwrap();
+        fs::write(&elf, b"GENRT_DMA_EXERCISE_V1").unwrap();
+        assert!(verify_production_kernel(&elf).is_err());
+        verify_diagnostics(&elf, false, true).unwrap();
         fs::write(&elf, b"normal ELF fixture").unwrap();
         verify_production_kernel(&elf).unwrap();
         assert!(verify_kernel_composition(&elf, true).is_err());

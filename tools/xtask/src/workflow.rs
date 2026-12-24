@@ -52,7 +52,10 @@ const DEFAULT_INITRAMFS_ROOT: &str = "user/initramfs";
 pub(crate) fn dispatch(cli: Cli) -> Result<()> {
     match cli.command {
         Commands::Doctor => doctor(),
-        Commands::BuildRaspberrypi3bPlus { wake_profile } => crate::hardware::build(wake_profile),
+        Commands::BuildRaspberrypi3bPlus {
+            wake_profile,
+            dma_test,
+        } => crate::hardware::build(wake_profile, dma_test),
         Commands::Check => check(),
         Commands::TestAarch64 {
             case,

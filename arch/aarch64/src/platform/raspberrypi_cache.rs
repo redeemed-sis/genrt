@@ -38,3 +38,44 @@ pub(crate) unsafe fn synchronize_loaded_code(pa: usize) {
         asm!("dsb ish", "ic ialluis", "dsb ish", "isb", options(nostack));
     }
 }
+
+/// Synchronize exclusive DMA lines with the point of coherency. Task context,
+/// linear in bytes; no allocation or IRQ exclusion.
+/// # Arguments
+/// * `start` - Page-aligned direct-map alias.
+/// * `len` - Initialized allocation size excluding trailing frame padding.
+/// * `direction` - Device access during the loan.
+/// * `publish` - True before device ownership, false after quiescence.
+/// # Returns
+/// After system ordering and any required cache maintenance.
+/// # Safety
+/// Caller owns all affected lines, including final padding. No concurrent
+/// device accesses or CPU aliases are allowed during either transition.
+pub(crate) unsafe fn dma_sync(
+    start: usize,
+    len: usize,
+    direction: kernel::dma::DmaDirection,
+    publish: bool,
+) {
+    use core::arch::asm;
+    let read_only = direction == kernel::dma::DmaDirection::ToDevice;
+    let ctr: usize;
+    // SAFETY: mapped isolated normal RAM as required above. Clean before a
+    // device write too: partial destinations must preserve neighboring bytes.
+    unsafe {
+        asm!("dsb sy","mrs {ctr}, CTR_EL0",ctr=out(reg)ctr,options(nostack));
+        let line = 4 << ((ctr >> 16) & 15);
+        if publish || !read_only {
+            for address in (start..start + len).step_by(line) {
+                if !publish {
+                    asm!("dc ivac, {}",in(reg)address,options(nostack));
+                } else if read_only {
+                    asm!("dc cvac, {}",in(reg)address,options(nostack));
+                } else {
+                    asm!("dc civac, {}",in(reg)address,options(nostack));
+                }
+            }
+        }
+        asm!("dsb sy", options(nostack));
+    }
+}

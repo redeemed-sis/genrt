@@ -87,6 +87,18 @@
             #interrupt-cells = <2>;
         };
 
+        dma: dma-controller@7e007000 {
+            compatible = "brcm,bcm2835-dma";
+            reg = <0x7e007000 0xf00>;
+            interrupt-parent = <&intc>;
+            interrupts = <1 16>, <1 17>, <1 18>, <1 19>, <1 20>,
+                         <1 21>, <1 22>, <1 23>, <1 24>, <1 25>,
+                         <1 26>, <1 27>, <1 27>, <1 27>, <1 27>;
+            #dma-cells = <1>;
+            /* Board upper bound, intersected with Get DMA channels. */
+            brcm,dma-channel-mask = <0x7f35>;
+        };
+
         mailbox: mailbox@7e00b880 {
             compatible = "brcm,bcm2835-mbox";
             reg = <0x7e00b880 0x40>;
@@ -117,6 +129,8 @@
             interrupt-parent = <&intc>;
             interrupts = <2 24>;
             clocks = <&clocks 20>;
+            dmas = <&dma 13>;
+            dma-names = "rx-tx";
             bus-width = <4>;
             cap-sd-highspeed;
             pinctrl-names = "default";

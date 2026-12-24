@@ -45,9 +45,9 @@ mod dtb;
 #[path = "../../../arch/aarch64/src/platform/bootstrap/interrupts.rs"]
 mod interrupts;
 #[cfg(test)]
-#[path = "../../../arch/aarch64/src/platform/bootstrap/sdhost/resources.rs"]
+#[path = "../../../arch/aarch64/src/platform/bootstrap/pi.rs"]
 #[allow(dead_code)]
-mod sdhost_discovery_checks;
+mod pi_discovery_checks;
 #[cfg(test)]
 #[path = "../../../arch/aarch64/src/platform/block/bcm2835_sdhost/mod.rs"]
 #[allow(dead_code)]
