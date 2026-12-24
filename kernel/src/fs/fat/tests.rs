@@ -1,9 +1,14 @@
 use super::*;
-use crate::block::{SECTOR_SIZE, validate_transfer};
+use crate::block::{MAX_TRANSFER_SECTORS, SECTOR_SIZE, validate_transfer};
 use crate::fs::vfs::{Location, MutationKind, Namespace};
 use alloc::{format, string::ToString, sync::Arc};
 use resident_fat::BlockDevice as _;
 use std::sync::Mutex;
+
+#[cfg(target_os = "linux")]
+mod bench;
+
+const BULK: usize = MAX_TRANSFER_SECTORS * SECTOR_SIZE;
 
 struct Memory {
     bytes: Arc<Mutex<Vec<u8>>>,
@@ -21,6 +26,16 @@ struct Faults {
     boot_reads: usize,
     writes: usize,
     reads: usize,
+    // Optional (start, sector count) trace, independent of the fault counters.
+    trace: Option<Vec<(u64, usize)>>,
+}
+
+impl Faults {
+    fn payload(&mut self, first_data: u64) -> Vec<(u64, usize)> {
+        let mut trace = self.trace.take().unwrap();
+        trace.retain(|&(sector, _)| sector >= first_data);
+        trace
+    }
 }
 
 struct FaultDevice {
@@ -38,6 +53,9 @@ impl BlockDevice for FaultDevice {
     fn read_sectors(&mut self, sector: u64, buffer: &mut [u8]) -> Result<(), BlockError> {
         let mut faults = self.faults.lock().unwrap();
         faults.reads += 1;
+        if let Some(trace) = &mut faults.trace {
+            trace.push((sector, buffer.len() / SECTOR_SIZE));
+        }
         if let Some(error) = faults.read_error {
             return Err(error);
         }
@@ -57,10 +75,20 @@ impl BlockDevice for FaultDevice {
     fn write_sectors(&mut self, sector: u64, buffer: &[u8]) -> Result<(), BlockError> {
         let mut faults = self.faults.lock().unwrap();
         faults.writes += 1;
+        if let Some(trace) = &mut faults.trace {
+            trace.push((sector, buffer.len() / SECTOR_SIZE));
+        }
         if faults.readonly {
             return Err(BlockError::ReadOnly);
         }
-        if faults.write_sector == Some(sector) {
+        if let Some(at) = faults.write_sector
+            && (sector..sector + (buffer.len() / SECTOR_SIZE) as u64).contains(&at)
+        {
+            // A device may have already changed a prefix without reporting it.
+            if at != sector {
+                self.inner
+                    .write_sectors(sector, &buffer[..(at - sector) as usize * SECTOR_SIZE])?;
+            }
             return Err(BlockError::Io);
         }
         drop(faults);
@@ -117,6 +145,23 @@ fn fixture() -> (Fat, Arc<Mutex<Vec<u8>>>) {
         .unwrap(),
         bytes,
     )
+}
+
+fn traced_fixture() -> (Fat, Arc<Mutex<Faults>>, u64) {
+    let (initial, bytes) = fixture();
+    drop(initial);
+    let faults = Arc::new(Mutex::new(Faults::default()));
+    let fs = Fat::new(Box::new(FaultDevice {
+        inner: Memory { bytes },
+        faults: faults.clone(),
+    }))
+    .unwrap();
+    // This fresh volume has only a one-cluster root directory before file data.
+    let first_data = fs.with_volume(|v| {
+        let fat = &v.filesystem;
+        u64::from(fat.boot_sector().cluster_sector(fat.root_cluster() + 1))
+    });
+    (fs, faults, first_data)
 }
 
 fn execute(fs: &Fat, target: Node, request: &mut Request) -> Result<Reply, Errno> {
@@ -345,15 +390,144 @@ fn multicluster_reopen_append_truncate_and_small_library_allocations() {
 }
 
 #[test]
-fn partial_write_reports_committed_prefix_and_failed_volume_cannot_claim_sync() {
+fn payload_batches_preserve_partial_edges_and_stop_at_eof() {
+    let (fs, faults, data) = traced_fixture();
+    let node = create(&fs, b"BULK.BIN");
+    let mut req = Request::new(Operation::Write {
+        offset: 0,
+        append: false,
+    });
+    let size = 2 * BULK + SECTOR_SIZE;
+    req.buffer = vec![0x31; size];
+    let trace = || {
+        faults
+            .lock()
+            .unwrap()
+            .payload(data)
+            .into_iter()
+            .map(|(_, n)| n)
+            .collect::<Vec<_>>()
+    };
+    faults.lock().unwrap().trace = Some(Vec::new());
+    execute(&fs, node, &mut req).unwrap();
+    assert_eq!(trace(), [128, 128, 1]);
+
+    req.operation = Operation::Write {
+        offset: 7,
+        append: false,
+    };
+    req.buffer = vec![0x42; size - 18];
+    faults.lock().unwrap().trace = Some(Vec::new());
+    execute(&fs, node, &mut req).unwrap();
+    // Both partial sectors require read-modify-write, the middle goes directly.
+    assert_eq!(trace(), [1, 1, 128, 127, 1, 1]);
+    req.operation = Operation::Read {
+        offset: 0,
+        limit: size + 1,
+    };
+    req.buffer = vec![0; size + 1];
+    faults.lock().unwrap().trace = Some(Vec::new());
+    assert!(
+        matches!(execute(&fs, node, &mut req), Ok(Reply::Io {count, next})
+        if count == size && next == size as u64)
+    );
+    assert_eq!(trace(), [128, 128, 1]);
+    assert_eq!(&req.buffer[..7], &[0x31; 7]);
+    assert!(req.buffer[7..size - 11].iter().all(|b| *b == 0x42));
+    assert_eq!(&req.buffer[size - 11..size], &[0x31; 11]);
+}
+
+#[test]
+fn fragmented_append_splits_physical_runs_but_failure_has_one_completion_boundary() {
+    let (fs, faults, data) = traced_fixture();
+    let file = create(&fs, b"FILE.BIN");
+    let spacer = create(&fs, b"OTHER.BIN");
+    let mut req = Request::new(Operation::Write {
+        offset: 0,
+        append: true,
+    });
+    for (node, byte) in [(file, 1), (spacer, 2), (file, 3)] {
+        req.buffer = vec![byte; 2048];
+        execute(&fs, node, &mut req).unwrap();
+    }
+    faults.lock().unwrap().trace = Some(Vec::new());
+    req.operation = Operation::Read {
+        offset: 0,
+        limit: 4096,
+    };
+    req.buffer = vec![0; 4096];
+    execute(&fs, file, &mut req).unwrap();
+    assert!(req.buffer[..2048].iter().all(|&b| b == 1));
+    assert!(req.buffer[2048..].iter().all(|&b| b == 3));
+    let runs = faults.lock().unwrap().payload(data);
+    assert_eq!(runs, [(data, 4), (data + 8, 4)]);
+    req.operation = Operation::Write {
+        offset: 0,
+        append: false,
+    };
+    req.buffer.fill(4);
+    faults.lock().unwrap().write_sector = Some(runs[1].0);
+    faults.lock().unwrap().trace = Some(Vec::new());
+    assert!(matches!(execute(&fs, file, &mut req), Err(errno::EIO)));
+    assert_eq!(faults.lock().unwrap().payload(data), runs);
+    assert!(matches!(
+        perform(&fs, file, Operation::Sync),
+        Err(errno::EIO)
+    ));
+}
+
+#[test]
+fn short_extension_uses_the_last_free_cluster_and_existing_space() {
+    let (fs, _) = fixture();
+    let file = create(&fs, b"LAST.BIN");
+    let filler = create(&fs, b"FILL.BIN");
+    let free = fs.with_volume(|v| v.filesystem.fat().free_clusters());
+    perform(
+        &fs,
+        filler,
+        Operation::Truncate {
+            size: u64::from(free - 1) * SECTOR_SIZE as u64,
+        },
+    )
+    .unwrap();
+    let mut req = Request::new(Operation::Write {
+        offset: 0,
+        append: true,
+    });
+    req.buffer = vec![1; 4096];
+    assert!(matches!(
+        execute(&fs, file, &mut req),
+        Ok(Reply::Io {
+            count: 512,
+            next: 512
+        })
+    ));
+    assert!(matches!(execute(&fs, file, &mut req), Err(errno::ENOSPC)));
+    req.operation = Operation::Write {
+        offset: 17,
+        append: false,
+    };
+    assert!(matches!(
+        execute(&fs, file, &mut req),
+        Ok(Reply::Io {
+            count: 495,
+            next: 512
+        })
+    ));
+    perform(&fs, file, Operation::Sync).unwrap();
+}
+
+#[test]
+fn failed_batch_may_change_bytes_but_only_earlier_batches_advance_the_offset() {
     let (fs, bytes) = fixture();
     let node = create(&fs, b"DATA.BIN");
     let mut request = Request::new(Operation::Write {
         offset: 0,
         append: false,
     });
-    request.buffer = vec![0x31; 4096];
+    request.buffer = vec![0x31; 2 * BULK];
     execute(&fs, node, &mut request).unwrap();
+    perform(&fs, node, Operation::Sync).unwrap();
     drop(fs);
     let sector = bytes
         .lock()
@@ -377,33 +551,33 @@ fn partial_write_reports_committed_prefix_and_failed_volume_cannot_claim_sync() 
     .unwrap() else {
         panic!("node");
     };
-    faults.lock().unwrap().write_sector = Some(sector + 1);
-    request.operation = Operation::Write {
-        offset: 0,
-        append: false,
-    };
-    request.buffer.resize(1024, 0);
+    let failed = sector + MAX_TRANSFER_SECTORS as u64;
+    faults.lock().unwrap().write_sector = Some(failed + 1);
     request.buffer.fill(0x72);
     let result = execute(&fs, node, &mut request);
     assert!(matches!(
         result,
         Ok(Reply::Io {
-            count: 512,
-            next: 512
-        })
+            count: BULK,
+            next
+        }) if next == BULK as u64
     ));
+    let writes = faults.lock().unwrap().writes;
+    faults.lock().unwrap().write_sector = None;
+    assert!(matches!(execute(&fs, node, &mut request), Err(errno::EIO)));
+    assert_eq!(faults.lock().unwrap().writes, writes);
     assert!(matches!(
         execute(&fs, node, &mut Request::new(Operation::Sync)),
         Err(errno::EIO)
     ));
     let data = bytes.lock().unwrap();
     assert!(
-        data[sector as usize * 512..(sector as usize + 1) * 512]
+        data[sector as usize * SECTOR_SIZE..(failed as usize + 1) * SECTOR_SIZE]
             .iter()
             .all(|b| *b == 0x72)
     );
     assert!(
-        data[(sector as usize + 1) * 512..(sector as usize + 2) * 512]
+        data[(failed as usize + 1) * SECTOR_SIZE..(failed as usize + 2) * SECTOR_SIZE]
             .iter()
             .all(|b| *b == 0x31)
     );
@@ -1138,7 +1312,7 @@ fn partial_read_returns_only_confirmed_fragments_and_latches_failure() {
         offset: 0,
         append: false,
     });
-    request.buffer = vec![0x47; 1024];
+    request.buffer = vec![0x47; 4096];
     execute(&initial, node, &mut request).unwrap();
     execute(&initial, node, &mut Request::new(Operation::Sync)).unwrap();
     drop(initial);
@@ -1162,23 +1336,52 @@ fn partial_read_returns_only_confirmed_fragments_and_latches_failure() {
     .unwrap() else {
         panic!("node");
     };
-    faults.lock().unwrap().read_sector = Some(sector + 1);
+    faults.lock().unwrap().read_sector = Some(sector + 3);
     request.operation = Operation::Read {
-        offset: 0,
-        limit: 1024,
+        offset: 17,
+        limit: 4096,
     };
     request.buffer.fill(0);
     assert!(matches!(
         execute(&fs, node, &mut request),
         Ok(Reply::Io {
-            count: 512,
+            count: 495,
             next: 512
         })
     ));
-    assert!(request.buffer[..512].iter().all(|b| *b == 0x47));
-    assert!(request.buffer[512..].iter().all(|b| *b == 0));
+    assert!(request.buffer[..495].iter().all(|b| *b == 0x47));
     assert!(matches!(
         execute(&fs, node, &mut Request::new(Operation::Sync)),
+        Err(errno::EIO)
+    ));
+}
+
+#[test]
+fn short_chain_after_a_full_batch_latches_even_without_device_failure() {
+    let (fs, bytes) = fixture();
+    let node = create(&fs, b"SHORT.BIN");
+    perform(&fs, node, Operation::Truncate { size: BULK as u64 }).unwrap();
+    perform(&fs, node, Operation::Sync).unwrap();
+    drop(fs);
+
+    // The directory advertises another sector that the cluster chain lacks.
+    let mut media = bytes.lock().unwrap();
+    let entry = media.windows(11).position(|w| w == b"SHORT   BIN").unwrap();
+    let length = BULK + SECTOR_SIZE;
+    media[entry + 28..entry + 32].copy_from_slice(&(length as u32).to_le_bytes());
+    drop(media);
+
+    let fs = Fat::new(Box::new(Memory { bytes })).unwrap();
+    let node = lookup(&fs, ROOT, b"SHORT.BIN").unwrap();
+    let mut request = Request::new(Operation::Read {
+        offset: 0,
+        limit: length,
+    });
+    request.buffer = vec![0; length];
+    assert!(matches!(execute(&fs, node, &mut request),
+        Ok(Reply::Io {count: BULK, next}) if next == BULK as u64));
+    assert!(matches!(
+        perform(&fs, node, Operation::Sync),
         Err(errno::EIO)
     ));
 }
@@ -1214,7 +1417,7 @@ fn metadata_failure_after_payload_never_claims_or_replays_the_failed_fragment() 
         offset: 512,
         append: false,
     };
-    request.buffer.fill(0x72);
+    request.buffer = vec![0x72; BULK];
     assert!(matches!(execute(&fs, node, &mut request), Err(errno::EIO)));
     assert!(
         bytes

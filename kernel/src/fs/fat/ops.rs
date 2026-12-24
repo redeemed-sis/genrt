@@ -1,7 +1,8 @@
 //! Task-context operations on persistent, volume-owned canonical handles.
 
 use super::*;
-use crate::block::SECTOR_SIZE;
+use crate::block::{BlockError, MAX_TRANSFER_SECTORS, SECTOR_SIZE};
+use core::ops::Range;
 
 type Mounted = resident_fat::FileSystem<io::Disk>;
 
@@ -243,30 +244,9 @@ fn file_io(
         Operation::Read { offset, limit } => {
             let count = (*limit).min(request.buffer.len());
             offset.checked_add(count as u64).ok_or(errno::EOVERFLOW)?;
-            let mut done = 0;
-            while done < count {
-                let at = offset + done as u64;
-                let take = (SECTOR_SIZE - at as usize % SECTOR_SIZE).min(count - done);
-                let result = fs
-                    .read_at(file, at, &mut request.buffer[done..done + take])
-                    .map_err(fat_errno);
-                match result {
-                    Ok(0) => break,
-                    Ok(bytes) => done += bytes,
-                    Err(error) => {
-                        if error == errno::EIO {
-                            fs.device_mut().failure = Some(error);
-                        }
-                        if done == 0 {
-                            return Err(error);
-                        }
-                        break;
-                    }
-                }
-            }
-            Ok(Reply::Io {
-                count: done,
-                next: offset.checked_add(done as u64).ok_or(errno::EOVERFLOW)?,
+            let count = count.min(size.saturating_sub(*offset) as usize);
+            transfer(fs, *offset, count, |fs, at, range| {
+                fs.read_at(file, at, &mut request.buffer[range])
             })
         }
         Operation::Write { offset, append } => {
@@ -274,12 +254,10 @@ fn file_io(
                 return Err(errno::EROFS);
             }
             let offset = if *append { size } else { *offset };
-            if offset
+            let end = offset
                 .checked_add(request.buffer.len() as u64)
-                .is_none_or(|end| end > u32::MAX as u64)
-            {
-                return Err(errno::EOVERFLOW);
-            }
+                .filter(|&end| end <= u64::from(u32::MAX))
+                .ok_or(errno::EOVERFLOW)?;
             // FAT has no sparse extents: write_at zero-fills every byte of a
             // gap synchronously. Bound the work hidden behind a small write.
             if !request.buffer.is_empty()
@@ -287,34 +265,11 @@ fn file_io(
             {
                 return Err(errno::ENOTSUP);
             }
-            // The library has no partial-progress error. Submit one sector
-            // fragment at a time and report only fully successful calls.
-            // A failed fragment (including metadata publication) is uncertain;
-            // the adapter latches device failure and never retries it.
-            let mut done = 0;
-            while done < request.buffer.len() {
-                let at = offset + done as u64;
-                let take =
-                    (SECTOR_SIZE - at as usize % SECTOR_SIZE).min(request.buffer.len() - done);
-                let result = fs
-                    .write_at(file, at, &request.buffer[done..done + take])
-                    .map_err(fat_errno);
-                match result {
-                    Ok(()) => done += take,
-                    Err(error) => {
-                        if error == errno::EIO {
-                            fs.device_mut().failure = Some(error);
-                        }
-                        if done == 0 {
-                            return Err(error);
-                        }
-                        break;
-                    }
-                }
-            }
-            Ok(Reply::Io {
-                count: done,
-                next: offset + done as u64,
+            let count = writable_prefix(fs, file, offset, end)?;
+            transfer(fs, offset, count, |fs, at, range| {
+                let bytes = &request.buffer[range];
+                fs.write_at(file, at, bytes)?;
+                Ok(bytes.len())
             })
         }
         Operation::Truncate { size } => {
@@ -333,4 +288,90 @@ fn file_io(
         } => super::super::backend::seek_position(*current, size, *displacement, *whence),
         _ => Err(errno::ENOTSUP),
     }
+}
+
+// reserve() requires room for the entire call. Clip before submitting anything
+// so a nearly full volume still accepts overwrites, cluster slack and short
+// extensions. Only walk the chain when there may be preallocated extra space.
+fn writable_prefix(
+    fs: &Mounted,
+    file: &resident_fat::File,
+    offset: u64,
+    end: u64,
+) -> Result<usize, Errno> {
+    let size = u64::from(file.len());
+    if offset == end || end <= size {
+        return Ok((end - offset) as usize);
+    }
+    let cluster = u64::from(fs.boot_sector().cluster_bytes());
+    let free = u64::from(fs.fat().free_clusters());
+    if end.div_ceil(cluster) <= size.div_ceil(cluster) + free {
+        return Ok((end - offset) as usize);
+    }
+    let allocated = if file.first_cluster() == 0 {
+        0
+    } else {
+        fs.fat()
+            .chain_length(file.first_cluster())
+            .map_err(|_| errno::EIO)?
+    };
+    let capacity = (u64::from(allocated) + free) * cluster;
+    if capacity <= offset {
+        return Err(errno::ENOSPC);
+    }
+    Ok((end.min(capacity) - offset) as usize)
+}
+
+// Each successful library call confirms a prefix, not each physical run.
+// The caller has already checked offset + length and holds the volume lease.
+fn transfer(
+    fs: &mut Mounted,
+    offset: u64,
+    length: usize,
+    mut submit: impl FnMut(
+        &mut Mounted,
+        u64,
+        Range<usize>,
+    ) -> Result<usize, resident_fat::Error<BlockError>>,
+) -> Result<Reply, Errno> {
+    let mut done = 0;
+    while done < length {
+        let at = offset + done as u64;
+        let skip = at as usize % SECTOR_SIZE;
+        let left = length - done;
+        let take = if skip != 0 {
+            left.min(SECTOR_SIZE - skip)
+        } else if left >= SECTOR_SIZE {
+            (left / SECTOR_SIZE).min(MAX_TRANSFER_SECTORS) * SECTOR_SIZE
+        } else {
+            left
+        };
+        match submit(fs, at, done..done + take) {
+            Ok(bytes) => {
+                done += bytes;
+                if bytes < take {
+                    break;
+                }
+            }
+            Err(error) => {
+                // Publishing length edits an existing directory entry. A
+                // missing slot here means a broken chain, not a full disk.
+                let error = match error {
+                    resident_fat::Error::DirectoryFull => errno::EIO,
+                    error => fat_errno(error),
+                };
+                if error == errno::EIO {
+                    fs.device_mut().failure.get_or_insert(error);
+                }
+                if done == 0 {
+                    return Err(error);
+                }
+                break;
+            }
+        }
+    }
+    Ok(Reply::Io {
+        count: done,
+        next: offset + done as u64,
+    })
 }

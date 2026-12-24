@@ -31,3 +31,6 @@ resident-fat = { version = "=0.3.1", default-features = false }
 
 [dev-dependencies]
 fatfs = { package = "starry-fatfs", version = "=0.4.1-preview.2", default-features = false, features = ["std", "lfn", "unicode"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix = { version = "1", features = ["time"] }
