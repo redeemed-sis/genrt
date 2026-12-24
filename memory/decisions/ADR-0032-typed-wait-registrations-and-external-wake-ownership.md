@@ -4,6 +4,9 @@
 
 Accepted
 
+[ADR-0093](ADR-0093-direct-kernel-switching.md) supersedes this decision
+only for subsystem token API.
+
 ## Context
 
 ADR-0031 centralized scheduler lifecycle transitions, but blocking identity was

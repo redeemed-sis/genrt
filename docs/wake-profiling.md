@@ -66,7 +66,7 @@ Flow: SVC -> block -> idle -> timer IRQ -> resume -> EL0
 Each section retains `Interval | Count | Average (ns) | Maximum (ns)` columns.
 For example, `scheduler-acquired -> timer-rearmed` and
 `context-restored -> return-to-user` overlap the idle stage rows and appear only
-under totals. Context restoration prepares a return frame, not actual EL0
+under totals. Context restoration prepares the user bank and VM, not actual EL0
 execution; the final register restoration and ERET follow the return hook.
 Generic selection may occur after the originating IRQ completes: its groups
 describe separate branches, not a strict timeline. Early returns have no
@@ -100,24 +100,24 @@ rtbench running in EL0
     |
     | SVC: clock_nanosleep()
     v
-kernel prepares the blocked thread and an idle return context
+kernel blocks rtbench and selects idle
     |
-    | exception return into idle
+    | switch stacks into idle
     v
 idle on the same CPU
     |
     | physical timer IRQ
     v
-kernel selects rtbench and prepares its EL0 return context
+kernel selects rtbench and installs its user bank and address space
     |
-    | finish IRQ handling, restore registers, ERET
+    | finish IRQ, switch stacks, resume syscall, ERET
     v
 rtbench continues after sleep in EL0
 ```
 
-The wakeup does not resume a suspended `sys_clock_nanosleep()` Rust call.
-The IRQ return frame is replaced with the saved user context, so execution
-returns directly to the userspace instruction after SVC. See the
+The IRQ finishes on the interrupted thread's stack. The switch resumes
+`sys_clock_nanosleep()` on rtbench's stack, which still owns the original
+SVC frame. Only its normal syscall return goes back to EL0. See the
 [sleep handoff](../kernel/src/sched/sleep.rs) and
 [wait commit](../kernel/src/sched/wait.rs) implementations.
 
@@ -136,9 +136,9 @@ instrumentation overhead, not the exclusive cost of a single function.
 2 timer-published
     | commit the wait and select a replacement context
 3 wait-committed
-    | save rtbench's context, prepare idle context and address-space handoff
+    | save rtbench's user bank and prepare idle VM state
 4 sleep-handoff
-    | finish SVC return, enter idle, eventually take the timer IRQ
+    | switch kernel stacks, enter idle, eventually take the timer IRQ
 5 irq-entry
 ```
 
@@ -147,7 +147,7 @@ The first four arrows appear under `Sleep submission`. The final arrow is
 that it has fired. `sleep-handoff` marks completed handoff preparation, not
 the actual exception return or the start of WFI.
 
-Consequently, `sleep-handoff -> irq-entry` includes remaining SVC-return work
+Consequently, `sleep-handoff -> irq-entry` includes the outgoing stack switch
 and any idle execution. It is not purely time spent waiting in WFI. The
 deadline can already have passed during submission; an IRQ may be pending
 before idle receives it.
@@ -166,13 +166,13 @@ For a full-mode `idle` record, the return sequence is linear:
 8 scheduler-acquired
     | complete the wait and commit rtbench as Running/current
 9 wake-selected
-    | prepare its saved return frame and activate its address space
+    | install its user register bank and activate its address space
 10 context-restored
     | finish timer rearm bookkeeping
 11 timer-rearmed
     | finish the interrupt-controller end operation
 12 interrupt-completed
-    | complete the remaining kernel path to the final return hook
+    | switch SP and callee-saved registers, finish the sleep syscall
 13 return-to-user
     | final register restoration, ERET, userspace wrapper and counter probe
    first EL0 observation
@@ -189,7 +189,7 @@ These arrows map to the report sections as follows:
 | Originating IRQ: timer rearm and completion | `10 -> 11 -> 12` |
 | Return to EL0 / next STEP | `12 -> 13 -> first EL0 -> next STEP` |
 
-`context-restored` means the live return frame and address space are prepared;
+`context-restored` means the user bank and address space are prepared;
 rtbench is not executing yet. `return-to-user` is still a kernel observation
 before restoring the general-purpose registers, not the ERET instruction.
 The first EL0 observation is taken after the public sleep wrapper returns.
@@ -307,13 +307,13 @@ counts. Missing fields are not interpreted as zero-latency phases.
 | 1 | Absolute deadline validated and converted |
 | 2 | Exact wait published and nearest timer programmed |
 | 3 | Blocking wait committed |
-| 4 | Outgoing sleep context handoff finished |
+| 4 | Sleep handoff prepared, before switching stacks |
 | 5 | Originating IRQ entry after preserving x0/x1 |
 | 6 | Platform acknowledgement finished |
 | 7 | Exact expired deadline extracted |
 | 8 | Scheduler acquired for expired-event dispatch |
 | 9 | Owner committed as Running/current in the scheduler transition |
-| 10 | Owner context and address space restored |
+| 10 | User bank and address space restored, before switching stacks |
 | 11 | Originating timer IRQ rearm bookkeeping finished |
 | 12 | Originating interrupt controller completion finished |
 | 13 | Final EL0 return hook before GPR restoration |
@@ -326,9 +326,9 @@ silently interpreted as a positive cost. Early returns have only phases 0,
 1 and 13, intersected with the selected pair.
 
 Selection is observed immediately after the transition commits Running/current,
-before invariant validation, outgoing context save, and incoming context restore.
+before invariant validation, user-bank transfers and VM activation.
 Thus selection-to-restoration includes intervening scheduler bookkeeping and
-the outgoing context work, not only incoming register restoration. The exit
+FP/AdvSIMD transfers, not the later kernel stack switch. The exit
 path also includes any outgoing address-space detach before incoming activation.
 
 Entry probes follow preservation of the first exception registers, not the
@@ -431,10 +431,10 @@ controlled attribution or an observed round-trip maximum. START calibration
 was 156 ns for the counter pair and 52 ns for the trace write, not subtracted.
 Exact deployed FIT identity and environment details were not supplied.
 
-The current runtime uses one scheduler transaction for EL0 sleep submission,
+The historical image below used one scheduler transaction for EL0 sleep submission,
 VM-owned CPU-local usercopy lookup, and fixed AArch64 full-frame copies without
-generic memory-copy calls. Probe identities and timing endpoints are unchanged;
-idle context saving and userspace pointer validation remain intact. See
+generic memory-copy calls. [Direct switching](../memory/decisions/ADR-0093-direct-kernel-switching.md)
+retains the probe IDs but moves the stack transfer outside phases 4 and 10. See
 [ADR-0058](../memory/decisions/ADR-0058-bounded-sleep-and-vm-owned-usercopy.md).
 The user-reported reference below follows these changes. It is not a controlled
 per-change attribution; repeat matched normal/full/focused runs before assigning

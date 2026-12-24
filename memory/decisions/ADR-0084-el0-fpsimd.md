@@ -4,6 +4,9 @@
 
 Accepted
 
+[ADR-0093](ADR-0093-direct-kernel-switching.md) supersedes this decision
+only for register bank layout.
+
 ## Context
 
 Compiler-generated userspace code can use any V register, including for

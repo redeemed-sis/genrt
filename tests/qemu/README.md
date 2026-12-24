@@ -41,9 +41,8 @@ remain uninstrumented and reject diagnostic kernel markers.
   saves and 33 restores expected from sleeping and initial dispatch.
   The same lifecycle checks VM usercopy eligibility against the selected
   context, including kernel execution with a lazily retained root.
-  `saved-context-transfer` exercises the real AArch64 save/restore hooks with
-  distinct GPR patterns, ownership tag, untouched kernel bank, exception
-  padding and guard words.
+  `initial-context-frame` checks the real AArch64 first frame, entry PC,
+  stack position, user tag, clean FP bank, padding and enclosing guard words.
 - `vfs-contract`: four-CPU `qemu-test-vfs` kernel with normal init-process
   startup and a controlled C supervisor. Test-only mounts exercise generated
   and writable files, mount-root `..`, cwd, bounded transfers, shared fork
@@ -87,7 +86,11 @@ remain uninstrumented and reject diagnostic kernel markers.
   single-edge coalescing batch, cross-CPU mailbox/join completion, and explicit
   local timer deadlines without a polling quantum. `remote-device-irq` runs
   the shared SPI probe from CPU1, verifies both callbacks on CPU0 and
-  compares the test SPI priority with the console's.
+  compares the test SPI priority with the console's. `direct-waits` checks
+  competing consumers, timed waits, stale signals and cross-CPU thread/IRQ
+  notification. `preemptible-waitpid` verifies an IRQ switch inside a syscall,
+  a committed child join and one syscall entry. Both this and `kernel-contract`
+  sample prefilled stack margins; the pass threshold is 4 KiB remaining.
 - `userspace-contract`: production kernel plus test supervisor, exact
   production-program invocations, and production `taskset` argument, failure,
   status propagation, child-reaping, monotonic time, relative/absolute sleep,

@@ -263,6 +263,58 @@ syscall path. A guest that remains silent until the deadline times out; early
 QEMU exit or serial closure fails without waiting for that deadline. Inspect
 the case log to distinguish these outcomes.
 
+## Direct kernel switching
+
+The post-link check rejects kernel SVC instructions. `smp-boot` exercises
+thread and timer-IRQ producers, competing condition waiters, timeout and
+late completion. A test peer runs during a preempted waitpid; a stack
+sentinel, one handler entry and a committed join check suspension without
+replay. See [ADR-0093](../memory/decisions/ADR-0093-direct-kernel-switching.md).
+
+Test-only stack fill scans sampled the following high-water marks (bytes)
+after worker joins. The tests require 4096 bytes of remaining margin.
+These are samples, not stack bounds. The debug kernel scenario exceeded
+the old 32768-byte capacity; release retains that capacity.
+
+| QEMU configuration | Capacity | kernel-contract | smp-boot |
+| --- | ---: | ---: | ---: |
+| Debug | 65536 | 33928 | 26088 |
+| Release | 32768 | 12184 | 12616 |
+| Release with wake-profile | 32768 | 12216 | 12616 |
+
+### Raspberry Pi 3B+ comparison for issue 39
+
+Agent-run on the same board, CPU3, release FITs loaded into RAM over TFTP.
+Compare five ordinary runs per image and, separately, three instrumented
+runs per image. All returned `result=3000000`.
+
+```text
+taskset 3 rtbench -p 7000 -n 10000 -o 300
+taskset 3 rtbench -p 15000 -n 10000 -o 300 -P
+```
+
+| Metric | abcfdd3 | Direct switch |
+| --- | ---: | ---: |
+| 7 us release average / maximum (ns) | 1499 / 8781 | 1543 / 11385 |
+| 7 us overruns / 50000 steps | 5 | 5 |
+| 15 us profiled release average / maximum (ns) | 3061 / 11354 | 3088 / 11511 |
+| 15 us profiled overruns / 30000 steps | 0 | 0 |
+
+Averages are medians of run averages. Maxima include startup. Each ordinary
+run had one overrun. All instrumented cycles were complete idle wakes with
+no early returns or losses. Both median averages and both observed
+maxima increased. This measures periodic release latency,
+not isolated switch cost, a guaranteed 7 us period or worst-case latency.
+
+Measured FIT SHA-256, in ordinary and instrumented pairs:
+
+```text
+abcfdd3         b19b02f8a90deca19f70dc8a595c056ae98d27d236a934ce7954c1f9e604ad69
+abcfdd3 profile a82c6cdf4184afbbcdbcc2b08fc658e6f8d0f424facd2ba26a2874c8de213f92
+direct          0bfe1980cf7989f6c52a80fb61bbf091b9f81e55e87bb2aeea38e37a4e2e5050
+direct profile  d8c9f90880d184e87c32f15391ff18de89d73a327cbcc2be2bbcc380636b9240
+```
+
 ## Device interrupts
 
 The [registry tests](../kernel/src/irq/tests.rs) check separate instances,

@@ -69,17 +69,11 @@ loaded ELF, cwd, FDs, relationships, and terminal status, and records its
 joinable `main_thread`. A fixed process-owned reverse index resolves the current
 thread to that process in O(1) without adding process metadata to the scheduler.
 
-Timer IRQs collect expired typed events and may choose a different return frame.
-Each blocking episode has an exact `WaitToken` containing a generation-aware
-thread identity and per-slot sequence. Condition owners in time, IPC, process,
-or console code publish and later complete that token; the scheduler owns only
-wait lifecycle, runnable state, and ready-queue visibility.
-
-Userspace `clock_nanosleep` uses the same time-owned absolute counter deadlines.
-Its exact wait is consumed automatically when a blocked EL0 frame becomes
-runnable because syscall return resumes directly in userspace and has no
-kernel-stack continuation. Kernel sched-call waits and condition-owner waits
-retain explicit completion consumption.
+Timer IRQs collect expired typed events and may select another thread.
+Sleep and join retain exact wait identity inside scheduling. Mailboxes use
+`WaitQueue`; `Completion` latches operation results. Both primitives hide
+registration, first-wins arbitration and cleanup. The VFS restart path
+remains a compatibility exception. See [blocking](src/sched/README.md#wait-registration-and-completion).
 
 Clock sleep branches before the out-of-line dispatcher for other syscalls.
 Buffered I/O and filesystem temporaries therefore stay out of its stack frame;
@@ -105,14 +99,11 @@ slot generation, current-thread identity, and ready-queue membership. It returns
 context-free switch outcomes; architecture-neutral handoff code separately
 saves and restores typed contexts and activates the selected address space.
 
-Architecture entry code wraps each live exception frame in one non-null,
-exclusive `ActiveContext`. Generic syscall handlers receive a decoded
-`SyscallRequest` and mutate return state only through that context. Each
-occupied scheduler slot owns one inline, non-copyable `SavedContext`; bootstrap,
-spawn, fork, block, preemption, and first entry use typed facade operations.
-Only the architecture adapter interprets the frame prefix and user register
-bank. The [AArch64 layout](../arch/aarch64/README.md) keeps the live exception
-stack independent of persistent thread storage.
+Lower-EL syscall dispatch receives a decoded request and one exclusive
+`ActiveContext` for the live trap frame. That frame stays on its thread's
+stack across blocking and preemption. The scheduler switches opaque
+`KernelContext` continuations after releasing its lock and completing any
+active interrupt. See the [AArch64 layout](../arch/aarch64/README.md#exceptions-irq-and-task-return).
 
 ## Allocation and synchronization
 
@@ -120,8 +111,8 @@ stack independent of persistent thread storage.
 owners use allocation-free `SpinLock` or IRQ-safe `IrqSpinLock`; CPU-local
 scheduler, preemption, timer, and ready state remains owner-local. Nested
 `PreemptGuard` leaves IRQs in their caller-selected state, coalesces scheduler
-requests, and performs a deferred handoff only at a typed timer-return or
-private sched-call checkpoint. Heap use is allowed in bootstrap and normal
+requests, and performs a deferred handoff only at a timer/IPI exit or
+direct task checkpoint. Heap use is allowed in bootstrap and normal
 thread context. IRQ, scheduler, timed-event, and frame-handoff paths operate on
 bounded preallocated storage.
 
@@ -143,9 +134,9 @@ shortcut or free process FD slot. See the [VFS guide](src/fs/README.md).
 The process layer creates TTBR0 roots, loads static ELF segments, prepares user
 stacks, and transfers each stack into a normal joinable user thread. `fork`
 performs bounded eager copying; `execve` stages a replacement before atomically
-swapping process and current-thread resources; process exit/fault wakes its
-registered waiter after releasing the [process heap](src/memory/README.md#process-heap)
-and then uses ordinary thread exit/join/reap. Reap releases
+swapping process and current-thread resources; process exit/fault publishes
+terminal state and releases the [process heap](src/memory/README.md#process-heap)
+before ordinary thread exit/join/reap. Reap releases
 the user stack before the process destroys its ELF frames and address space.
 
 Each process, main thread, and published TTBR0 root share one immutable logical

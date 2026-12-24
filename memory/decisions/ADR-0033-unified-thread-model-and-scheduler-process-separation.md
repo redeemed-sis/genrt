@@ -4,6 +4,9 @@
 
 Accepted
 
+[ADR-0093](ADR-0093-direct-kernel-switching.md) supersedes this decision
+only for stack and continuation storage.
+
 ## Context
 
 The scheduler exposed `ThreadId` as its public lifecycle handle while retaining

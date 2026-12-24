@@ -4,6 +4,9 @@
 
 Accepted
 
+[ADR-0093](ADR-0093-direct-kernel-switching.md) supersedes this decision
+only for checkpoint entry.
+
 ## Context
 
 ADR-0029 separated local IRQ exclusion from task-preemption exclusion, but its

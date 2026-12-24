@@ -10,12 +10,20 @@ The scheduler is a bounded round-robin engine with one shared thread table and
 fixed per-logical-CPU contexts. CPU0 preallocates one permanent idle slot for
 every expected CPU. Each registered CPU initializes local idle/current state
 and becomes online only at first saved-frame entry. `Thread` is the only
-schedulable entity. Context
-switches save a borrowed `ActiveContext` into the current thread's owned
-`SavedContext` and restore the selected thread into the live return context.
-The architecture adapter transfers user FP/AdvSIMD registers through these
-same operations. No-switch outcomes skip both operations. Terminal handoff
-restores the successor without saving the exiting thread.
+schedulable entity. Every slot preallocates an immovable stack (64 KiB with
+debug assertions, 32 KiB otherwise) and one opaque `KernelContext`. The latter
+holds the kernel continuation and, for user threads, the FP/AdvSIMD bank.
+Trap frames belong to the thread's stack, not to scheduler state.
+
+A voluntary checkpoint masks local IRQs, commits a selection, prepares the
+user bank and address space, and releases scheduler ownership. Only then does
+`Handoff::run` switch stacks. IRQ dispatch uses the same mechanism but finishes
+timer rearm and controller completion first. A resumed task returns from the
+switch at its original call site with IRQs still masked; its own guard restores
+the prior mask. A fresh stack returns into exception restoration with a seeded
+first frame. Initial and terminal transfers have no outgoing continuation.
+No-switch decisions touch neither the stack pointer nor the user bank. See
+[ADR-0093](../../../memory/decisions/ADR-0093-direct-kernel-switching.md).
 
 `CpuId` is a checked logical identity supplied by the boot CPU registry; generic
 scheduler code never uses raw MPIDR. Every context owns its current thread,
@@ -60,11 +68,11 @@ its generation matches. Release makes the old ID stale; reuse advances the
 generation before publication.
 
 A free `ThreadSlot` parks one preallocated kernel stack and retains the next
-checked wait sequence. It has no `Thread` or `SavedContext`. An occupied slot
+checked wait sequence. It has no live thread or continuation. An occupied slot
 contains one `Thread`, which owns:
 
 - `ThreadState`;
-- one non-copyable `SavedContext`;
+- one non-copyable `KernelContext`;
 - the parked kernel stack;
 - active wait metadata and join/exit state;
 - optional `UserThreadResources { AddressSpaceId, OwnedUserStack }`.
@@ -145,8 +153,7 @@ context is still saved: idle entry is not contracted to be restartable. See
 Userspace-to-idle handoff retains the installed TTBR0 root and active VM record;
 idle never uses user pointers. Resuming that root requires no write or TLBI.
 Other kernel threads detach, different user roots activate normally, and user
-exit clears a retained root before retired-thread reap. Context save/restore
-and the assembly ABI remain unchanged.
+exit clears a retained root before retired-thread reap.
 
 The same architecture counter backs userspace `CLOCK_MONOTONIC` observation,
 resolution, relative sleeps, and `TIMER_ABSTIME` deadlines. Checked conversion
@@ -170,14 +177,14 @@ cannot remain selected indefinitely. Remote publication and its coalescing bit
 change under shared scheduler ownership before a targeted SGI is issued. The
 target IRQ drains all ingress, clears the bit in that same ownership domain,
 and requests its normal local checkpoint; duplicate SGIs are harmless. A
-quantum or IPI switch is committed only at the frame-handoff boundary. Handoff
-code saves/restores `SavedContext`, activates the selected `AddressSpaceId` or
+quantum or IPI switch is committed only at the IRQ exit checkpoint. Handoff
+code prepares the user bank, activates the selected `AddressSpaceId` or
 clears TTBR0, and never resolves a process.
 
 Thread preemption exclusion is nested and IRQ-enabled. Quantum expiration and
 deadline wakeups continue bounded IRQ bookkeeping while a guard is active, but
 optional handoff leaves the current thread `Running` and records one coalesced
-request. Timer IRQ return and the private EL1 `PreemptCheckpoint` sched call
+request. IRQ exit and the direct task checkpoint
 consume that request only at depth zero. Kernel yield uses the same checkpoint
 and cannot bypass a guard.
 
@@ -200,11 +207,27 @@ completion after commit performs `Blocked -> Ready`. The first exact
 completion wins. Duplicate and stale generation/sequence completions cannot
 change cause or ready membership.
 
-Most waits retain `Completed` metadata until their owner consumes the winning
-cause. A userspace sleep has no kernel-stack continuation after wake and needs
-no interruption result yet, so its blocked completion atomically clears the
-metadata while making the thread ready. An early completion is still consumed
-during commit. This automatic mode carries no device-specific scheduler reason.
+Sleep and join consume blocked waits automatically on readiness; join
+publishes the result separately. `waitpid` claims one child under process
+ownership, then joins its main thread outside that lock. The same syscall
+resumes, consumes status and revalidates the output address. No replay or
+process-side wait registration is needed.
+
+[WaitQueue and Completion](../sync/wait.rs) hide explicit wait consumption:
+
+- Publish a FIFO registration and recheck the predicate on the waiting CPU
+  outside both queue and scheduler locks. Cancel if ready; otherwise commit.
+  Notifications detach one registration or a bounded snapshot before waking.
+  A timeout can win first; single wake skips stale registrations.
+- Publish resource changes under their own synchronization before notification.
+  A wake grants no ownership. Mailbox send/receive retry the ring operation
+  under its lock, preserving the original deadline if another caller wins.
+- Completion latches a release/acquire signal, including before registration.
+  It does not own the result or cancel work on timeout. Stop the producer and
+  drain outstanding IRQs before resetting with exclusive access. A duplicate
+  signal before reset is harmless; a raw device IRQ carries no generation.
+- Outside scheduling, sync and time/profiling, only the legacy VFS restart
+  path and its backends and UART endpoints still handle exact tokens (#40).
 
 EL0 sleep holds one scheduler guard and one `CpuScheduler` view from automatic
 wait preparation through exact deadline publication and commit. Only the
@@ -237,13 +260,13 @@ across an active guard.
 ## Thread lifecycle
 
 Scheduler bootstrap allocates all slots, kernel stacks, and container capacity.
-Runtime spawn moves a parked stack into a new `Thread`, initializes its inline
+Runtime spawn moves a parked stack into a new `Thread`, initializes its parked
 context, and queues it without growing scheduler storage. Reap extracts any
 `OwnedUserStack` under short local-IRQ exclusion and destroys it only after the
 guard is released.
 
 Exit first records the outgoing thread in one CPU-local retired slot. The
-thread remains occupied while exception return still uses its kernel stack;
+thread remains occupied while the terminal handoff still uses its kernel stack;
 only the next scheduler entry on that CPU may finalize join completion and
 publish the stack for reuse. This prevents another CPU from reusing a live
 handoff stack. Exit requests a coalesced local scheduler SGI so that this next
@@ -264,7 +287,7 @@ own finite static-thread arrays without changing round-robin behavior.
   fast paths.
 - Idle is permanent, non-joinable, and never reclaimed.
 - Debug and QEMU-test builds run a bounded, allocation-free invariant walk.
-- `SavedContext` layout is opaque to scheduler policy; Rust and architecture
+- `KernelContext` layout is opaque to scheduler policy; Rust and architecture
   trap-frame contracts change together inside the architecture facade.
 - The current process model has one user thread. Multiple threads sharing one
   process/address space remain future work.

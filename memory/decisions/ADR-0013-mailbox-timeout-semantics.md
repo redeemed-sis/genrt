@@ -4,6 +4,9 @@
 
 Accepted
 
+[ADR-0093](ADR-0093-direct-kernel-switching.md) supersedes this decision
+only for timeout arbitration.
+
 ## Context
 
 The bounded mailbox IPC primitive already owns its fixed-capacity message buffer

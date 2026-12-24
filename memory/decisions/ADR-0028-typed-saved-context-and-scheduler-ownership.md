@@ -4,6 +4,9 @@
 
 Accepted
 
+[ADR-0093](ADR-0093-direct-kernel-switching.md) supersedes this decision
+only for saved execution representation.
+
 ## Subsequent refinement
 
 [ADR-0084](ADR-0084-el0-fpsimd.md) supersedes the saved storage size and

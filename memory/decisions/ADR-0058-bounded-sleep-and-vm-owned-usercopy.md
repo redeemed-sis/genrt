@@ -4,6 +4,9 @@
 
 Accepted
 
+[ADR-0093](ADR-0093-direct-kernel-switching.md) supersedes this decision
+only for frame copies.
+
 [ADR-0084](ADR-0084-el0-fpsimd.md) supersedes the persistent context
 footprint only. The GPR copy and exception stack footprint are unchanged.
 

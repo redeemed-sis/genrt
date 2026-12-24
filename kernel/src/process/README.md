@@ -17,7 +17,7 @@
 
 `ProcessSlot` contains only its generation and one identity-independent
 `Process`. That aggregate owns `ProcessState`, `ProcessResources`, parent and
-main-thread relationships, terminal status, and process wait/consumer metadata.
+main-thread relationships, terminal status, and one consumer claim.
 `ProcessResources` owns the address space, ELF image, and
 `ProcessFileState { FdTable, cwd, pending }`; it never contains a user stack. The
 corresponding `Thread` owns its `OwnedUserStack` and retains only a non-owning
@@ -85,6 +85,12 @@ The table publishes and clears the reverse index with `main_thread`; scheduler
 code never stores or resolves a `ProcessId`. Its IRQ-safe SMP lock covers only
 bounded slot/index mutation. It is released before waiter completion,
 scheduler handoff, user copy, parsing, or resource cleanup.
+
+A specific-child `waitpid` validates its status pointer and checks parentage
+when claiming the sole consumer. It joins the child's main thread with no
+process lock held, resuming on the same syscall stack. It then copies status
+through a fresh usercopy check. The process record stores no wait token and
+this syscall never rewinds the userspace PC.
 
 Operation modules use sibling interfaces, never the public facade. Table
 critical sections cover slot/index and bounded process-local mutations;

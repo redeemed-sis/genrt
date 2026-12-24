@@ -25,7 +25,8 @@ use named hooks. The V1 export phase identifiers and layout remain unchanged.
 
 `wake_selected` is emitted by the transition that commits Running/current,
 before invariant validation or context handoff. `context_restored` remains in
-handoff code after incoming context restoration and address-space activation.
+handoff code after user-bank preparation and address-space activation. The actual
+kernel stack transfer waits for IRQ completion on a direct idle wake.
 
 ## Ownership
 

@@ -45,9 +45,11 @@ Changes that invalidate one require architecture review and an ADR.
 - Generic kernel live-context APIs use an opaque, non-null, exclusive
   `ActiveContext`; syscall register decoding and live-frame mutation remain in
   the architecture layer.
-- Live exception contexts and scheduler-saved contexts are distinct ownership
-  domains. Each occupied scheduler slot owns exactly one inline, non-copyable
-  `SavedContext`; free slots own none.
+- A trap frame belongs to the interrupted thread's kernel stack until its own
+  exception return. Never replace it with a different thread's return state.
+  Each thread owns a stable, opaque `KernelContext`. Selection pins both
+  stacks until the transfer with local IRQs masked, no locks held and the
+  active interrupt completed. Only the owner CPU may run the continuation.
 - User FP/AdvSIMD state is live on the running CPU and persisted by the
   architecture adapter on a real handoff. No-switch exception handling must
   not touch it. Fork snapshots the live bank before publishing the child;
@@ -227,8 +229,8 @@ Changes that invalidate one require architecture review and an ADR.
   membership change only through the scheduler transition layer. A non-idle
   `Ready` thread has exactly one current-generation queue entry, and every
   initialized CPU has exactly one `Running` thread equal to local `current`.
-- A free thread slot owns no `Thread`, `SavedContext`, or active wait. It parks
-  the preallocated kernel stack and next wait sequence; an occupied `Thread`
+- A free thread slot has no live thread, continuation or wait. It parks
+  the preallocated stack/context storage and next wait sequence; an occupied `Thread`
   owns the stack, context, active wait, join/exit state, and optional user stack.
   An exiting current thread remains occupied in the owner CPU's single retired
   slot until a later scheduler entry runs on the replacement stack; only then
@@ -242,10 +244,15 @@ Changes that invalidate one require architecture review and an ADR.
 - A thread is scheduler-blocked exactly when its inline wait metadata is
   `Blocked`. `Prepared` belongs only to the current running thread; `Completed`
   retains one first-wins cause until exact consumption.
-- A blocked EL0 clock sleep is the sole automatic-consumption wait: completion
-  clears its metadata while publishing readiness because no signal result or
-  kernel-stack continuation remains to consume it. Early completion is still
-  consumed at commit.
+- Sleep and join use automatic consumption: readiness clears blocked wait
+  metadata. Join results live separately. Explicit waits consume the winning
+  cause exactly once on the resumed task's stack.
+- Never block in interrupt context or while holding a spinlock or preemption
+  guard. Check a condition again after queue registration outside both queue
+  and scheduler locks. Publish before notification, claim under resource
+  ownership and retain the original absolute deadline across retries.
+- Completion signals are latched with release/acquire ordering. Timeout ends
+  the wait only. Quiesce the producer and pending IRQs before exclusive reset.
 - EL0 sleep may hold scheduler ownership across its bounded exact timer
   publication and commit; the nested time lock is released before selection.
   No usercopy or allocation occurs while this scheduler guard is held.
@@ -364,7 +371,8 @@ Changes that invalidate one require architecture review and an ADR.
   The kernel owns page mappings only. Fork preserves independent pools at
   identical virtual addresses; exec initializes fresh state. Do not treat
   heap growth, copying or zeroing as constant-time work.
-- EL1 sched calls and EL0 syscalls are distinct ABIs even when both use `svc`.
+- Only userspace uses `svc`. Scheduling uses a direct switch; a blocking
+  `waitpid` resumes the original call without rewinding the userspace PC.
 - Syscall ABI changes require an ADR, userspace header changes, and contract
   tests using the exact production executable.
 - Linux-shaped reboot validation precedes one allocation-free terminal power

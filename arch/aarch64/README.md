@@ -177,39 +177,45 @@ remain available with kernel pointer validation. See
 [ADR-0053](../../memory/decisions/ADR-0053-el0-monotonic-counter-fast-path.md).
 
 The vector table saves the full trap frame before using interrupted GPRs.
-Current-EL SVC handles kernel task calls; lower-EL SVC dispatches userspace
+Current-EL synchronous exceptions are fatal; lower-EL SVC dispatches userspace
 syscalls. Lower-EL frames save `SP_EL0` while retaining a valid EL1 kernel stack.
 Restore selects EL1 or EL0 from SPSR mode bits and returns with `eret`.
 
 Successful lower-EL SVC dispatch does not read FAR or copy a diagnostic frame.
 Synchronous faults and unknown syscall numbers enter a cold helper that logs
-the original live frame before process termination can replace it. Unknown
+the original live frame before process termination. Unknown
 dispatch leaves the context untouched, and the full assembly frame ABI remains
 unchanged for blocking, fork, exec, and scheduler handoff.
 
-Rust exception entry wraps each live `TrapFrame` once as the generic kernel's
+Lower-EL SVC wraps the live `TrapFrame` once as the generic kernel's
 opaque `ActiveContext`. The AArch64 context adapter alone decodes `x8` and
 `x0..x5` into `SyscallRequest`, stores syscall results in `x0`, rewinds `ELR_EL1`
 for restartable SVC, and replaces EL0 state after exec while preserving
-`kernel_sp`. Scheduler slots own opaque inline `SavedContext` values. The
-AArch64 adapter checks and interprets two distinct layouts:
+`kernel_sp`. The 280-byte frame and 8-byte padding/scratch remain on the
+originating stack, even if a syscall is preempted or sleeps.
 
-| Offset | Live exception stack | Persistent `SavedContext` |
-| ---: | --- | --- |
-| 0 | 280-byte `TrapFrame` | Same frame prefix |
-| 280 | 8 bytes of padding or diagnostic scratch | User-thread ownership tag |
-| 288 | End of stack allocation | 32 full 128-bit V registers, then FPCR and FPSR |
-| 816 | | End of saved storage |
+[KernelContext](src/context.rs) has a separate, checked 640-byte layout:
 
-Fixed GPR transfers copy only the frame prefix. A user thread can block
-inside EL1, so FP ownership follows the thread, not the saved SPSR mode.
+| Offset | Suspended kernel thread |
+| ---: | --- |
+| 0 | x19..x30 (including FP and LR) |
+| 96 | EL1 SP |
+| 104 | User-bank ownership tag |
+| 112 | 32 full 128-bit V registers, then FPCR and FPSR |
+
+With IRQs masked the scheduler prepares the bank and address space. After
+unlock and any EOI, [arch_switch_registers](src/exceptions.s) transfers the
+callee-saved registers, LR and SP, then uses `ret`. The incoming LR resumes
+a switch call or, on first entry, restores an initial stack frame with
+`eret`. The old stack remains pinned. FP ownership follows the thread even
+when a timer interrupts its syscall at EL1.
+
 Each CPU checks FP and AdvSIMD in `ID_AA64PFR0_EL1`, sets `CPACR_EL1.FPEN`
 to `0b11` and synchronizes before scheduler admission. A missing feature
 or failed readback prevents that CPU from running tasks.
 
 On a switch, save the outgoing user's live bank and restore the incoming
-user's bank. Kernel and idle threads still save the full frame but never
-transfer a bank. An IRQ or ordinary syscall returning to the same thread
+user's bank. Kernel and idle threads never transfer a bank. An IRQ or ordinary syscall returning to the same thread
 leaves the registers live. Fork snapshots the parent on its own CPU before
 child publication; fresh entry and committed exec install zeros. See
 [ADR-0084](../../memory/decisions/ADR-0084-el0-fpsimd.md).
@@ -272,15 +278,15 @@ On QEMU, cross-CPU runnable publication uses SGI 1 as a scheduler-only notificat
 The architecture translates the logical destination through its immutable GIC
 target binding, orders published scheduler state before `GICD_SGIR`, and sends
 to exactly one interface. IRQ entry acknowledges the full IAR, lets the generic
-scheduler drain target-owned ingress and update the existing return context,
-then EOIs that same IAR. The SGI carries no payload and is not a general-purpose
+scheduler drain ingress and select a thread, then EOIs that same IAR before
+the stack switch. The SGI carries no payload and is not a general-purpose
 IPI channel.
 
 ## Build invariants
 
 - Rust `TrapFrame` layout and assembly offsets change together.
-- `SavedContext` storage must fit and align `TrapFrame`; generic scheduler code
-  must not cast or inspect either representation.
+- `KernelContext` must fit and align the checked register layout. Kernel code
+  contains no `svc`; only EL0 initiates syscalls.
 - Only the save and restore routines in `src/fpsimd.rs` may access FP/SIMD
   registers in the linked kernel. Kernel Rust stays soft-float.
 - MMIO accesses use documented Device mappings and localized volatile `unsafe`.

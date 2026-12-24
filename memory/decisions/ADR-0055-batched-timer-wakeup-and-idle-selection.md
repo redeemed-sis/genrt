@@ -4,6 +4,9 @@
 
 Accepted
 
+[ADR-0093](ADR-0093-direct-kernel-switching.md) supersedes this decision
+only for idle context transfer.
+
 Supersedes [ADR-0037](ADR-0037-per-cpu-deadline-queues-and-direct-scheduler-dispatch.md)
 only for per-event timer-to-scheduler dispatch. CPU-local queue ownership,
 direct typed dispatch, and remote insertion restrictions remain unchanged.

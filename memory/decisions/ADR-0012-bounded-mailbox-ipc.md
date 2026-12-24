@@ -4,6 +4,9 @@
 
 Accepted
 
+[ADR-0093](ADR-0093-direct-kernel-switching.md) supersedes this decision
+only for mailbox registration.
+
 ## Subsequent refinement
 
 [ADR-0029](ADR-0029-local-irq-and-task-preemption-exclusion.md) renames the

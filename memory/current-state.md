@@ -190,8 +190,7 @@ accepted ADRs remain authoritative when details differ.
   exact timer publication, and commit. Time ownership ends before handoff.
   Usercopy obtains its identity from VM-owned CPU-local installed-root and
   user-access publication, without a scheduler lookup. Idle retains root
-  lifetime but not usercopy eligibility. AArch64 saved/live transfers use a
-  fixed GP-register copy of the full payload, preserving idle and frame ABI.
+  lifetime but not usercopy eligibility.
   See [ADR-0058](decisions/ADR-0058-bounded-sleep-and-vm-owned-usercopy.md).
 - POSIX sleep uses one time-owner sleep/quantum publication transaction.
   Single-page user reads use architecture EL0 permission translation with the
@@ -241,24 +240,22 @@ accepted ADRs remain authoritative when details differ.
   home-CPU wakeup, bootstrap, and validation retain explicit target selection.
 - Production bootstrap provides one idle thread per online CPU and one kernel
   init thread on CPU0; the latter launches and joins userspace `/init`.
-- Context switching replaces the saved trap frame selected for IRQ or syscall
-  return rather than using a normal function-call switch.
-- Architecture entry owns each live exception frame through one non-null,
-  exclusive `ActiveContext`. Generic syscall dispatch consumes a decoded
-  six-argument request and has no AArch64 register-layout knowledge.
-- Each occupied scheduler slot owns one inline, non-copyable `SavedContext`;
-  free slots own none. Generic scheduling uses typed save, restore, entry, and
-  fork construction without frame-word or register-layout knowledge.
-- AArch64 checks and enables FP/AdvSIMD per CPU. The 816-byte saved context
-  includes the user bank without growing the 288-byte exception stack frame.
+- Voluntary scheduling, IRQ exit and initial entry use a direct kernel
+  switch; there is no private scheduler SVC. A live exception frame stays
+  on the originating stack. Only syscall entry borrows it as `ActiveContext`.
+  [ADR-0093](decisions/ADR-0093-direct-kernel-switching.md) details ownership;
+  see [stack measurements and Pi comparison](../docs/testing.md#direct-kernel-switching).
+- AArch64 checks and enables FP/AdvSIMD per CPU. Each preallocated thread
+  stack (64 KiB debug, 32 KiB release) has a 640-byte `KernelContext` for
+  x19..x30, SP, ownership and the user bank. Exception frames remain 288 bytes.
   Fork captures live state before publication, including remote placement;
   committed exec clears it. See [ADR-0084](decisions/ADR-0084-el0-fpsimd.md)
   and the [physical Pi comparison](../docs/testing.md#physical-comparison-for-issue-33).
   The four-core register lifecycle probe passed on the Pi. Measured mean
   user-to-user handoff time rose from 627 to 771 ns; no-switch IRQ p99
   remained seven counter ticks. These are instrumented observations, not bounds.
-- Raw context pointers and `TrapFrame` casts are confined to the AArch64 facade
-  and assembly entry boundary. Context switching remains bounded and
+- Only the scheduler handoff and architecture facade pass opaque kernel
+  context pointers. Only architecture code interprets register layouts. Context switching remains bounded and
   allocation-free.
 - The architected timer runs in per-CPU one-shot nearest-deadline mode.
 - The same architecture counter is the userspace `CLOCK_MONOTONIC` domain.
@@ -297,8 +294,8 @@ accepted ADRs remain authoritative when details differ.
   initialization occurs only after local setup, without a duplicate
   interrupt-readiness flag. Secondary timer IRQs are attributed to their
   logical CPU and may make local scheduler handoff.
-- Reschedule requests coalesce in `kernel::sync::preempt`. Timer IRQ return and
-  a private typed sched-call checkpoint may consume them only at disable depth
+- Reschedule requests coalesce in `kernel::sync::preempt`. IRQ exit and
+  the direct task checkpoint may consume them only at disable depth
   zero; outermost guard release invokes that checkpoint automatically when the
   saved IRQ state is safe.
 - Kernel yield under preemption exclusion returns to the same thread. Blocking
@@ -315,7 +312,7 @@ accepted ADRs remain authoritative when details differ.
 - `ThreadId { index, generation }` directly indexes an occupied bounded slot;
   free and stale generations are rejected without a second scheduler identity.
 - A free slot parks its preallocated kernel stack and next wait sequence. An
-  occupied `Thread` owns that stack, `SavedContext`, lifecycle/join state,
+  occupied `Thread` owns that stack, `KernelContext`, lifecycle/join state,
   active wait metadata, and optional userspace resources.
 - After exit selection, the outgoing thread remains occupied in one CPU-local
   retired slot until the next scheduler entry proves execution moved to the new
@@ -335,13 +332,12 @@ accepted ADRs remain authoritative when details differ.
   and earlier waits by the same live thread cannot complete a later wait.
 - Transition selection returns a context-free switch outcome. Context
   save/restore, TTBR0 activation, and switch logging remain in handoff code.
-- Sleep, thread join, process wait, mailbox, and stdin condition owners publish
-  and complete exact tokens through one prepare/publish/commit protocol. They
-  retain condition payload and cleanup ownership; the scheduler owns only wait
-  lifecycle and runnable visibility.
-- Blocking userspace clock sleeps use automatic completion consumption because
-  EL0 resumes directly after `svc`; other waits retain explicit owner-side
-  completion consumption.
+- Sleep and join consume blocked waits automatically. Mailboxes use two
+  `WaitQueue` conditions, with bounded registration and wakeups. `Completion`
+  latches early notification; reuse requires producer quiescence. Blocking
+  `waitpid` joins once on its original syscall stack. Only VFS and its
+  dependent endpoints retain explicit restart/registration outside the
+  scheduler, synchronization, timer and profiling layers.
 
 ## Processes and userspace
 

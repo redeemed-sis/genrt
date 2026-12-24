@@ -4,6 +4,9 @@
 
 Accepted
 
+[ADR-0093](ADR-0093-direct-kernel-switching.md) supersedes this decision
+only for IRQ frame replacement.
+
 ## Context
 `genrt` already had EL1 vectors, GICv2 timer IRQ delivery, and fixed-priority scheduling.
 The prior switching direction did not perform the handoff on the IRQ return path and could allow scheduler bookkeeping to diverge from actual resumed CPU context.

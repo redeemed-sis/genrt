@@ -4,6 +4,9 @@
 
 Accepted
 
+[ADR-0093](ADR-0093-direct-kernel-switching.md) supersedes this decision
+only for waitpid restart.
+
 Superseded only for the fixed stack extent by
 [ADR-0090](ADR-0090-exec-argument-pages.md).
 
