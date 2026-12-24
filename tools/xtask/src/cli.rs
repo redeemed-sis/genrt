@@ -102,6 +102,8 @@ pub(crate) enum Commands {
         #[arg(long)]
         wake_profile: bool,
     },
+    /// Build the standalone test-only FAT benchmark for transfer to a board.
+    BuildFatBench,
     BuildUserHello,
     BuildUserFault,
     BuildUserReadFile,

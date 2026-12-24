@@ -107,6 +107,9 @@ pub(crate) fn dispatch(cli: Cli) -> Result<()> {
             disk.as_deref(),
         )
         .map(|_| ()),
+        Commands::BuildFatBench => {
+            build_user_program(Profile::Release, "test_fat_bench", true).map(|_| ())
+        }
         Commands::BuildUserHello => build_user_program(Profile::Debug, "hello", false).map(|_| ()),
         Commands::BuildUserFault => {
             build_user_program(Profile::Debug, "fault_null", false).map(|_| ())
@@ -1012,6 +1015,13 @@ struct UserProgram {
 }
 
 const USER_PROGRAMS: &[UserProgram] = &[
+    UserProgram {
+        name: "test_fat_bench",
+        source: "tests/storage/fat_bench.c",
+        checked: true,
+        defines: &[],
+        test_artifact: true,
+    },
     UserProgram {
         name: "test_storage_supervisor",
         source: "tests/qemu/user/storage_supervisor.c",
