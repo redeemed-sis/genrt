@@ -11,7 +11,7 @@ use std::{
 
 const OFFSET: u64 = 1024 * 1024;
 const PARTITION_BYTES: u64 = 64 * 1024 * 1024;
-const PAYLOAD_BYTES: usize = 65_573;
+const PAYLOAD_BYTES: usize = 2 * 65536 + 37;
 
 /// Create a fresh explicitly owned MBR/FAT32 fixture, never a user disk.
 /// # Arguments
@@ -160,7 +160,7 @@ pub(super) fn verify(directory: &Path) -> Result<()> {
     )?;
     let actual = fs::read(&output)?;
     let expected = (0..PAYLOAD_BYTES)
-        .map(|i| (i.wrapping_mul(37).wrapping_add(11)) as u8)
+        .map(|i| (i * 37 + 11 + (i >> 9) + (i % 2) * (i >> 17)) as u8)
         .collect::<Vec<_>>();
     if actual != expected {
         bail!("host FAT extraction differs from expected persistent payload");

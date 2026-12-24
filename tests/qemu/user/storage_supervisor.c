@@ -6,7 +6,7 @@
 
 #define PRODUCER "storage-supervisor"
 #define SUITE "storage-contract"
-#define PERSIST_BYTES 65573u
+#define PERSIST_BYTES (2u * 65536u + 37u)
 #define ENOEXEC 8
 
 
@@ -14,31 +14,22 @@ static void check(int ok, const char *subject) {
     if (!ok) gtrt_fail(PRODUCER, subject, "ASSERT");
 }
 
-static unsigned char pattern(size_t at) { return (unsigned char)(at * 37u + 11u); }
+/* Distinguish sectors, including ones a full 128 KiB apart. */
+static unsigned char pattern(size_t at) {
+    return (unsigned char)(at * 37u + 11u + (at >> 9) + (at % 2) * (at >> 17));
+}
 
 static int write_pattern(int fd, size_t length) {
     static unsigned char bytes[PERSIST_BYTES];
-    size_t offset = 0;
-    while (offset < length) {
-        size_t count = length - offset;
-        if (count > sizeof(bytes)) count = sizeof(bytes);
-        for (size_t i = 0; i < count; i++) bytes[i] = pattern(offset + i);
-        ssize_t done = write(fd, bytes, count);
-        if (done <= 0 || (size_t)done > count) return 0;
-        offset += (size_t)done;
-    }
-    return 1;
+    if (length > sizeof(bytes)) return 0;
+    for (size_t i = 0; i < length; i++) bytes[i] = pattern(i);
+    return write(fd, bytes, length) == (ssize_t)length;
 }
 
 static int read_pattern(int fd, size_t length) {
     static unsigned char bytes[PERSIST_BYTES];
-    size_t offset = 0;
-    while (offset < length) {
-        ssize_t done = read(fd, bytes, sizeof(bytes));
-        if (done <= 0 || (size_t)done > sizeof(bytes) || offset + (size_t)done > length) return 0;
-        for (size_t i = 0; i < (size_t)done; i++) if (bytes[i] != pattern(offset + i)) return 0;
-        offset += (size_t)done;
-    }
+    if (length > sizeof(bytes) || read(fd, bytes, length) != (ssize_t)length) return 0;
+    for (size_t i = 0; i < length; i++) if (bytes[i] != pattern(i)) return 0;
     return read(fd, bytes, 1) == 0;
 }
 
@@ -346,6 +337,8 @@ static void shell_redirection(int writing) {
 }
 
 static void concurrent_append(void) {
+    /* Each append has a bulk body and a shifting partial-sector boundary. */
+    static char record[4096 + 13];
     const char *subject = "concurrent-append";
     gtrt_case_start(PRODUCER, subject);
     const char *path = "/mnt/disk/APPEND.BIN";
@@ -357,7 +350,6 @@ static void concurrent_append(void) {
         pid_t child = fork();
         check(child >= 0, subject);
         if (child == 0) {
-            char record[64];
             memset(record, '0' + cpu, sizeof(record));
             int output = open(path, O_WRONLY | O_APPEND);
             if (output < 3) _exit(1);
@@ -373,7 +365,6 @@ static void concurrent_append(void) {
     fd = open(path, O_RDONLY);
     check(fd >= 3, subject);
     unsigned counts[2] = {0};
-    char record[64];
     for (int i = 0; i < 32; i++) {
         check(read(fd, record, sizeof(record)) == sizeof(record), subject);
         check(record[0] == '1' || record[0] == '2', subject);
@@ -504,6 +495,8 @@ int main(void) {
     int fd = open("/mnt/disk/PERSIST.BIN", writing ? O_CREAT | O_TRUNC | O_WRONLY : O_RDONLY);
     check(fd >= 3, subject);
     check(writing ? write_pattern(fd, PERSIST_BYTES) : read_pattern(fd, PERSIST_BYTES), subject);
+    int alias = dup(fd);
+    check(alias >= 3 && lseek(alias, 0, SEEK_CUR) == PERSIST_BYTES && close(alias) == 0, subject);
     check(fsync(fd) == 0 && close(fd) == 0, subject);
     gtrt_pass(PRODUCER, subject);
     gtrt_case_start(PRODUCER, "storage-poweroff");
