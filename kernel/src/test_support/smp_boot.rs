@@ -41,6 +41,7 @@ scenario::kernel_test_suite! {
     scenarios: [
         "per-cpu-scheduler-state" => per_cpu_scheduler_state,
         "remote-device-irq" => remote_device_irq,
+        "dma-lifecycle" => dma_lifecycle,
         "parallel-pinned-workers" => parallel_pinned_workers,
         "cpu1-timer-round-robin" => cpu1_timer_round_robin,
         "remote-ipi-busy" => remote_ipi_busy,
@@ -546,6 +547,8 @@ fn cpu_id(index: usize) -> cpu::CpuId {
 static AVAILABLE: AtomicUsize = AtomicUsize::new(0);
 static CLAIMS: AtomicUsize = AtomicUsize::new(0);
 static READABLE: WaitQueue = WaitQueue::new();
+static DMA: crate::dma::fixture::Model = crate::dma::fixture::Model::new();
+static DMA_ARMED: AtomicUsize = AtomicUsize::new(0);
 static IRQ_DONE: Completion = Completion::new();
 static IRQ_ARMED: AtomicUsize = AtomicUsize::new(0);
 
@@ -555,6 +558,11 @@ static IRQ_ARMED: AtomicUsize = AtomicUsize::new(0);
 /// # Returns
 /// After bounded notification, without switching or allocating.
 pub(crate) fn notify_from_timer(cpu: cpu::CpuId) {
+    if cpu.index() == 0 && DMA_ARMED.swap(0, Ordering::AcqRel) == 1 {
+        use crate::irq::IrqHandler;
+        *DMA.event.lock() = Some(crate::dma::Event::Complete);
+        crate::dma::Engine::get().unwrap().channels()[0].handle_irq();
+    }
     if cpu.index() == 0 && IRQ_ARMED.swap(0, Ordering::AcqRel) == 1 {
         IRQ_DONE.complete();
     }
@@ -695,6 +703,58 @@ fn preemptible_waitpid() -> ScenarioResult {
     }
     if !sched::stack_margin_for_test() {
         return Err("STACK_MARGIN");
+    }
+    Ok(())
+}
+
+fn dma_lifecycle() -> ScenarioResult {
+    use crate::{
+        dma::{DmaError, Engine, Event, fixture::operation},
+        memory::free_frame_count,
+    };
+    let mut engine = Engine::default();
+    engine
+        .register(alloc::vec![DMA.channel(1, None)])
+        .map_err(|_| "DMA_REGISTER")?;
+    let engine = engine.install().map_err(|_| "DMA_INSTALL")?;
+    let before = free_frame_count();
+    let remote = spawn_on(cpu_id(1), |_| {
+        let Ok(mut op) = operation(crate::dma::Engine::get().unwrap(), 1) else {
+            return 0;
+        };
+        if op.submit().is_err() || op.wait(WORKER_TIMEOUT_MS).is_err() {
+            return 0;
+        }
+        usize::from(op.destination(1).is_ok())
+    })?;
+    let deadline = time::uptime_ms() + WORKER_TIMEOUT_MS;
+    while !engine.channels()[0].waiting() || !sched::blocked_for_test(remote) {
+        if time::uptime_ms() >= deadline {
+            return Err("DMA_WAIT");
+        }
+    }
+    DMA_ARMED.store(1, Ordering::Release);
+    sched::msleep(2);
+    if sched::thread_join(remote) != Ok(1) || before != free_frame_count() {
+        return Err("DMA_WAKE");
+    }
+    let mut op = operation(engine, 1).map_err(|_| "DMA_REUSE")?;
+    op.submit().map_err(|_| "DMA_SUBMIT")?;
+    if op.wait(1) != Err(DmaError::Timeout) || op.source(0) != Err(DmaError::Busy) {
+        return Err("DMA_TIMEOUT");
+    }
+    *DMA.event.lock() = Some(Event::Fault);
+    if op.poll() != Err(DmaError::Failed) || op.submit().is_err() {
+        return Err("DMA_RECOVERY");
+    }
+    DMA.stuck.store(true, Ordering::Release);
+    let active = free_frame_count();
+    drop(op);
+    if active != free_frame_count()
+        || active == before
+        || !matches!(operation(engine, 1), Err(DmaError::Busy))
+    {
+        return Err("DMA_RETENTION");
     }
     Ok(())
 }

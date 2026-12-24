@@ -22,6 +22,11 @@ subject = "remote-device-irq"
 [[steps]]
 action = "expect_case"
 producer = "kernel"
+subject = "dma-lifecycle"
+
+[[steps]]
+action = "expect_case"
+producer = "kernel"
 subject = "parallel-pinned-workers"
 
 [[steps]]
