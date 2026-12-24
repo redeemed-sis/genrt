@@ -23,6 +23,11 @@ directories. QEMU output goes below `target/wake-profile/`; Pi output goes below
 profiling; release validation rejects the diagnostic kernel marker. See
 [sleep/wakeup profiling](../../docs/wake-profiling.md) for collection and reports.
 
+`cargo xtask build-raspberrypi-3b-plus --dma-test` builds an isolated
+[Pi DMA exercise](../../arch/aarch64/platform/raspberrypi-3b-plus/README.md#dma-exercise)
+under `target/raspberrypi-3b-plus/dma-test/`. It conflicts with
+`--wake-profile`. The ordinary build and distribution reject its marker.
+
 `cargo xtask build-raspberrypi-3b-plus` uses the shared hardware builder with
 BCM2837 UART adoption and separate `target/raspberrypi-3b-plus` artifacts.
 With the rebuilt FIT-capable U-Boot, upload `genrt-raspberrypi-3b-plus.itb`

@@ -52,6 +52,35 @@ with IRQs enabled. Pi binds a separate SDHOST PIO owner after validating DTB
 resources, firmware clock bounds and GPIO48-53 ALT0. See
 [storage](../../docs/storage.md) for ownership and verification scope.
 
+### DMA resources
+
+QEMU root-level coherent VirtIO uses a direct physical aperture. On Pi,
+[late discovery](src/platform/bootstrap/pi.rs) resolves RAM through
+`dma-ranges` and peripheral addresses on the device bus separately. The
+property mailbox and the controller use the same [DMA memory](../../kernel/src/dma/README.md)
+API. The Pi cache hook cleans device inputs to PoC, cleans and invalidates
+destinations before handoff and invalidates written buffers on return.
+
+The [Pi probe](src/platform/bootstrap/dma.rs) intersects the DTB mask with
+[Get DMA channels](https://github.com/raspberrypi/firmware/wiki/Mailbox-property-interface#get-dma-channels)
+before probing banks 0..14. It skips busy banks and never writes global
+ENABLE. Interrupts resolve by name or index. Channels 11..14 share GPU
+input `<1 27>`; each action samples only its own bank. SDHOST's
+`<&dma 13>` describes DREQ 13, not a channel claim. See the
+[upstream wiring](https://github.com/torvalds/linux/blob/master/arch/arm/boot/dts/broadcom/bcm2835-common.dtsi#L9-L48).
+
+The [backend](src/platform/bcm2835_dma.rs) reads DEBUG.LITE and implements
+linear, four-byte aligned, single-beat transfers. Each 32-byte control block
+waits for write responses; only the last requests an interrupt. Normal and
+Lite limits are respectively 2^30 - 4 and 2^16 - 4 bytes per descriptor.
+Stopping pauses the channel and severs the next link before abort; abort
+alone could advance to another block. Recovery has a 10 ms budget. An error
+or unconfirmed drain triggers reset and quarantine, not reuse. See
+[Broadcom ARM Peripherals, chapter 4](https://datasheets.raspberrypi.com/bcm2835/bcm2835-peripherals.pdf#page=38)
+and the [Linux Lite limit](https://codebrowser.dev/linux/linux/drivers/dma/bcm2835-dma.c.html#173).
+
+### QEMU boot
+
 On QEMU, the kernel is loaded at physical `0x4008_0000`. CPU0 enters the low-linked
 `_start` trampoline, uses bootstrap stack slot zero, parses the QEMU-loaded DTB,
 builds bootstrap TTBR0/TTBR1 tables, programs EL1 translation state, enables
@@ -121,7 +150,7 @@ again for each virtio node. Drivers receive prepared resources, not DTB bytes.
 On Pi, the low parser also extracts the root ARM-local controller's `reg`.
 Early runtime bootstrap resolves its GPU cascade and publishes both MMIO bases
 and the GPU domain phandle before IRQ setup or secondary release. Late SDHOST
-matching reuses that domain, and the IRQ driver owns bank-aware mask queries.
+and DMA matching reuse that domain; the IRQ driver owns bank-aware mask queries.
 GPU registers are contained in the mapped peripheral window; only ARM-local
 needs a separate IRQ mapping. Register offsets remain driver-owned, not DTB
 properties. See [ADR-0076](../../memory/decisions/ADR-0076-dtb-owned-pi-interrupt-resources.md).

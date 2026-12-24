@@ -18,6 +18,7 @@ Use the narrowest document that owns the question:
 | Scheduling, time, threads, IPC | [`kernel/src/sched/README.md`](../kernel/src/sched/README.md) |
 | Mount-aware VFS, initramfs, paths, FDs | [`kernel/src/fs/README.md`](../kernel/src/fs/README.md) |
 | QEMU virtio, Pi SDHOST, FAT32 storage and persistence | [`storage.md`](storage.md) |
+| DMA memory, channels and finite transfers | [DMA guide](../kernel/src/dma/README.md), [Pi measurements](testing.md#raspberry-pi-dma-verification) |
 | Userspace build and ABI | [`user/README.md`](../user/README.md) |
 | Build and artifact workflows | [`tools/xtask/README.md`](../tools/xtask/README.md) |
 | QEMU contracts | [`testing.md`](testing.md), [`tests/qemu/README.md`](../tests/qemu/README.md) |

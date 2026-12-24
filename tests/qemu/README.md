@@ -88,7 +88,11 @@ remain uninstrumented and reject diagnostic kernel markers.
   the shared SPI probe from CPU1, verifies both callbacks on CPU0 and
   compares the test SPI priority with the console's. `direct-waits` checks
   competing consumers, timed waits, stale signals and cross-CPU thread/IRQ
-  notification. `preemptible-waitpid` verifies an IRQ switch inside a syscall,
+  notification. `dma-lifecycle` uses test-only device status and an actual
+  CPU0 timer IRQ to complete a blocked CPU1 transfer. It checks frame return,
+  timeout, recovered failure, reuse and retention on an uncertain drop.
+  This tests [DMA ownership](../../kernel/src/dma/README.md), not Pi hardware.
+  `preemptible-waitpid` verifies an IRQ switch inside a syscall,
   a committed child join and one syscall entry. Both this and `kernel-contract`
   sample prefilled stack margins; the pass threshold is 4 KiB remaining.
 - `userspace-contract`: production kernel plus test supervisor, exact

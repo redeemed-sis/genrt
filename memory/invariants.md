@@ -344,9 +344,16 @@ Changes that invalidate one require architecture review and an ADR.
   acquire its pin before releasing the resolved object. VFS reserves removal
   atomically against all pins and retains that reservation across backend waits;
   no lock spans I/O. Registry slot reuse cannot revive a retired node identity.
-- DMA uses exclusive preallocated physical backing, not borrowed caller memory.
-  An uncertain completion is not cancellation: poison and retain device-owned
-  storage. Block requests/transfers have finite driver-owned deadlines. FAT
+- DMA uses page-exclusive backing and checked full-range bus translations,
+  never borrowed caller memory. Synchronize every payload and descriptor on
+  ownership changes. Coherent rings retain their own handoff protocol.
+  Only permitted channels and exclusively delegated peripheral ports may
+  be leased. IRQ sharing never grants peer access. Submission and IRQ work
+  allocate nothing; task recovery and cache work run outside IRQ locks.
+  A timeout does not cancel DMA. Before reuse, drain hardware and retire old
+  notifications. If stop is uncertain, quarantine the channel, its port
+  claim and all DMA-visible storage. See [ADR-0094](decisions/ADR-0094-dma-ownership.md).
+- Block requests/transfers have finite driver-owned deadlines. FAT
   has no global call/time budget and no hard wall-time guarantee;
   no disk waits or traversal belong in IRQ/scheduler/timer or RT measurements.
 - Partitions sharing a physical disk reserve its single driver owner before

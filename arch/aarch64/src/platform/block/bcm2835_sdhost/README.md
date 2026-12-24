@@ -48,9 +48,10 @@ Hotplug, SDSC, SDIO, UHS and DMA are outside this driver.
 
 ## Firmware Mailbox
 
-Late CPU0 bootstrap is the only property-mailbox client. It allocates a dedicated
-physical page, translates it through the DTB RAM `dma-ranges`, and performs
-cache maintenance to PoC before submission and after matching completion.
+Late CPU0 bootstrap uses one property-mailbox client for CORE clock bounds
+and the permitted DMA channel mask. Its [DMA buffer](../../../../../../kernel/src/dma/README.md)
+provides isolated frames, DTB RAM translation and cache synchronization to
+PoC before submission and after matching completion. No engine is required.
 An unanswered submission retains its page permanently: a timeout does not
 cancel VideoCore access. No mailbox lock spans waiting, and no mailbox work
 runs in IRQ or scheduler paths. Clock bounds are queried without changing

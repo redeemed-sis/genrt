@@ -31,7 +31,7 @@ accepted ADRs remain authoritative when details differ.
 - The BCM2837 boot mapper takes its peripheral window from DTB `soc/ranges`
   and its ARM-local IRQ window from the root controller's `reg`. Early runtime
   bootstrap resolves the GPU cascade and publishes both controller bases and
-  the selected domain phandle once. Late SDHOST discovery reuses that domain;
+  the selected domain phandle once. Late SDHOST and DMA discovery reuse that domain;
   IRQ/IPI paths use immutable resources without parsing DTB or allocating.
   `PlatformInfo.device_mmio` carries the mapping window, not serial resources.
   UART bootstrap resolves concrete DTB registers separately on both platforms;
@@ -489,6 +489,15 @@ accepted ADRs remain authoritative when details differ.
   poison after uncertain controller failures; it never replays writes or
   power-cycles a potentially programming card. See
   [ADR-0074](decisions/ADR-0074-raspberrypi-sdhost-and-firmware-mailbox.md).
+- [DMA memory](../kernel/src/dma/README.md) supplies coherent VirtIO backing
+  and non-coherent Pi property messages independently of engine channels.
+  Pi bootstrap intersects DTB and firmware masks. The BCM2835 engine leases
+  Normal and Lite channels, chains finite memory and paced FIFO operations,
+  and uses shared or dedicated IRQs with scheduler completions. The SDHOST
+  endpoint is described but not delegated; storage and UART still use PIO.
+  Only `--dma-test` runs the Pi diagnostics. The [board checks](../docs/testing.md#raspberry-pi-dma-verification)
+  cover memory copies, not peripheral transfers. See
+  [ADR-0094](decisions/ADR-0094-dma-ownership.md).
 - Writable FAT32 supports single-component mkdir, unlink and rmdir operations
   under mount-aware traversal. Busy objects cannot be removed; reclaimed slots
   receive fresh identities. VFS owns shared pins and exclusive removal admission;

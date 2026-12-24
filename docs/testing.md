@@ -679,6 +679,51 @@ QEMU timing measurements, or worst-case guarantees. The runtime ARM CPU rate,
 exact FIT/build identity, firmware version, and competing workload were not
 measured or supplied with the summaries.
 
+## Raspberry Pi DMA verification
+
+Agent-executed on a physical Raspberry Pi 3B+ via UART and TFTP RAM boot,
+using the [DMA exercise](../arch/aarch64/platform/raspberrypi-3b-plus/README.md#dma-exercise)
+without wake profiling. Diagnostic FIT SHA-256:
+`0522087ca9ababb9ef52e50c583ea7817c655097fb414580155d7c3416e6fb5c`.
+
+Firmware allowed `0x7ff5`; the board intersection was `0x7f35`. All 11
+registered channels (Normal 0, 2, 4, 5 and Lite 8..14) completed the
+following IRQ-driven memory copies twice with different byte patterns:
+
+| Bytes | Source / destination layout | Normal / Lite descriptors |
+| ---: | --- | ---: |
+| 4 | Contiguous | 1 / 1 |
+| 65536 | Contiguous | 1 / 2 |
+| 65536 | 4100 + 61436 / 16384 + 49152, separate buffers | 3 / 3 |
+
+All channels returned `Cancelled` on a separate 64 KiB submission and
+then reused that preparation successfully. Channels 11..14 sharing
+`<1 27>` were submitted before waiting for any of the four; all data
+matched. Each blocking wait had a 500 ms timeout. Host models, not
+physical faults, cover stuck cancellation and both paced FIFO directions.
+SDHOST and UART did not use DMA.
+
+On the same boot, run each command five times before and five times during
+the CPU0 load task (849 sequential 64 KiB channel-0 copies in the 10 s
+window, final integrity check passed):
+
+```text
+taskset 3 rtbench -p 7000 -n 10000 -o 300
+taskset 3 rtbench -p 15000 -n 10000 -o 300
+```
+
+| Period (ns) | DMA | Release avg / max (ns) | TET avg / max (ns) | Overruns / 50000 | Max overrun (ns) |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 7000 | Idle | 1521.8 / 11593 | 567.2 / 625 | 2 | 5166 |
+| 7000 | Active | 1522.8 / 7584 | 566.8 / 625 | 4 | 1157 |
+| 15000 | Idle | 1501.0 / 8281 | 566.8 / 625 | 0 | 0 |
+| 15000 | Active | 1501.6 / 8958 | 566.4 / 625 | 0 | 0 |
+
+Each row averages five truncated SUMMARY means and reports the largest
+observed maxima and summed overruns. Every run returned `result=3000000`.
+The 7 us period missed deadlines even at idle. This comparison does not
+establish a worst-case bound or attribute individual outliers to DMA.
+
 ## Raspberry Pi SDHOST verification
 
 The [physical read-only record](../arch/aarch64/platform/raspberrypi-3b-plus/README.md#physical-read-only-verification)

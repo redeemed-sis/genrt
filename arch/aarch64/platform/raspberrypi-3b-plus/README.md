@@ -675,6 +675,34 @@ ARM CPU frequency and the 19.2 MHz timer counter frequency are different
 measurements; do not assume the nominal 1.4 GHz ARM rate when interpreting
 instruction costs.
 
+## DMA exercise
+
+Build a separate diagnostic FIT. With the [TFTP host](#prepare-the-host)
+already configured, stage it under a new name. The ordinary `deploy.sh`
+always stages the non-diagnostic FIT.
+
+```bash
+cargo xtask build-raspberrypi-3b-plus --dma-test
+fit=target/raspberrypi-3b-plus/dma-test/genrt-raspberrypi-3b-plus.itb
+sha256sum "$fit"
+stat -c %s "$fit"
+cp --no-clobber "$fit" "${root:?set the TFTP root}/dma-test.itb"
+cmp "$fit" "$root/dma-test.itb"
+```
+
+Only if the comparison succeeds, follow the [manual RAM boot](#check-u-boot-and-try-a-ram-boot)
+using `dma-test.itb` instead of `genrt.itb`. Verify the byte count and FIT
+before booting. No card updates or peripheral DMA are needed.
+
+Check the firmware mask, registered channels, per-channel cancellation and
+copy results, then the shared-channel integrity result. A shell alone does
+not prove success: DMA is optional. Six seconds after the exercise starts
+its load task, it runs repeated 64 KiB copies for ten seconds. Compare CPU3
+`rtbench` before `LOAD_BEGIN` and between `LOAD_BEGIN` and `LOAD_END`;
+automate UART input or repeat the boot if needed. See the [commands and
+measurements](../../../../docs/testing.md#raspberry-pi-dma-verification).
+Use the ordinary FIT for normal operation.
+
 ## Architecture boundary
 
 - Shared boot.s preserves the primary DTB, drops firmware EL2 to EL1 and enables
@@ -688,7 +716,7 @@ instruction costs.
   that peripheral mapping independently of the UART register resources.
   Early runtime bootstrap resolves
   the GPU cascade and publishes both controller bases and the GPU domain
-  identity once, before IRQ initialization. Late SDHOST discovery reuses that
+  identity once, before IRQ initialization. Late SDHOST and DMA discovery reuse that
   identity rather than looking up another interrupt controller. The IRQ backend
   owns register offsets and mask queries; its bases are not hardcoded.
   CPU0 decodes the GPU cascade [one source at a time](../../README.md#exceptions-irq-and-task-return);
