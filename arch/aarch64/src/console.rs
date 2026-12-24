@@ -4,9 +4,7 @@
 //! PL011 or mini UART.
 
 use crate::platform::uart::runtime as backend;
-use kernel::console;
-
-pub(crate) use backend::enable_rx_interrupts;
+use kernel::{console, irq};
 
 /// Initialize the runtime console through the platform UART backend.
 ///
@@ -87,9 +85,36 @@ pub extern "C" fn arch_console_receive(bytes: &mut [u8; 64], error: &mut bool) -
     count
 }
 
-/// Service RX and TX on the shared UART interrupt.
+struct Console(fn() -> bool);
+impl irq::IrqHandler for Console {
+    fn handle_irq(&self) -> irq::IrqResult {
+        if !(self.0)() {
+            return irq::IrqResult::NotMine;
+        }
+        console::on_uart_irq();
+        irq::IrqResult::Handled
+    }
+}
+
+/// # Arguments
+/// * `irq` - Validated input of the already selected console.
 /// # Returns
-/// Nothing; bounded and allocation-free. No controller lock is held.
-pub(crate) fn on_uart_irq() {
-    console::on_uart_irq();
+/// Success once RX and TX refill can use the registered handler. CPU0 boot
+/// only, IRQs masked. No allocation; the line stays owned for kernel life.
+/// # Errors
+/// Registration or controller error before the console becomes live.
+pub(crate) fn register(irq: irq::DeviceIrq) -> Result<(), irq::IrqError> {
+    let registration = register_handler(irq)?;
+    backend::enable_rx_interrupts();
+    registration.enable()
+}
+
+fn register_handler(irq: irq::DeviceIrq) -> Result<irq::IrqRegistration, irq::IrqError> {
+    #[cfg(feature = "platform-raspberrypi-3b-plus")]
+    if backend::uses_mini() {
+        static AUX: Console = Console(backend::mini_pending);
+        return irq::register_shared(irq, &AUX);
+    }
+    static DEDICATED: Console = Console(|| true);
+    irq::register(irq, &DEDICATED)
 }

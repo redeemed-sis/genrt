@@ -1,7 +1,14 @@
 //! Resolve device interrupts against the controller already selected at boot.
 
 use fdt_raw::Node;
-use kernel::dtb::{DtbError, MmioRange, RuntimeDtb};
+use kernel::dtb::{DtbError, Interrupt, MmioRange, RuntimeDtb};
+
+/// Validated GIC SPI cells, including the architectural INTID offset.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct Spi {
+    pub(super) id: u32,
+    pub(super) edge: bool,
+}
 
 /// Firmware identity of the platform's existing GICv2 interrupt domain.
 pub(super) struct GicV2Domain {
@@ -50,26 +57,20 @@ impl GicV2Domain {
         Err(DtbError::MissingResource)
     }
 
-    /// Decode a polling device's SPI in this already-resolved domain.
+    /// Decode a device SPI in this already-resolved domain.
     /// # Arguments
     /// * `node` - Device node whose inherited interrupt parent must match.
+    /// * `input` - Combined, indexed or named interrupt resource.
     /// # Returns
-    /// Architectural interrupt ID, without enabling or accessing the controller.
+    /// Interrupt ID and trigger, without enabling or accessing the controller.
     /// # Errors
-    /// Unsupported for another controller; Malformed for invalid SPI cells.
-    pub(super) fn spi(&self, node: &Node<'_>) -> Result<u32, DtbError> {
-        if node.interrupt_parent() != Some(self.phandle.into()) {
-            return Err(DtbError::Unsupported);
-        }
-        let property = node
-            .find_property("interrupts")
-            .ok_or(DtbError::MissingResource)?;
-        let mut cells = property.as_u32_iter();
-        let (kind, number, flags) = (cells.next(), cells.next(), cells.next());
-        match (kind, number, flags, cells.next()) {
-            (Some(0), Some(number @ 0..988), Some(1 | 4), None) if property.len() == 12 => {
-                Ok(number + 32)
-            }
+    /// Unsupported parent, MissingResource for absent input, Malformed cells.
+    pub(super) fn spi(&self, node: &Node<'_>, input: Interrupt<'_>) -> Result<Spi, DtbError> {
+        match input.cells(node, self.phandle)? {
+            [0, number @ 0..988, flags @ (1 | 4)] => Ok(Spi {
+                id: number + 32,
+                edge: flags == 1,
+            }),
             _ => Err(DtbError::Malformed),
         }
     }

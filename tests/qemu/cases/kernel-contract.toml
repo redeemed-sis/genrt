@@ -16,6 +16,11 @@ subject = "cpu-identity"
 [[steps]]
 action = "expect_case"
 producer = "kernel"
+subject = "device-irq-dispatch"
+
+[[steps]]
+action = "expect_case"
+producer = "kernel"
 subject = "per-cpu-scheduler-context"
 
 [[steps]]

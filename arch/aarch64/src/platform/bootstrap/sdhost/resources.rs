@@ -1,7 +1,7 @@
 //! Pi SDHOST binding policy over the shared, already validated DTB reader.
 
 use fdt_raw::Node;
-use kernel::dtb::{DtbError, MmioRange, RuntimeDtb};
+use kernel::dtb::{DtbError, Interrupt, MmioRange, RuntimeDtb};
 
 /// CPU RAM to VideoCore bus translation for property-message backing.
 pub(super) struct RamBus {
@@ -65,12 +65,6 @@ pub(super) fn discover(
     {
         return Err(DtbError::Unsupported);
     }
-    if gpu_phandle == 0
-        || host.interrupt_parent() != Some(gpu_phandle.into())
-        || mailbox.interrupt_parent() != host.interrupt_parent()
-    {
-        return Err(DtbError::Unsupported);
-    }
     let pins = reference(tree, cells::<1>(&host, "pinctrl-0").map(|c| c[0]))?;
     if cells::<6>(&pins, "brcm,pins") != Some([48, 49, 50, 51, 52, 53])
         || cells::<1>(&pins, "brcm,function") != Some([4])
@@ -100,8 +94,8 @@ pub(super) fn discover(
             .is_some_and(|p| p.is_empty()),
         gpio: window(tree, &gpio, mapped, 0x18)?,
         mailbox: window(tree, &mailbox, mapped, 0x3c)?,
-        host_irq: cells::<2>(&host, "interrupts").ok_or(DtbError::Unsupported)?,
-        mailbox_irq: cells::<2>(&mailbox, "interrupts").ok_or(DtbError::Unsupported)?,
+        host_irq: Interrupt::Only.cells(&host, gpu_phandle)?,
+        mailbox_irq: Interrupt::Only.cells(&mailbox, gpu_phandle)?,
         ram: RamBus {
             bus: bus.into(),
             cpu: (u64::from(high) << 32) | u64::from(low),

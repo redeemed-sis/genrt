@@ -136,9 +136,51 @@ fn discovers_real_64bit_resources_and_spi_offset_not_hardcoded_addresses() {
         &[Candidate {
             base: 0x1_0000_0200,
             size: 0x200,
-            irq: 79
+            irq: Spi { id: 79, edge: true }
         }]
     );
+}
+
+#[test]
+fn named_and_indexed_irqs_resolve_different_inputs_on_one_node() {
+    use kernel::dtb::Interrupt;
+    let mut blob = Blob::new();
+    blob.gic();
+    blob.begin("serial");
+    blob.cells("interrupts", &[0, 7, 4, 0, 8, 1]);
+    blob.prop("interrupt-names", b"rx\0tx\0");
+    blob.end();
+    let bytes = blob.finish();
+    let tree = RuntimeDtb::from_bytes(&bytes).unwrap();
+    let node = tree.fdt().find_by_path("/serial").unwrap();
+    let domain = GicV2Domain::discover(
+        &tree,
+        kernel::dtb::MmioRange {
+            start: 0x123000,
+            size: 0x1000,
+        },
+        kernel::dtb::MmioRange {
+            start: 0x124000,
+            size: 0x2000,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        domain.spi(&node, Interrupt::Index(0)),
+        Ok(Spi {
+            id: 39,
+            edge: false
+        })
+    );
+    assert_eq!(
+        domain.spi(&node, Interrupt::Name("tx")),
+        Ok(Spi { id: 40, edge: true })
+    );
+    assert_eq!(
+        domain.spi(&node, Interrupt::Name("err")),
+        Err(DtbError::MissingResource)
+    );
+    assert_eq!(domain.spi(&node, Interrupt::Only), Err(DtbError::Malformed));
 }
 
 #[test]
@@ -157,7 +199,10 @@ fn disabled_nodes_and_disabled_ancestors_are_not_probed() {
         &[Candidate {
             base: 0x3000,
             size: 0x200,
-            irq: 35
+            irq: Spi {
+                id: 35,
+                edge: false
+            }
         }]
     );
 }

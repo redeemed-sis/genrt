@@ -1,14 +1,24 @@
 //! Register-level controller checks; CPU barriers and firmware are not emulated.
 
+extern crate alloc;
 extern crate self as kernel;
 
-use std::cell::RefCell;
-#[macro_export]
-macro_rules! warn {
-    ($($arg:tt)*) => {
-        panic!($($arg)*)
-    };
+pub mod cpu {
+    #[derive(Debug, Clone, Copy, Eq, PartialEq)]
+    pub struct CpuId(usize);
+    impl CpuId {
+        pub const BOOT: Self = Self(0);
+        pub const fn index(self) -> usize {
+            self.0
+        }
+    }
 }
+
+use std::cell::RefCell;
+#[path = "../../kernel/src/irq/mod.rs"]
+pub mod irq;
+#[path = "irq_sync.rs"]
+mod sync;
 
 const LOCAL: usize = 0x5100_0000;
 const GPU: usize = 0x5200_b200;
@@ -35,15 +45,15 @@ pub struct PlatformInfo {
 #[derive(Debug, PartialEq)]
 enum Event {
     Write(usize, u32),
-    EnableRx,
-    Rx,
+    Device(u32),
+    Complete,
     Timer,
     Checkpoint,
 }
 thread_local! {
     static EVENTS: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
     static PENDING: RefCell<u32> = const { RefCell::new(0) };
-    static UART_IRQ: RefCell<u32> = const { RefCell::new(57) };
+    static BANKS: RefCell<[u32; 3]> = const { RefCell::new([0; 3]) };
     static CPU: RefCell<usize> = const { RefCell::new(0) };
     static PLATFORM: std::cell::OnceCell<&'static PlatformInfo> = const { std::cell::OnceCell::new() };
     // FIQ, bank 1, bank 2, BASIC, in register-offset order.
@@ -53,12 +63,19 @@ fn record(event: Event) {
     EVENTS.with_borrow_mut(|events| events.push(event));
 }
 mod mmio {
+    pub fn completion_barrier() {
+        super::record(super::Event::Complete);
+    }
+
     pub unsafe fn mmio_read32(pa: usize) -> u32 {
         if pa == 0x3f100020 {
             return 0x800;
         }
         if pa == 0x3f10001c {
             return 0x110;
+        }
+        if (super::GPU..super::GPU + 0x0c).contains(&pa) {
+            return super::BANKS.with_borrow(|banks| banks[(pa - super::GPU) / 4]);
         }
         if (super::GPU + 0x0c..=super::GPU + 0x18).contains(&pa) {
             assert!(pa.is_multiple_of(4));
@@ -92,21 +109,11 @@ mod timer {
         crate::record(crate::Event::Timer);
     }
 }
-mod console {
-    pub fn enable_rx_interrupts() {
-        crate::record(crate::Event::EnableRx);
-    }
-    pub fn on_uart_irq() {
-        crate::record(crate::Event::Rx);
-    }
-}
-mod uart {
-    pub mod bcm2837 {
-        pub mod runtime {
-            pub fn gpu_irq() -> u32 {
-                crate::UART_IRQ.with_borrow(|irq| *irq)
-            }
-        }
+struct Device(u32);
+impl irq::IrqHandler for Device {
+    fn handle_irq(&self) -> irq::IrqResult {
+        record(Event::Device(self.0));
+        irq::IrqResult::Handled
     }
 }
 fn arch_current_cpu_hardware_id() -> usize {
@@ -165,50 +172,135 @@ fn assert_power_writes(expected: &[(usize, u32)]) {
 }
 
 #[test]
-fn routes_only_selected_uart_and_cpu0_local_sources() {
+fn peripheral_lines_start_masked_on_cpu0() {
     let platform = publish();
-    for (irq, enable, bit) in [(29, GPU + 0x10, 29), (57, GPU + 0x14, 25)] {
-        EVENTS.with_borrow_mut(Vec::clear);
-        UART_IRQ.with_borrow_mut(|value| *value = irq);
-        interrupts::init_global(&platform);
-        assert!(interrupts::init_local());
-        EVENTS.with_borrow(|events| {
-            assert_eq!(
-                events,
-                &[
-                    Event::Write(GPU + 0x1c, u32::MAX),
-                    Event::Write(GPU + 0x20, u32::MAX),
-                    Event::Write(GPU + 0x24, u32::MAX),
-                    Event::Write(GPU + 0x0c, 0),
-                    Event::Write(LOCAL + 0x0c, 0),
-                    Event::Write(LOCAL, 0),
-                    Event::Write(LOCAL + 0x08, 0x80000000),
-                    Event::EnableRx,
-                    Event::Write(enable, 1 << bit),
-                    Event::Write(LOCAL + 0x40, 2),
-                    Event::Write(LOCAL + 0xc0, u32::MAX),
-                    Event::Write(LOCAL + 0x50, 1),
-                ]
-            )
-        });
-    }
+    interrupts::init_global(&platform);
+    assert!(interrupts::init_local());
+    EVENTS.with_borrow(|events| {
+        assert_eq!(
+            events,
+            &[
+                Event::Write(GPU + 0x1c, u32::MAX),
+                Event::Write(GPU + 0x20, u32::MAX),
+                Event::Write(GPU + 0x24, u32::MAX),
+                Event::Write(GPU + 0x0c, 0),
+                Event::Write(LOCAL + 0x0c, 0),
+                Event::Write(LOCAL, 0),
+                Event::Write(LOCAL + 0x08, 0x80000000),
+                Event::Complete,
+                Event::Write(LOCAL + 0x40, 2),
+                Event::Write(LOCAL + 0xc0, u32::MAX),
+                Event::Write(LOCAL + 0x50, 1),
+            ]
+        )
+    });
 }
 
 #[test]
 fn mailbox_is_cleared_before_one_return_checkpoint() {
     publish();
-    for (pending, expected) in [
+    for (pending, mut expected) in [
         (0, vec![]),
         (16, vec![Event::Write(LOCAL + 0xc0, 1), Event::Checkpoint]),
         (2, vec![Event::Timer]),
         (1 << 8, vec![]),
-        ((1 << 9) | 16 | 2, vec![Event::Rx, Event::Timer]),
+        (16 | 2, vec![Event::Timer]),
     ] {
         EVENTS.with_borrow_mut(Vec::clear);
         PENDING.with_borrow_mut(|value| *value = pending);
         interrupts::dispatch(&mut arch::ActiveContext(&mut ()));
+        expected.push(Event::Complete);
         EVENTS.with_borrow(|events| assert_eq!(*events, expected));
     }
+}
+
+#[test]
+fn cascade_snapshots_real_sources_once_and_masks_strays() {
+    publish();
+    static DEVICES: [Device; 3] = [Device(29), Device(57), Device(65)];
+    for (device, (bank, bit, enable)) in
+        DEVICES
+            .iter()
+            .zip([(1, 29, 0x10), (2, 25, 0x14), (0, 1, 0x18)])
+    {
+        let index = controller::source(bank, bit).unwrap();
+        assert_eq!(index, device.0);
+        let line = interrupts::device(index, irq::Trigger::Fixed).unwrap();
+        CPU.with_borrow_mut(|id| *id = 1);
+        irq::register(line, device).unwrap().enable().unwrap();
+        CPU.with_borrow_mut(|id| *id = 0);
+        assert!(matches!(
+            irq::register(line, device),
+            Err(irq::IrqError::Busy)
+        ));
+        EVENTS.with_borrow_mut(|events| {
+            assert_eq!(
+                *events,
+                [
+                    Event::Write(GPU + enable + 0x0c, 1 << bit),
+                    Event::Complete,
+                    Event::Complete,
+                    Event::Write(GPU + enable, 1 << bit),
+                    Event::Complete,
+                ]
+            );
+            events.clear();
+        });
+    }
+    assert!(interrupts::device(72, irq::Trigger::Fixed).is_err());
+    assert!(interrupts::device(29, irq::Trigger::RisingEdge).is_err());
+    // PL011 shortcut, no bank summary. Leave the input asserted throughout.
+    BANKS.with_borrow_mut(|b| *b = [1 << 19, 0, 1 << 25]);
+    PENDING.with_borrow_mut(|v| *v = 1 << 9);
+    EVENTS.with_borrow_mut(Vec::clear);
+    interrupts::dispatch(&mut arch::ActiveContext(&mut ()));
+    EVENTS.with_borrow(|events| {
+        assert_eq!(
+            *events,
+            [Event::Complete, Event::Device(57), Event::Complete]
+        )
+    });
+
+    BANKS.with_borrow_mut(|b| *b = [(1 << 19) | 0x302, 1 << 29, (1 << 25) | (1 << 24)]);
+    PENDING.with_borrow_mut(|v| *v = (1 << 9) | 16 | 2);
+    EVENTS.with_borrow_mut(Vec::clear);
+    interrupts::dispatch(&mut arch::ActiveContext(&mut ()));
+    EVENTS.with_borrow(|events| {
+        assert_eq!(
+            *events,
+            [
+                Event::Complete,
+                Event::Device(29),
+                Event::Write(GPU + 0x20, 1 << 24),
+                Event::Complete,
+                Event::Device(57),
+                Event::Device(65),
+                Event::Timer,
+                Event::Complete,
+            ]
+        )
+    });
+
+    // Remote removal between bank sampling and registry lookup must not
+    // make an old observation dispatch to a replacement device.
+    use interrupts::InterruptController;
+    static SOURCE: Device = Device(12);
+    let line = interrupts::device(12, irq::Trigger::Fixed).unwrap();
+    let mut reg = irq::register(line, &SOURCE).unwrap();
+    reg.enable().unwrap();
+    BANKS.with_borrow_mut(|b| *b = [0, 1 << 12, 0]);
+    PENDING.with_borrow_mut(|v| *v = 1 << 9);
+    let (token, mut snapshot) = controller::Controller::acknowledge().unwrap();
+    assert_eq!(snapshot.devices.next(), Some(12));
+    CPU.with_borrow_mut(|id| *id = 1);
+    assert_eq!(reg.unregister(), Err(irq::IrqError::Busy));
+    assert!(matches!(
+        irq::register(line, &SOURCE),
+        Err(irq::IrqError::Busy)
+    ));
+    CPU.with_borrow_mut(|id| *id = 0);
+    controller::Controller::end(token);
+    reg.unregister().unwrap();
 }
 
 #[test]
@@ -244,6 +336,7 @@ fn secondary_registers_and_mailboxes_are_owner_local() {
                     Event::Write(LOCAL + 0x80 + cpu * 16, 1),
                     Event::Write(LOCAL + 0xc0 + cpu * 16, 1),
                     Event::Checkpoint,
+                    Event::Complete,
                 ]
             )
         });

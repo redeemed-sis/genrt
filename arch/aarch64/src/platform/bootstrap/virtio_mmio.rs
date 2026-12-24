@@ -1,6 +1,6 @@
 //! Bootstrap matching for virtio-mmio devices using shared firmware resources.
 
-use super::interrupts::GicV2Domain;
+use super::interrupts::{GicV2Domain, Spi};
 use kernel::dtb::{DtbError, RuntimeDtb};
 
 const MAX_CANDIDATES: usize = 32;
@@ -23,8 +23,8 @@ pub(super) struct Candidate {
     pub(super) base: usize,
     /// Register window size in bytes, at most one page per QEMU transport.
     pub(super) size: usize,
-    /// Architectural GIC interrupt ID, with the SPI base of 32 included.
-    pub(super) irq: u32,
+    /// Validated GIC SPI identity and trigger.
+    pub(super) irq: Spi,
 }
 
 /// Fixed-capacity candidate set; iteration borrows initialized entries only.
@@ -58,7 +58,7 @@ pub(super) fn discover(
         entries: [Candidate {
             base: 0,
             size: 0,
-            irq: 0,
+            irq: Spi::default(),
         }; MAX_CANDIDATES],
         count: 0,
     };
@@ -76,10 +76,12 @@ pub(super) fn discover(
         {
             return Err(DiscoveryError::Malformed);
         }
-        let irq = interrupts.spi(&node).map_err(resource_error)?;
+        let irq = interrupts
+            .spi(&node, kernel::dtb::Interrupt::Only)
+            .map_err(resource_error)?;
         if result.count == MAX_CANDIDATES
             || result.as_slice().iter().any(|prior| {
-                base < prior.base + prior.size && prior.base < base + size || irq == prior.irq
+                base < prior.base + prior.size && prior.base < base + size || irq.id == prior.irq.id
             })
         {
             return Err(DiscoveryError::CapacityOrOverlap);

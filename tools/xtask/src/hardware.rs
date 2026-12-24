@@ -602,7 +602,7 @@ mod tests {
         .unwrap();
         let enabled = fs::read(&dtb).unwrap();
         let enabled = crate::dtb::RuntimeDtb::from_bytes(&enabled).unwrap();
-        let registers =
+        let (registers, _) =
             crate::uart_discovery_checks::parse_pl011(&enabled, peripheral_window).unwrap();
         assert_eq!(registers, tree.mmio_reg(&pl011, 0).unwrap());
         assert_ne!(registers.start, peripheral_window.start);

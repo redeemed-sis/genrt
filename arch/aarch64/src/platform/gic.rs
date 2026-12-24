@@ -1,9 +1,15 @@
 use core::{
     arch::asm,
-    sync::atomic::{AtomicU8, AtomicUsize, Ordering},
+    sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering},
 };
 
-use kernel::sync::IrqSpinLock;
+use kernel::{
+    irq::{Policy, Priority},
+    sync::IrqSpinLock,
+};
+
+#[cfg(any(feature = "qemu-test-kernel-runtime", feature = "qemu-test-smp-boot"))]
+pub(crate) mod probe;
 
 use crate::{
     mmio::{mmio_read32, mmio_write32},
@@ -26,8 +32,15 @@ unsafe fn mmio_write8(addr: usize, value: u8) {
 
 // INTID value returned when no pending interrupt is available.
 const GICV2_SPURIOUS_IRQ_ID: u32 = 1023;
+/// INTIDs 1020..1023 are special responses, not device inputs.
+pub(crate) const SPI_LIMIT: u32 = 1020;
 const GICD_CTLR: usize = 0x000;
+const GICD_TYPER: usize = 0x004;
 const GICD_ISENABLER: usize = 0x100;
+const GICD_ICENABLER: usize = 0x180;
+const GICD_ICPENDR: usize = 0x280;
+const GICD_ISACTIVER: usize = 0x300;
+const GICD_ICFGR: usize = 0xc00;
 const GICD_IPRIORITYR: usize = 0x400;
 const GICD_ITARGETSR: usize = 0x800;
 const GICD_SGIR: usize = 0xf00;
@@ -46,6 +59,7 @@ const SCHEDULER_IPI_PRIORITY: u8 = 0x20;
 const SGIR_CPU_TARGET_LIST_SHIFT: u32 = 16;
 
 static GICD_BASE: AtomicUsize = AtomicUsize::new(0);
+static IMPLEMENTED: AtomicU32 = AtomicU32::new(0);
 static GICC_BASE: AtomicUsize = AtomicUsize::new(0);
 static DISTRIBUTOR: IrqSpinLock<bool> = IrqSpinLock::new(false);
 static CPU_TARGETS: [AtomicU8; crate::platform::CPU_CAPACITY] =
@@ -62,7 +76,15 @@ pub fn configure_from_platform(platform: &PlatformInfo) {
         distributor,
         cpu_interface,
     } = platform.interrupts;
-    if distributor.is_present() && cpu_interface.is_present() {
+    // Include the last register used by each interface. In particular the
+    // trigger table is beyond the target and priority byte arrays.
+    if distributor.is_present()
+        && cpu_interface.is_present()
+        && distributor.start.is_multiple_of(4)
+        && cpu_interface.start.is_multiple_of(4)
+        && distributor.size >= (GICD_SGIR + 4) as u64
+        && cpu_interface.size >= (GICC_EOIR + 4) as u64
+    {
         let mut initialized = DISTRIBUTOR.lock();
         GICD_BASE.store(phys_to_hva(distributor.start as usize), Ordering::Release);
         GICC_BASE.store(phys_to_hva(cpu_interface.start as usize), Ordering::Release);
@@ -88,6 +110,11 @@ pub fn init_global_distributor() -> bool {
         // property. CPU0 is the sole global initializer and the lock excludes
         // any later shared SPI configuration.
         unsafe {
+            let count = ((mmio_read32(gicd + GICD_TYPER) & 31) + 1) * 32;
+            IMPLEMENTED.store(count.min(SPI_LIMIT), Ordering::Release);
+            for block in 1..count as usize / 32 {
+                mmio_write32(gicd + GICD_ICENABLER + block * 4, u32::MAX);
+            }
             mmio_write32(gicd + GICD_CTLR, GIC_ENABLE);
             sync_mmio();
         }
@@ -120,6 +147,14 @@ pub fn init_current_cpu_interface() -> bool {
     }
 }
 
+/// # Arguments
+/// * `irq_id` - Architectural INTID.
+/// # Returns
+/// True for implemented SPIs only. No MMIO or allocation.
+pub(crate) fn is_spi(irq_id: u32) -> bool {
+    (PRIVATE_IRQ_LIMIT..IMPLEMENTED.load(Ordering::Acquire)).contains(&irq_id)
+}
+
 /// Observe whether a valid shared interrupt is disabled at the distributor.
 /// # Arguments
 /// * `irq_id` - Architectural SPI identifier used by a polling driver.
@@ -132,9 +167,7 @@ pub(crate) fn spi_is_masked(irq_id: u32) -> bool {
     };
     // SAFETY: configure_from_platform published the mapped GIC distributor.
     unsafe {
-        let count = ((mmio_read32(gicd + 4) & 31) + 1) * 32;
-        irq_id >= PRIVATE_IRQ_LIMIT
-            && irq_id < count
+        is_spi(irq_id)
             && mmio_read32(gicd + GICD_ISENABLER + (irq_id as usize / 32) * 4)
                 & (1 << (irq_id % 32))
                 == 0
@@ -210,7 +243,7 @@ pub fn bind_current_cpu_target(logical_index: usize) -> bool {
     // GICD_ITARGETSR0 is banked and read-only for private interrupts. In a
     // uniprocessor implementation it may be RAZ/WI, where CPU0 is necessarily
     // the only target.
-    let mut target = unsafe { private_irq_target_raw(gicd, SCHEDULER_IPI_IRQ_ID) };
+    let mut target = unsafe { irq_target_raw(gicd, SCHEDULER_IPI_IRQ_ID) };
     if target == 0 && crate::platform::cpu_count() == 1 && logical_index == 0 {
         target = CPU0_TARGET_MASK;
     }
@@ -266,40 +299,114 @@ pub fn send_scheduler_ipi(logical_index: usize) -> bool {
     true
 }
 
-/// Route and enable one shared peripheral interrupt on CPU0.
-///
 /// # Arguments
-///
-/// * `irq_id` - Shared interrupt ID greater than or equal to 32.
-/// * `priority` - GIC priority byte; lower values have higher priority.
-///
+/// * `irq_id` - Architectural SPI identifier.
+/// * `enabled` - Set or clear the line enable bit.
 /// # Returns
-///
-/// Returns `true` when the SPI is enabled and has CPU0 as its only possible
-/// target. SMP topologies require exact target-register readback; a one-CPU
-/// topology accepts a RAZ/WI target register because CPU0 is the only possible
-/// recipient. Returns `false` for an invalid ID or unavailable distributor
-/// mapping. The shared mutation is serialized and allocates nothing.
-pub fn enable_spi_on_cpu0(irq_id: u32, priority: u8) -> bool {
-    if irq_id < PRIVATE_IRQ_LIMIT {
+/// True after readback. One-hot writes require no distributor lock, including
+/// when masking an unclaimed delivery in IRQ context. No allocation or wait.
+pub(crate) fn set_spi_enabled(irq_id: u32, enabled: bool) -> bool {
+    if !is_spi(irq_id) {
         return false;
     }
     let Some((gicd, _)) = bases() else {
         return false;
     };
-    let _distributor = DISTRIBUTOR.lock();
+    let block = gicd + (irq_id as usize / 32) * 4;
     let bit = 1u32 << (irq_id % 32);
-    let enable = gicd + GICD_ISENABLER + ((irq_id / 32) as usize) * 4;
-
-    // SAFETY: shared distributor ownership is held and all addresses are
-    // derived from the validated GICD mapping.
+    let offset = if enabled {
+        GICD_ISENABLER
+    } else {
+        GICD_ICENABLER
+    };
+    // SAFETY: validated SPI within the permanent distributor mapping. Publish
+    // normal-memory handler state before delivery, including on a remote CPU.
     unsafe {
-        mmio_write8(gicd + GICD_ITARGETSR + irq_id as usize, CPU0_TARGET_MASK);
-        mmio_write8(gicd + GICD_IPRIORITYR + irq_id as usize, priority);
-        mmio_write32(enable, bit);
+        if enabled {
+            asm!("dsb ishst", options(nostack, preserves_flags));
+        }
+        mmio_write32(block + offset, bit);
         sync_mmio();
-        let route_ready = crate::platform::cpu_count() == 1 || spi_targets_cpu0_raw(gicd, irq_id);
-        route_ready && mmio_read32(enable) & bit != 0
+        (mmio_read32(block + GICD_ISENABLER) & bit != 0) == enabled
+    }
+}
+
+/// Retire an action only outside the GIC IAR-to-EOI interval.
+/// # Arguments
+/// * `irq_id` - Device SPI.
+/// * `last` - Final owner has quiesced the device and masked the line.
+/// # Returns
+/// True for a quiescent input. Clear stale pending edges only on final
+/// removal. Bounded register operations, no allocation or wait.
+pub(crate) fn retire_spi(irq_id: u32, last: bool) -> bool {
+    let Some((gicd, _)) = bases() else {
+        return false;
+    };
+    if !is_spi(irq_id) {
+        return false;
+    }
+    let block = gicd + irq_id as usize / 32 * 4;
+    let bit = 1 << (irq_id % 32);
+    // SAFETY: mapped distributor and validated SPI. The line owner lock
+    // excludes re-enable. Never clear a peer's pending or active state.
+    unsafe {
+        if mmio_read32(block + GICD_ISACTIVER) & bit != 0 {
+            return false;
+        }
+        if last {
+            mmio_write32(block + GICD_ICPENDR, bit);
+            sync_mmio();
+        }
+    }
+    true
+}
+
+/// # Arguments
+/// * `irq_id` - Architectural SPI identifier.
+/// * `edge` - Rising edge if true, otherwise active high level.
+/// * `policy` - Logical recipient and class below the timer and scheduler SGI.
+/// # Returns
+/// True for a masked, configured route. Takes the distributor lock after
+/// the line lock, with IRQs masked and no allocation. UP targets can be RAZ/WI.
+pub(crate) fn route_spi(irq_id: u32, edge: bool, policy: Policy) -> bool {
+    let Some((gicd, _)) = bases() else {
+        return false;
+    };
+    let cpu = policy.affinity.index();
+    let Some(binding) = CPU_TARGETS.get(cpu) else {
+        return false;
+    };
+    let mut target = binding.load(Ordering::Acquire);
+    if target == 0 && cpu == 0 {
+        // Early console registration precedes CPU0's logical binding. Only
+        // the boot CPU executes at this point; later probes use CPU_TARGETS.
+        // SAFETY: validated distributor, banked private target register.
+        target = unsafe { irq_target_raw(gicd, SCHEDULER_IPI_IRQ_ID) };
+        if target == 0 && crate::platform::cpu_count() == 1 {
+            target = CPU0_TARGET_MASK;
+        }
+    }
+    if !target.is_power_of_two() || !set_spi_enabled(irq_id, false) {
+        return false;
+    }
+    let priority = match policy.priority {
+        Priority::High => 0x50,
+        Priority::Normal => 0x60,
+        Priority::Low => 0x80,
+    };
+    let _distributor = DISTRIBUTOR.lock();
+    let config = gicd + GICD_ICFGR + (irq_id as usize / 16) * 4;
+    // Each INTID has a two-bit field. Only bit 1 selects edge vs level.
+    let bit = 2 << ((irq_id % 16) * 2);
+    // SAFETY: the SPI is masked and the lock serializes shared ICFGR updates.
+    unsafe {
+        let old = mmio_read32(config);
+        mmio_write32(config, if edge { old | bit } else { old & !bit });
+        mmio_write8(gicd + GICD_ITARGETSR + irq_id as usize, target);
+        mmio_write8(gicd + GICD_IPRIORITYR + irq_id as usize, priority);
+        sync_mmio();
+        (mmio_read32(config) & bit != 0) == edge
+            && (crate::platform::cpu_count() == 1 || irq_target_raw(gicd, irq_id) == target)
     }
 }
 
@@ -333,7 +440,7 @@ pub const fn irq_id_from_iar(iar: u32) -> u32 {
 
 #[inline(always)]
 pub const fn is_spurious(irq_id: u32) -> bool {
-    irq_id == GICV2_SPURIOUS_IRQ_ID
+    irq_id >= SPI_LIMIT
 }
 
 #[inline(always)]
@@ -355,30 +462,21 @@ fn bases() -> Option<(usize, usize)> {
 /// equals the CPU0 mask. This bounded diagnostic allocates nothing.
 #[cfg(feature = "qemu-test-smp-boot")]
 pub(crate) fn spi_targets_cpu0(irq_id: u32) -> bool {
-    if irq_id < PRIVATE_IRQ_LIMIT || !*DISTRIBUTOR.lock() {
+    if !is_spi(irq_id) || !*DISTRIBUTOR.lock() {
         return false;
     }
     let Some((gicd, _)) = bases() else {
         return false;
     };
     // SAFETY: the read targets the validated distributor mapping.
-    unsafe { spi_targets_cpu0_raw(gicd, irq_id) }
+    unsafe { irq_target_raw(gicd, irq_id) == CPU_TARGETS[0].load(Ordering::Acquire) }
 }
 
-unsafe fn spi_targets_cpu0_raw(gicd: usize, irq_id: u32) -> bool {
+unsafe fn irq_target_raw(gicd: usize, irq_id: u32) -> u8 {
     let byte_offset = irq_id as usize;
     let word_offset = byte_offset & !3;
     let shift = (byte_offset & 3) * 8;
-    // SAFETY: caller supplies the validated distributor base and an SPI ID.
-    let targets = unsafe { mmio_read32(gicd + GICD_ITARGETSR + word_offset) };
-    ((targets >> shift) & 0xff) as u8 == CPU0_TARGET_MASK
-}
-
-unsafe fn private_irq_target_raw(gicd: usize, irq_id: u32) -> u8 {
-    let byte_offset = irq_id as usize;
-    let word_offset = byte_offset & !3;
-    let shift = (byte_offset & 3) * 8;
-    // SAFETY: caller supplies a validated distributor base and a private IRQ.
+    // SAFETY: caller supplies a validated distributor base and implemented IRQ.
     let targets = unsafe { mmio_read32(gicd + GICD_ITARGETSR + word_offset) };
     ((targets >> shift) & 0xff) as u8
 }

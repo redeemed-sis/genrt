@@ -31,6 +31,8 @@ const GPIO15_SHIFT: u32 = 15;
 const ALT0: u32 = 4;
 const ALT5: u32 = 2;
 
+const AUX_IRQ: usize = 0x00;
+const AUX_IRQ_MINI: u32 = 1;
 const AUX_ENABLES: usize = 0x04;
 const MINI_IO: usize = 0x00;
 const MINI_IER: usize = 0x04;
@@ -183,6 +185,7 @@ pub(crate) mod runtime {
 
     static SELECTED: AtomicU8 = AtomicU8::new(0);
     static BASE: AtomicUsize = AtomicUsize::new(0);
+    static AUX: AtomicUsize = AtomicUsize::new(0);
 
     fn port() -> Option<Port> {
         let kind = SELECTED.load(Ordering::Acquire);
@@ -203,6 +206,7 @@ pub(crate) mod runtime {
             Port::Pl011(base) => (1, base),
             Port::Mini(base) => (2, base),
         };
+        AUX.store(mmio.aux, Ordering::Relaxed);
         BASE.store(base, Ordering::Relaxed);
         SELECTED.store(kind, Ordering::Release);
     }
@@ -225,13 +229,20 @@ pub(crate) mod runtime {
         }
     }
 
-    /// Return the GPU interrupt number for the selected UART (29 AUX, 57 PL011).
-    /// No arguments; panics before configuration. Allocation-free and nonblocking.
-    pub(crate) fn gpu_irq() -> u32 {
-        match port().expect("Pi UART not configured") {
-            Port::Pl011(_) => 57,
-            Port::Mini(_) => 29,
-        }
+    /// # Returns
+    /// True if firmware selected mini UART. No MMIO, allocation or blocking.
+    pub(crate) fn uses_mini() -> bool {
+        matches!(port(), Some(Port::Mini(_)))
+    }
+
+    /// Check AUX_IRQ without consuming FIFO data or clearing overrun status.
+    /// # Returns
+    /// True for the mini UART bit, not SPI1/SPI2. One read after firmware
+    /// selection, without waiting or allocating.
+    pub(crate) fn mini_pending() -> bool {
+        // SAFETY: configuration publishes the mapped AUX range with SELECTED.
+        uses_mini()
+            && unsafe { mmio_read32(AUX.load(Ordering::Relaxed) + AUX_IRQ) } & AUX_IRQ_MINI != 0
     }
 
     /// Enable receive interrupts for the configured UART, preserving baud/pinmux.

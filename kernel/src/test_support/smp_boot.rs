@@ -40,6 +40,7 @@ scenario::kernel_test_suite! {
     threads: THREADS,
     scenarios: [
         "per-cpu-scheduler-state" => per_cpu_scheduler_state,
+        "remote-device-irq" => remote_device_irq,
         "parallel-pinned-workers" => parallel_pinned_workers,
         "cpu1-timer-round-robin" => cpu1_timer_round_robin,
         "remote-ipi-busy" => remote_ipi_busy,
@@ -48,6 +49,22 @@ scenario::kernel_test_suite! {
         "cross-cpu-mailbox-wake" => cross_cpu_mailbox_wake,
         "per-cpu-timer-deadlines" => per_cpu_timer_deadlines,
     ],
+}
+
+fn remote_device_irq() -> ScenarioResult {
+    crate::fs::initialize_namespace().map_err(|_| "PROBE_DISCOVERY")?;
+    let worker = spawn_on(cpu_id(1), |_| {
+        unsafe extern "C" {
+            fn arch_device_irq_for_test() -> bool;
+        }
+        // SAFETY: pinned CPU1 task after CPU0 discovered an empty transport.
+        // The test-only SPI must deliver back to CPU0, not this caller.
+        usize::from(unsafe { arch_device_irq_for_test() })
+    })?;
+    if sched::thread_join(worker) != Ok(1) {
+        return Err("REMOTE_DEVICE_IRQ");
+    }
+    Ok(())
 }
 
 /// Verifies the four-CPU boot, architecture, and scheduler ownership baseline.

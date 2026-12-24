@@ -12,7 +12,6 @@ use super::{BootDeviceRange, BootPlatformInfo};
 pub(crate) const BOOT_DTB_PA: usize = 0x4000_0000;
 pub(crate) const INITRAMFS_LOAD_PA: usize = 0x4700_0000;
 pub(crate) const INITRAMFS_RESERVED_SIZE: usize = 4 * 1024 * 1024;
-pub(crate) const UART0_IRQ_ID: u32 = 33;
 
 const RAM_START: usize = 0x4000_0000;
 const RAM_SIZE: usize = 0x0800_0000;

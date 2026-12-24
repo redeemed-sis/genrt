@@ -209,7 +209,12 @@ fn runtime_routes_receives_and_bounds_output_for_both_ports() {
         setup();
         uart::runtime::configure_from_ranges(ranges());
         uart::runtime::init_once();
-        assert_eq!(uart::runtime::gpu_irq(), irq);
+        assert_eq!(uart::runtime::uses_mini(), irq == 29);
+        if irq == 29 {
+            set(ranges().aux, &[0b110, 0b111]);
+            assert!(!uart::runtime::mini_pending());
+            assert!(uart::runtime::mini_pending());
+        }
         uart::runtime::enable_rx_interrupts();
         let (mask, rx, tx) = if irq == 29 {
             (data + 4, 1, 2)

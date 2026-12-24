@@ -124,6 +124,8 @@ fn coordinator(_arg: ThreadArg) -> usize {
     crate::cpu::validate_boot_cpu_for_test();
     protocol::pass("cpu-identity");
 
+    super::scenario::Scenario::new("device-irq-dispatch", device_irq_dispatch).run();
+
     protocol::case_start("per-cpu-scheduler-context");
     sched::validate_cpu_context_for_test();
     let cpu0 = crate::cpu::current_id()
@@ -376,6 +378,19 @@ fn user_root_idle_retention() -> super::scenario::ScenarioResult {
         }
     }
     Ok(())
+}
+
+fn device_irq_dispatch() -> super::scenario::ScenarioResult {
+    unsafe extern "C" {
+        fn arch_device_irq_for_test() -> bool;
+    }
+    // SAFETY: CPU0 task, IRQs enabled, after device discovery. The probe
+    // controls only an empty transport's SPI in the test-only kernel.
+    if unsafe { arch_device_irq_for_test() } {
+        Ok(())
+    } else {
+        Err("DEVICE_IRQ_DISPATCH")
+    }
 }
 
 /// Exercise architecture frame copies without entering the patterned context.

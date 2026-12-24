@@ -1,20 +1,41 @@
 //! QEMU virt GICv2 interrupt routing and dispatch.
 
 use crate::{
-    console,
     interrupts::{Checkpoint, InterruptController, IrqEvents},
     platform,
 };
 
 use super::gic;
+use kernel::irq::{LineController, Policy, Trigger};
 
 /// GICv2 controller selected for QEMU virt boot.
 pub(crate) struct Controller;
 
 const PHYSICAL_TIMER_PPI: u32 = 30;
 
+impl LineController for Controller {
+    fn valid(&self, index: u32, trigger: Trigger) -> bool {
+        gic::is_spi(index) && matches!(trigger, Trigger::LevelHigh | Trigger::RisingEdge)
+    }
+
+    fn configure(&self, index: u32, trigger: Trigger, policy: Policy) -> bool {
+        self.valid(index, trigger) && gic::route_spi(index, trigger == Trigger::RisingEdge, policy)
+    }
+
+    fn set_enabled(&self, index: u32, enabled: bool) -> bool {
+        gic::set_spi_enabled(index, enabled)
+    }
+
+    fn retire(&self, index: u32, last: bool) -> bool {
+        gic::retire_spi(index, last)
+    }
+}
+
 impl InterruptController for Controller {
-    /// Initialize shared GIC/UART routing with IRQ masked on CPU0.
+    const SLOTS: usize = gic::SPI_LIMIT as usize;
+    type Devices = Option<u32>;
+
+    /// Initialize the GIC distributor with IRQ masked on CPU0.
     ///
     /// # Arguments
     ///
@@ -26,15 +47,13 @@ impl InterruptController for Controller {
     ///
     /// # Panics
     ///
-    /// Panics if GIC distributor or UART SPI routing initialization fails.
+    /// Panics if GIC distributor initialization fails.
     fn init_global(platform: &platform::PlatformInfo) {
         gic::configure_from_platform(platform);
         assert!(
             gic::init_global_distributor(),
             "GIC distributor init failed"
         );
-        console::enable_rx_interrupts();
-        assert!(gic::enable_spi_on_cpu0(platform::qemu::UART0_IRQ_ID, 0x60));
     }
 
     /// Enable the executing CPU's GIC interface, timer and SGI with IRQ masked.
@@ -86,7 +105,7 @@ impl InterruptController for Controller {
     /// This IRQ-only operation does not allocate or block.
     type Token = u32;
 
-    fn acknowledge() -> Option<(Self::Token, IrqEvents)> {
+    fn acknowledge() -> Option<(Self::Token, IrqEvents<Self::Devices>)> {
         let iar = gic::acknowledge_irq();
         let id = gic::irq_id_from_iar(iar);
         if gic::is_spurious(id) {
@@ -103,8 +122,8 @@ impl InterruptController for Controller {
                 gic::record_scheduler_ipi_for_test(encoded - 1);
             }
             events.checkpoint = Some(Checkpoint::SchedulerIpi);
-        } else if id == platform::qemu::UART0_IRQ_ID {
-            events.uart = true;
+        } else if gic::is_spi(id) {
+            events.devices = Some(id);
         } else {
             events.unexpected = Some(id);
         }

@@ -549,7 +549,9 @@ fn hard_park_current_cpu() -> ! {
 #[cfg(feature = "qemu-test-smp-boot")]
 #[unsafe(no_mangle)]
 pub extern "C" fn arch_smp_device_routing_ready_for_test() -> bool {
-    platform::gic::spi_targets_cpu0(platform::qemu::UART0_IRQ_ID)
+    platform::gic::spi_targets_cpu0(
+        platform::bootstrap::CONSOLE_SPI.load(core::sync::atomic::Ordering::Acquire),
+    )
 }
 
 /// Return delivered scheduler SGIs for one logical CPU in the SMP contract.

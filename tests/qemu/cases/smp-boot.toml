@@ -17,6 +17,11 @@ subject = "per-cpu-scheduler-state"
 [[steps]]
 action = "expect_case"
 producer = "kernel"
+subject = "remote-device-irq"
+
+[[steps]]
+action = "expect_case"
+producer = "kernel"
 subject = "parallel-pinned-workers"
 
 [[steps]]

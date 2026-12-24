@@ -15,7 +15,35 @@ mod uart;
 mod virtio_mmio;
 
 use super::PlatformInfo;
-use kernel::dtb::MmioRange;
+use kernel::{dtb::MmioRange, irq::Trigger};
+
+#[cfg(not(feature = "platform-raspberrypi-3b-plus"))]
+fn gic_domain(
+    tree: &kernel::dtb::RuntimeDtb<'_>,
+    platform: &PlatformInfo,
+) -> Option<interrupts::GicV2Domain> {
+    let (dist, cpu) = platform.interrupts.ranges();
+    let range = |r: super::DeviceRange| MmioRange {
+        start: r.start,
+        size: r.size,
+    };
+    interrupts::GicV2Domain::discover(tree, range(dist), range(cpu?)).ok()
+}
+
+#[cfg(not(feature = "platform-raspberrypi-3b-plus"))]
+impl interrupts::Spi {
+    fn trigger(self) -> Trigger {
+        if self.edge {
+            Trigger::RisingEdge
+        } else {
+            Trigger::LevelHigh
+        }
+    }
+}
+
+#[cfg(feature = "qemu-test-smp-boot")]
+pub(crate) static CONSOLE_SPI: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
 
 /// Prepare the devices and metadata required before generic kernel boot.
 /// Runs before heap/allocator initialization and performs no heap allocation.
@@ -80,17 +108,33 @@ pub(crate) unsafe fn init_early(
         size: platform.device_mmio.size,
     };
     #[cfg(feature = "platform-raspberrypi-3b-plus")]
-    super::uart::runtime::configure_from_ranges(
-        uart::parse_bcm2837(tree, mapped).expect("invalid Pi UART resources"),
-    );
+    let (index, trigger) = {
+        let super::InterruptMap::Bcm2837 { gpu_phandle, .. } = platform.interrupts;
+        let (mmio, pl011, mini) =
+            uart::parse_bcm2837(tree, mapped, gpu_phandle).expect("invalid Pi UART resources");
+        super::uart::runtime::configure_from_ranges(mmio);
+        let index = if super::uart::runtime::uses_mini() {
+            mini
+        } else {
+            pl011
+        };
+        (index, Trigger::Fixed)
+    };
     #[cfg(not(feature = "platform-raspberrypi-3b-plus"))]
-    {
-        let range = uart::parse_pl011(tree, mapped).expect("invalid PL011 resources");
+    let (index, trigger) = {
+        let (range, node) = uart::parse_pl011(tree, mapped).expect("invalid PL011 resources");
         super::uart::runtime::configure_from_range(super::DeviceRange {
             start: range.start,
             size: range.size,
         });
-    }
+        let spi = gic_domain(tree, platform)
+            .expect("invalid GIC domain")
+            .spi(&node, kernel::dtb::Interrupt::Only)
+            .expect("invalid PL011 interrupt");
+        #[cfg(feature = "qemu-test-smp-boot")]
+        CONSOLE_SPI.store(spi.id, core::sync::atomic::Ordering::Release);
+        (spi.id, spi.trigger())
+    };
     super::init_cpu_topology(tree, boot_hardware_id)
         .unwrap_or_else(|err| panic!("arch: invalid AArch64 CPU topology: {err:?}"));
     super::init_boot_payloads(tree);
@@ -102,6 +146,8 @@ pub(crate) unsafe fn init_early(
         "CPU topology mismatch"
     );
     crate::interrupts::init_global(platform);
+    let irq = crate::interrupts::device(index, trigger).expect("unsupported console interrupt");
+    crate::console::register(irq).expect("console interrupt registration failed");
     bootinfo
 }
 

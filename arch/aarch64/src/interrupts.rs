@@ -1,15 +1,38 @@
 //! Static contract for the selected platform interrupt controller.
 //!
 //! GICv2 uses IAR/EOIR; BCM2837 uses local pending bits and mailbox clears.
-//! Only shared operations cross this boundary, with no IRQ-time vtable lookup.
+//! Timer and IPI stay direct; only resolved peripheral inputs use the registry.
 
 use crate::{
-    console,
-    platform::{self, PlatformInfo},
+    platform::{PlatformInfo, interrupt_controller::Controller as Selected},
     timer,
 };
 
-type Selected = platform::interrupt_controller::Controller;
+use core::sync::atomic::{AtomicU32, Ordering};
+use kernel::{
+    cpu::CpuId,
+    irq::{DeviceIrq, Domain, IrqError, LineController, Policy, Priority, Trigger},
+};
+
+/// Platform boot policy, independent of where the driver runs its probe.
+pub(crate) const DEVICE_POLICY: Policy = Policy {
+    affinity: CpuId::BOOT,
+    priority: Priority::Normal,
+};
+static DEVICES: Domain<{ Selected::SLOTS }> = Domain::new(&Selected, DEVICE_POLICY);
+static UNEXPECTED: AtomicU32 = AtomicU32::new(0);
+static LAST_UNEXPECTED: AtomicU32 = AtomicU32::new(0);
+
+/// # Arguments
+/// * `index` - Platform-decoded input, not a raw DTB cell.
+/// * `trigger` - Decoded trigger semantics.
+/// # Returns
+/// Validated resource without claiming or enabling it. Allocation-free.
+/// # Errors
+/// Invalid for a reserved or unsupported source or trigger.
+pub(crate) fn device(index: u32, trigger: Trigger) -> Result<DeviceIrq, IrqError> {
+    DEVICES.resolve(index, trigger)
+}
 
 /// At most one scheduler checkpoint is permitted per IRQ return.
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -20,17 +43,23 @@ pub(crate) enum Checkpoint {
 
 /// Sources reported by one controller acknowledgement.
 ///
-/// UART may accompany one timer or IPI on the Pi cascade. A GIC IAR reports
-/// only one source. The controller retains its own acknowledgement token.
+/// Devices may accompany one timer or IPI. Each controller supplies a bounded
+/// snapshot and retains its own acknowledgement token.
 #[derive(Default)]
-pub(crate) struct IrqEvents {
-    pub(crate) uart: bool,
+pub(crate) struct IrqEvents<D> {
+    /// Validated inputs to visit once, without resampling hardware.
+    pub(crate) devices: D,
     pub(crate) checkpoint: Option<Checkpoint>,
     pub(crate) unexpected: Option<u32>,
 }
 
 /// Controller operations required by architecture entry and boot.
-pub(crate) trait InterruptController {
+pub(crate) trait InterruptController: LineController {
+    /// Fixed storage bound including any holes in the controller's numbering.
+    const SLOTS: usize;
+    /// One bounded snapshot of controller-local device inputs.
+    type Devices: IntoIterator<Item = u32>;
+
     /// Initialize CPU0-owned routing from validated `platform` MMIO ranges.
     /// Returns nothing; failure is fatal to boot.
     fn init_global(platform: &PlatformInfo);
@@ -51,9 +80,10 @@ pub(crate) trait InterruptController {
     type Token;
 
     /// Read local pending state and acknowledge sources as required.
-    /// Takes no arguments. Returns `None` for a spurious IRQ, otherwise
-    /// the controller token and bounded events for common dispatch.
-    fn acknowledge() -> Option<(Self::Token, IrqEvents)>;
+    /// # Returns
+    /// None for a spurious IRQ, otherwise the controller token and bounded
+    /// events for common dispatch. IRQ-only, no allocation or wait.
+    fn acknowledge() -> Option<(Self::Token, IrqEvents<Self::Devices>)>;
 
     /// Complete controller-specific IRQ ordering using `token`.
     /// Returns nothing; QEMU EOIs the full IAR and Pi completes its MMIO
@@ -93,16 +123,18 @@ pub(crate) fn dispatch(active: &mut kernel::arch::ActiveContext<'_>) {
     };
     #[cfg(feature = "wake-profile")]
     kernel::profile::irq_ack();
-    if events.uart {
-        console::on_uart_irq();
-    }
+    events
+        .devices
+        .into_iter()
+        .for_each(|index| DEVICES.dispatch(index));
     match events.checkpoint {
         Some(Checkpoint::Timer) => timer::on_timer_irq(active),
         Some(Checkpoint::SchedulerIpi) => kernel::sched::finish_scheduler_ipi(active),
         None => {}
     }
     if let Some(id) = events.unexpected {
-        kernel::warn!("irq: unexpected id=0x{id:08x}");
+        LAST_UNEXPECTED.store(id, Ordering::Relaxed);
+        UNEXPECTED.fetch_add(1, Ordering::Relaxed);
     }
     <Selected as InterruptController>::end(token);
     #[cfg(feature = "wake-profile")]

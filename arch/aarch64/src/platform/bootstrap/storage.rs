@@ -1,12 +1,12 @@
 //! Ordinary-init-thread resource validation, mapping and block-driver binding.
 
-use super::{interrupts::GicV2Domain, virtio_mmio};
+use super::virtio_mmio;
 use crate::platform::{self, block::virtio_block};
 use core::{
     ptr::NonNull,
     sync::atomic::{AtomicBool, Ordering},
 };
-use kernel::dtb::{MmioRange, RuntimeDtb};
+use kernel::dtb::RuntimeDtb;
 use kernel::memory::vm;
 
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
@@ -30,25 +30,24 @@ pub(super) fn init(tree: &RuntimeDtb<'_>) -> Result<i32, ()> {
         return Err(());
     }
     let platform = platform::info().ok_or(())?;
-    let (gicd, gicc) = platform.interrupts.ranges();
-    let gicc = gicc.ok_or(())?;
-    let interrupts = GicV2Domain::discover(
-        tree,
-        MmioRange {
-            start: gicd.start,
-            size: gicd.size,
-        },
-        MmioRange {
-            start: gicc.start,
-            size: gicc.size,
-        },
-    )
-    .map_err(|_| ())?;
+    let interrupts = super::gic_domain(tree, platform).ok_or(())?;
     let candidates = virtio_mmio::discover(tree, &interrupts).map_err(|_| ())?;
     prepare_mmio(&candidates, platform)?;
     let mut count = 0;
     for candidate in candidates.as_slice() {
         let base = NonNull::new(vm::phys_to_virt(candidate.base) as *mut u8).ok_or(())?;
+        #[cfg(any(feature = "qemu-test-kernel-runtime", feature = "qemu-test-smp-boot"))]
+        {
+            const VIRTIO_MMIO_DEVICE_ID: usize = 0x008;
+            // SAFETY: prepare_mmio mapped this transport. Only a zero
+            // DeviceID denotes an empty slot, never a polling block owner.
+            if candidate.irq.edge
+                && unsafe { crate::mmio::mmio_read32(base.as_ptr().addr() + VIRTIO_MMIO_DEVICE_ID) }
+                    == 0
+            {
+                platform::gic::probe::select(candidate.irq.id);
+            }
+        }
         // SAFETY: bootstrap validated unique, nonoverlapping firmware windows,
         // permanently mapped them as Device memory, and checked masked SPIs.
         // QEMU virt provides coherent direct-PA DMA. No other owner uses them.
@@ -82,7 +81,7 @@ fn prepare_mmio(
         {
             return Err(());
         }
-        if !platform::gic::spi_is_masked(candidate.irq) {
+        if !platform::gic::spi_is_masked(candidate.irq.id) {
             return Err(());
         }
         let first = candidate.base & !(MMIO_MAPPING_SIZE - 1);

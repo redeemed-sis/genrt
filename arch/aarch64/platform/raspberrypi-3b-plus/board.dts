@@ -131,6 +131,8 @@
         serial@7e201000 {
             compatible = "arm,pl011", "arm,primecell";
             reg = <0x7e201000 0x200>;
+            interrupt-parent = <&intc>;
+            interrupts = <2 25>;
             /* The architecture backend adopts one firmware-configured UART;
              * these nodes do not request clock or pinmux reconfiguration. */
             status = "disabled";
@@ -139,6 +141,8 @@
         serial@7e215040 {
             compatible = "brcm,bcm2835-aux-uart";
             reg = <0x7e215040 0x40>;
+            interrupt-parent = <&intc>;
+            interrupts = <1 29>;
             reg-shift = <2>;
             reg-io-width = <4>;
             status = "disabled";
