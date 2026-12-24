@@ -107,6 +107,10 @@ builds instead disassemble the complete clock object, require physical counter
 and frequency reads, reject SVC, and reject undefined helper dependencies.
 This verifies the supported clock path at both debug and release optimization.
 
+Linked kernels are checked separately: disassembly must contain no SVC
+instruction and no FP/AdvSIMD access outside the user-bank transfer routines.
+This covers direct switching in both production and test kernels.
+
 ## QEMU configuration
 
 `xtask` keeps DTB generation and runtime machine options synchronized, uses

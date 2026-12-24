@@ -1605,7 +1605,7 @@ fn locate_staticlib(artifacts: &Aarch64Artifacts) -> Result<PathBuf> {
 /// # Errors
 ///
 /// Returns an error on inspection failure, FP register use outside the two
-/// transfer routines, missing transfers, or a forbidden boot dependency.
+/// transfer routines, missing transfers, kernel SVC or a forbidden boot dependency.
 pub(crate) fn verify_aarch64_kernel(elf: &Path) -> Result<()> {
     verify_aarch64_boot_text_autonomy(elf)?;
     let disassembly = command_stdout(
@@ -1614,10 +1614,10 @@ pub(crate) fn verify_aarch64_kernel(elf: &Path) -> Result<()> {
             .arg(elf),
         "failed to disassemble AArch64 kernel",
     )?;
-    verify_kernel_fp_registers(&disassembly)
+    verify_kernel_instructions(&disassembly)
 }
 
-fn verify_kernel_fp_registers(disassembly: &str) -> Result<()> {
+fn verify_kernel_instructions(disassembly: &str) -> Result<()> {
     let mut symbol = "";
     let mut save = false;
     let mut restore = false;
@@ -1633,6 +1633,9 @@ fn verify_kernel_fp_registers(disassembly: &str) -> Result<()> {
         // --no-show-raw-insn. A directive is not a register access.
         if instruction.contains("\t.") {
             continue;
+        }
+        if instruction.split_whitespace().next() == Some("svc") {
+            bail!("unexpected kernel SVC in {symbol}: {line}");
         }
         // Ignore branch target symbols and comments. Scalar aliases of Vn
         // count even on integer-looking loads, stores and moves.
@@ -1927,16 +1930,17 @@ mod tests {
                        20 <arch_user_registers_restore>:\n20: msr FPCR, x1\n\
                        30 <irq_entry>:\n30: bl 0x40 <v1>\n\
                        34: 00 b0 0b 40  \t.word\t0x400bb000\n";
-        verify_kernel_fp_registers(allowed).unwrap();
+        verify_kernel_instructions(allowed).unwrap();
         for op in [
+            "svc #0",
             "str q31, [x0]",
             "fmov d8, x0",
             "mrs x0, FPSR",
             "add v2.4s, v3.4s, v4.4s",
         ] {
-            assert!(verify_kernel_fp_registers(&format!("{allowed}34: {op}")).is_err());
+            assert!(verify_kernel_instructions(&format!("{allowed}34: {op}")).is_err());
         }
-        assert!(verify_kernel_fp_registers("").is_err());
+        assert!(verify_kernel_instructions("").is_err());
     }
 
     #[test]
