@@ -78,7 +78,8 @@ Changes that invalidate one require architecture review and an ADR.
   masks local IRQs before acquisition and releases before restoration. Guards
   are non-send and never cross blocking, scheduler handoff, user copy, parsing,
   heap allocation, logging bursts, or destructive cleanup. Permitted nesting is
-  condition owner -> scheduler -> CPU-local time and kernel VM -> frame allocator;
+  condition owner -> scheduler -> CPU-local time, kernel VM -> frame allocator,
+  and device IRQ line -> controller configuration lock;
   logging is terminal. CPU-registry and heap locks are standalone owners and
   are not nested with another shared lock.
 - Blocking thread operations hand ownership to the scheduler; they do not poll.
@@ -133,7 +134,15 @@ Changes that invalidate one require architecture review and an ADR.
 
 ## Scheduling and lifecycle
 
-- CPU0 owns global initialization and device IRQ routing. Registered secondary CPUs
+- Device IRQs have one recipient and bounded exclusive or explicitly shared
+  ownership. Publish before unmask. Control from any CPU is serialized per
+  input. Dispatch pins the enabled set, visits each participant once without
+  holding a lock across callbacks and contains unclaimed inputs without waiting.
+  Retirement requires callback and controller quiescence. Device handlers never own a live
+  return frame. Timer and scheduler IPI bypass device registration and
+  share a limit of one scheduler checkpoint per exception return.
+
+- CPU0 owns global initialization and receives device IRQs. Registered secondary CPUs
   execute bounded boot, local timer and scheduler IPIs, permanent idle, pinned kernel
   threads, and independently owned userspace processes; local IRQ exclusion is
   never an SMP lock.
@@ -154,8 +163,9 @@ Changes that invalidate one require architecture review and an ADR.
   bootstrap stack. CPU0 waits for each exact registered context to become
   scheduler-online. A failed, duplicate, unexpected, or unready secondary
   terminates boot rather than being omitted.
-- On QEMU, CPU0 alone initializes the shared GIC distributor and routes device
-  SPIs; on Pi it routes the peripheral cascade. Every CPU owns its VBAR, local
+- On QEMU, CPU0 alone initializes the shared GIC distributor; the system
+  selects device SPI routes. On Pi the whole peripheral cascade uses one
+  route. Every CPU owns its VBAR, local
   interrupt interface, physical timer and generic deadline queue. Local IRQ cannot be unmasked until logical
   identity and every CPU-local IRQ dependency are published.
 - Generic `CpuId` values are never interpreted as GIC target bits. AArch64

@@ -11,6 +11,9 @@ userspace line-editing ownership remain unchanged.
 Partially superseded by [ADR-0080](ADR-0080-shared-uart-transport.md)
 for RX backing only.
 
+Partially superseded by [ADR-0091](ADR-0091-device-irq-registration.md)
+for fixed PL011 interrupt dispatch only.
+
 ## Context
 
 The first EL0 userspace path already supports ELF loading, process lifecycle,

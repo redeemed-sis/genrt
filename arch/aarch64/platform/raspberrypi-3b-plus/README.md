@@ -691,14 +691,20 @@ instruction costs.
   identity once, before IRQ initialization. Late SDHOST discovery reuses that
   identity rather than looking up another interrupt controller. The IRQ backend
   owns register offsets and mask queries; its bases are not hardcoded.
-  CPU0 owns GPU IRQ cascade/UART; each CPU owns its physical timer and mailbox0.
+  CPU0 decodes the GPU cascade [one source at a time](../../README.md#exceptions-irq-and-task-return);
+  each CPU owns its physical timer and mailbox0.
   Mailboxes provide targeted scheduler IPIs. Simultaneous timer and mailbox
   sources use separate IRQ-return checkpoints.
 - `platform/bootstrap/uart.rs` resolves GPIO, PL011, AUX and mini UART
   through shared `kernel::dtb` bus translation. Disabled serial nodes remain
   available for firmware UART adoption. `bcm2837.rs` adopts ALT0 PL011
   or ALT5 mini UART, preserving clocks, divisors and pins. Shared PL011 register
-  operations live in `pl011.rs`. CPU0 handles RX and TX refill interrupts.
+  operations live in `pl011.rs`. The FIT's [board DTB](board.dts) must
+  describe both serial interrupts under ARMCTRL: PL011 `<2 25>` and mini
+  UART's AUX line `<1 29>`. Only the adopted port registers for RX and TX
+  refill on CPU0. Mini UART shares AUX and checks AUX_IRQ bit 0 before
+  accessing its FIFO; SPI1/2 bits alone do not claim a serial interrupt.
+  Keep the kernel and DTB together.
   Boot and emergency output retain bounded polling. See the
   [runtime UART handoff](../../../../docs/uart-transfer.md#what-switches-on-the-board).
 - platform/pi_power.rs owns password-protected watchdog registers and firmware

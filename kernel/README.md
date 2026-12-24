@@ -22,6 +22,7 @@ hooks.
 | `loader` | Static userspace ELF validation and segment loading |
 | `syscall` | Architecture-neutral syscall behavior and errno mapping |
 | `power` | Linux reboot validation and architecture-neutral terminal power policy |
+| [`irq`](src/irq/README.md) | Exclusive and shared IRQ registration, bounded dispatch and synchronized removal |
 | `console`, `log` | Shared IRQ-driven byte queues, text diagnostics and [exclusive raw UART](../docs/uart-transfer.md#what-switches-on-the-board) |
 | `arch` | Opaque live/saved context ownership and decoded syscall request facade |
 

@@ -263,6 +263,77 @@ syscall path. A guest that remains silent until the deadline times out; early
 QEMU exit or serial closure fails without waiting for that deadline. Inspect
 the case log to distinguish these outcomes.
 
+## Device interrupts
+
+The [registry tests](../kernel/src/irq/tests.rs) check separate instances,
+shared/exclusive admission, storm containment and teardown during a callback. The
+[Pi mocks](../tests/arch/README.md) check real cascade decoding. On QEMU,
+`kernel-contract` delivers a [second SPI](../tests/qemu/README.md#test-layers)
+through the GIC, independently of console IRQs. `smp-boot` repeats the probe
+from CPU1 with delivery on CPU0. The shell and
+[YMODEM](../tests/qemu/README.md#binary-uart-interoperability) exercise UART
+RX and TX. The `raspi3b` emulator smoke covers PL011, CPU2 echo, CPU3 sleep
+and poweroff, not the physical board or mini UART wiring.
+
+This [#37](https://github.com/redeemed-sis/genrt/issues/37) QEMU comparison
+used the exclusive registry, before shared handlers and remote control.
+For QEMU, run
+`cargo xtask run-aarch64 --profile release --cpus 4 --wake-profile` and
+repeat `taskset 3 rtbench -p 1000000 -n 1000 -o 300 -P` three times per boot.
+QEMU 11.1.4 `virt`, diskless; comparison against `acbf2ee`. Times below are
+the median of three run averages (ns), including startup.
+
+| Metric | Before | Registered IRQs |
+| --- | ---: | ---: |
+| Deadline to timer IRQ entry, signed | 45321 | 43861 |
+| Timer IRQ entry to acknowledge | 4435 | 4042 |
+| Userspace release latency | 69278 | 66636 |
+| Highest release sample across runs | 2382592 | 1433408 |
+| Total overruns / 3000 steps | 2 | 1 |
+
+Release averages ranged from 64660 to 79602 ns before and 44122 to 69508 ns
+after. The ranges overlap; host scheduling and emulation prevent attributing
+the difference to the change. All recorded cycles were complete idle wakes,
+not measurements of UART handler cost. This is not a hardware timing bound.
+
+### Raspberry Pi 3B+ comparison for issue 37
+
+Release FITs were loaded into RAM over TFTP with the same initramfs.
+On CPU3, run `taskset 3 rtbench -p 7000 -n 10000 -o 300` five times per
+ordinary image. On separate `--wake-profile` images, run
+`taskset 3 rtbench -p 15000 -n 10000 -o 300 -P` three times each. Times
+are in ns; averages are medians of run averages, maxima include startup.
+
+| Metric | acbf2ee | Exclusive registry | Shared-capable registry |
+| --- | ---: | ---: | ---: |
+| 7 us release average / maximum | 1422 / 9667 | 1443 / 8260 | 1506 / 8209 |
+| 7 us overruns / 50000 steps | 5 | 4 | 5 |
+| 15 us profiled release average / maximum | 2965 / 25990 | 2910 / 10208 | 3056 / 13385 |
+| 15 us profiled overruns / 30000 steps | 3 | 0 | 0 |
+| Profiled deadline to IRQ entry, signed average / maximum | 3 / 8229 | 0 / 156 | 0 / 2656 |
+| Profiled IRQ entry to acknowledge average / maximum | 258 / 3645 | 260 / 1145 | 311 / 937 |
+
+No profile records were incomplete or lost. The shared-capable build had
+one overrun in each 7 us run; summaries do not identify the step. Its median
+release averages increased versus the exclusive build. These runs do not
+isolate a cause, measure simultaneous shared devices or establish a safe period.
+
+On both ordinary registry builds, YMODEM round-tripped 262161 bytes through DATA
+at 115200 baud with matching SHA-256. Text mode resumed and `taskset` ran
+`sleep 0.1` on CPU1, CPU2 and CPU3. Transfer and timing runs were separate.
+Only the firmware-selected serial port was exercised on this board.
+
+FIT SHA-256:
+
+```text
+35599c0da4cf8b4c85a2e6fb30f19816d2284611e185f373864bbabddf0fc0a5  acbf2ee
+7000ed3511d3684c508d1f52040614cfa641e5283198b3665b940219bff35f52  registered
+2ca49d7da38b0fd42c34289a670e54036e92801d38d2d4e68201f8f34609a649  acbf2ee-profile
+936f9ed7b066e3760685a7aa9e03cdfc0ed9ee64e49e6a946cc497f4f766c540  registered-profile
+b19b02f8a90deca19f70dc8a595c056ae98d27d236a934ce7954c1f9e604ad69  shared
+a82c6cdf4184afbbcdbcc2b08fc658e6f8d0f424facd2ba26a2874c8de213f92  shared-profile
+```
+
 ## EL0 FP and Advanced SIMD
 
 `cargo xtask ci` checks the kernel disassembly and runs the debug contracts.

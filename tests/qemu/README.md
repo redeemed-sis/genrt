@@ -21,7 +21,13 @@ remain uninstrumented and reject diagnostic kernel markers.
 - `kernel-contract`: test-enabled kernel coordinator for timer, sleep,
   deferred-preemption safe points, exact wait registration/completion, mailbox,
   thread lifecycle, CPU0 identity/per-CPU scheduler context, and allocator
-  ownership contracts. Its wait cases cover
+  ownership contracts. `device-irq-dispatch` takes the edge SPI of an empty
+  DTB-described VirtIO transport (DeviceID zero). The test-only GIC probe
+  rejects private/reserved inputs and duplicate ownership, delivers to two
+  shared subscribers, then removes one without masking its peer. It pends
+  the second IRQ while masked, enables delivery, checks pending and active
+  bits after EOI and removes the last owner. No disk
+  or UART line is repurposed. Its wait cases cover
   wake-before-block, duplicate completion, both event/timeout orders, late
   timeout isolation, slot reuse, and bounded mailbox loser cleanup. Its
   preemption cases use bounded task/atomic protocols and a test-only timer-IRQ
@@ -79,7 +85,9 @@ remain uninstrumented and reject diagnostic kernel markers.
   scheduler contexts, pinned kernel workers, timer round-robin, targeted busy
   preemption and idle wakeup, scheduler-IPI routing isolation, a controlled
   single-edge coalescing batch, cross-CPU mailbox/join completion, and explicit
-  local timer deadlines without a polling quantum.
+  local timer deadlines without a polling quantum. `remote-device-irq` runs
+  the shared SPI probe from CPU1, verifies both callbacks on CPU0 and
+  compares the test SPI priority with the console's.
 - `userspace-contract`: production kernel plus test supervisor, exact
   production-program invocations, and production `taskset` argument, failure,
   status propagation, child-reaping, monotonic time, relative/absolute sleep,

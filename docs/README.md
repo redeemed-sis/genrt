@@ -13,6 +13,7 @@ Use the narrowest document that owns the question:
 | Raspberry Pi 3B+ U-Boot/FIT bootstrap | [`platform README`](../arch/aarch64/platform/raspberrypi-3b-plus/README.md) |
 | Raspberry Pi 3B+ Ethernet development boot | [TFTP and microSD fallback](../arch/aarch64/platform/raspberrypi-3b-plus/README.md#development-boot-over-tftp) |
 | Generic kernel subsystem map | [`kernel/README.md`](../kernel/README.md) |
+| Device interrupt registration and ownership | [`kernel/src/irq/README.md`](../kernel/src/irq/README.md) |
 | Memory ownership and VM | [`kernel/src/memory/README.md`](../kernel/src/memory/README.md) |
 | Scheduling, time, threads, IPC | [`kernel/src/sched/README.md`](../kernel/src/sched/README.md) |
 | Mount-aware VFS, initramfs, paths, FDs | [`kernel/src/fs/README.md`](../kernel/src/fs/README.md) |
@@ -26,6 +27,7 @@ Use the narrowest document that owns the question:
 | Agent workflow | [`development/agent-workflow.md`](development/agent-workflow.md) |
 | Debugging | [`development/debugging.md`](development/debugging.md) |
 | Active hardening backlog | [`roadmap/hardening.md`](roadmap/hardening.md) |
+| Proposed procfs and IRQ controls | [`roadmap/procfs.md`](roadmap/procfs.md) |
 
 Do not create calendar-based status plans. Update project memory and the owning
 module documentation when behavior changes.

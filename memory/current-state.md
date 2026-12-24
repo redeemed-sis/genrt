@@ -278,14 +278,19 @@ accepted ADRs remain authoritative when details differ.
   first-wins completion and round-robin behavior. Idle contexts remain saved.
   Missing event cancellations do not reprogram the timer; remote or IRQ-batch
   cancellation still leaves programming to the owning CPU's timer transaction.
-- AArch64 selects one platform interrupt-controller implementation through a
-  static contract, with no IRQ-time dynamic dispatch. The common dispatcher
-  handles UART, timer, and scheduler notifications; QEMU GICv2 and Pi local
-  controllers classify sources and complete their own acknowledgement rules.
+- AArch64 selects the controller statically. Physical timer and scheduler
+  IPI stay direct. The [device IRQ domain](../kernel/src/irq/README.md)
+  accepts exclusive or shared registrations from any CPU. Device affinity
+  is CPU0 and priority Normal at boot. Each input has up to four static or
+  Arc-owned handlers. Explicit removal requires callback and controller
+  quiescence. Mini UART checks its own AUX bit. One GIC IAR yields at most one peripheral;
+  a Pi cascade yields up to 72 distinct inputs from one snapshot. See
+  [ADR-0092](decisions/ADR-0092-shared-device-irqs.md).
   QEMU register ownership lives in `arch/aarch64/src/platform/gic.rs`.
   Generic `PlatformInfo` stores a typed controller MMIO map, not GIC fields;
   the low boot handoff keeps two fixed, controller-neutral range slots.
-- On QEMU, CPU0 alone initializes the shared GIC distributor and routes device SPIs.
+- On QEMU, CPU0 initializes the distributor. Device SPI delivery targets CPU0
+  independently of which CPU registers a device.
   Architecture entry initializes each CPU's vector base, banked GICC interface,
   physical-timer PPI, and local `CNTP_*` state. CPU0 preallocates all generic
   deadline queues before PSCI startup. Generic secondary scheduler

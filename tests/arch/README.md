@@ -6,14 +6,18 @@ board see the [Pi FP/AdvSIMD fixtures](fpsimd/README.md).
 `cargo test -p xtask --locked` compiles the real Pi UART (including shared
 PL011 register operations), interrupt and power backends with host MMIO mocks.
 Tests check bounded UART RX/TX, independent TX masking with RX left enabled
-on both PL011 and mini UART, firmware adoption,
+on both PL011 and mini UART, AUX source attribution, firmware adoption,
 CPU-local register offsets, simultaneous IRQ arbitration, mailbox clear ordering,
 and watchdog password/reset/halt fields. Interrupt mocks use relocated bases
-to detect fixed-address regressions, including bank-aware mask reads. Board
+to detect fixed-address regressions, including bank-aware mask reads. The
+real registry dispatches a PL011 shortcut without a summary bit and a
+simultaneous three-bank snapshot with an unclaimed input, timer and mailbox.
+Remote unregister is refused between snapshot acquisition and completion.
+The mock records the final completion barrier after the selected checkpoint
+but does not emulate its CPU ordering semantics. Board
 checks resolve the ARM-local/GPU cascade and pass the selected domain to SDHOST.
 UART discovery also checks a PL011 register extent inside a larger mapped
 window, so the mapping base cannot silently substitute for the UART base.
-CPU barriers are not modeled on hosts.
 
 The same command host-compiles the concrete SDHOST protocol with a card/FIFO
 model. Tests cover initialization, clock division, High Speed negotiation, native

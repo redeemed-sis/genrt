@@ -214,20 +214,39 @@ leaves the registers live. Fork snapshots the parent on its own CPU before
 child publication; fresh entry and committed exec install zeros. See
 [ADR-0084](../../memory/decisions/ADR-0084-el0-fpsimd.md).
 
-`src/interrupts.rs` defines the static interrupt-controller contract used by
-boot and IRQ entry: global/local setup, logical CPU binding, targeted scheduler
-notification, and controller acknowledgement/completion. The shared dispatcher
-handles UART, timer, and scheduler IPI events with at most one checkpoint per IRQ
-return. The QEMU implementation is in `src/platform/virt_interrupts.rs`, with
-GICv2 registers in `src/platform/gic.rs`; the Pi implementation is in
-[bcm2837_interrupts.rs](src/platform/bcm2837_interrupts.rs). GIC retains full-IAR
-EOI; Pi clears its mailbox before scheduler dispatch and completes local MMIO
-ordering afterward.
+[`interrupts.rs`](src/interrupts.rs) selects the controller statically. CPU0
+resolves DTB inputs and registers the selected console before heap setup.
+The [device registry](../../kernel/src/irq/README.md) publishes a handler
+while the line is masked; the console configures RX before explicit enable.
+TX refill uses the same handler. Neither controller knows which input is UART.
+The [DTB reader](../../kernel/src/dtb/runtime.rs) selects combined, indexed or
+named interrupts within one inherited parent. A single-input binding rejects
+extra tuples instead of silently ignoring them.
+
+On entry the controller acknowledges once. The dispatcher services a bounded
+snapshot of device sources, then at most one direct timer or scheduler IPI
+checkpoint, then completes the controller transaction. Profiling brackets
+these operations. Unexpected non-device inputs update diagnostic atomics
+instead of printing from the IRQ.
+
+- [QEMU](src/platform/virt_interrupts.rs): [GICv2](src/platform/gic.rs)
+  checks the SPI against GICD_TYPER, configures its DTB trigger and CPU0
+  target while masked, and returns at most one input. EOI uses the full IAR
+  token, not just the INTID. Special responses have no EOI. Retirement checks
+  the active bit; only final removal clears stale pending state.
+- [Pi](src/platform/bcm2837_interrupts.rs): CPU0 samples both GPU banks
+  and the eight independent BASIC bits once per cascade. Summary and shortcut
+  bits are not additional sources. Timer wins over a simultaneous mailbox;
+  the mailbox is cleared only when selected, before scheduler dispatch.
+  The snapshot remains busy for removal until a final DSB completes
+  peripheral writes. All sources share one CPU route and priority class.
+
 `PlatformInfo.interrupts` is a selected controller map, not generic GIC
 fields. The fixed low boot handoff carries up to two interrupt MMIO ranges.
 
 On QEMU, GICv2 initialization follows register ownership. CPU0 enables the
-shared distributor and routes device SPIs, including PL011, to CPU0.
+shared distributor. The first owner of each SPI applies the system's CPU0
+affinity and Normal priority, even when registering from a secondary CPU.
 Each architecture entry installs that CPU's vector base and initializes its
 banked GICC interface, enables the physical-timer PPI and reserved scheduler
 SGI, and resets its
