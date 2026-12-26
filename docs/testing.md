@@ -187,22 +187,27 @@ sanitizers, run from the repository root:
 
 ```bash
 mkdir -p target/user-support-host
-clang -std=c11 -O2 -g -Wall -Wextra -Werror -ffreestanding -fno-builtin \
+clang -std=c11 -D_GNU_SOURCE -O2 -g -Wall -Wextra -Werror -ffreestanding -fno-builtin \
   -Iuser/c/include -fsanitize=address,undefined -fno-sanitize-recover=all \
   -Dmalloc=genrt_malloc -Dfree=genrt_free -Drealloc=genrt_realloc \
+  -Dmemalign=genrt_memalign -Dposix_memalign=genrt_posix_memalign \
+  -Daligned_alloc=genrt_aligned_alloc \
   -Dcalloc=genrt_calloc -Dbrk=genrt_brk -Dsbrk=genrt_sbrk \
   -Wl,--wrap=tlsf_add_pool user/c/common/malloc.c user/c/third_party/tlsf/tlsf.c \
   tests/user/malloc.c -o target/user-support-host/malloc-sanitized
-target/user-support-host/malloc-sanitized
+ASAN_OPTIONS=detect_leaks=1 target/user-support-host/malloc-sanitized
 ```
+
+LeakSanitizer can detect leaked host allocations, not individual TLSF blocks
+inside the emulated heap. The allocator tests check pool integrity separately.
 
 The public monotonic clock reads CNTPCT at EL0, without a syscall. Tests bracket
 raw clock observations with fast readings on CPU0 and CPU2, compare resolution,
 check normalized monotonic values, and isolate an invalid non-NULL fast-output
 pointer in a child. Raw clock syscall tests still require EFAULT for invalid
 buffers. Clock host tests substitute counter/frequency values; guest build
-checks require counter instructions and forbid SVC or undefined helpers in the
-complete clock object.
+checks require counter instructions, forbid SVC and allow only the external
+`errno` data symbol in the clock object.
 
 `kernel-contract` runs a sole EL0 probe with 32 sleeps per process lifetime.
 Test-only counters require 32 direct idle handoffs and exactly two hardware
@@ -226,14 +231,17 @@ before any write, and verifies unknown-syscall child termination without
 breaking the parent. Kernel host tests exhaust word alignments and byte tails,
 bounded copy sizes, page crossings, and destination guards. Use
 `cargo xtask test-aarch64 --profile release` to run contracts with optimized
-userspace and support-library code; debug uses `-O0`, release uses `-O2`.
+userspace code; debug uses `-O0`, release uses `-O2`. Both link the same
+size-optimized [Picolibc runtime](../user/c/common/README.md).
 
-The `support-library` API case exercises the shared freestanding string/memory,
-formatting, option parsing, and decimal conversion interfaces in a child ELF.
-The supervisor accepts its result only after wait/reap. Host checks also inject
-short, zero-progress, and failed writes to test output behavior independently
-of UART timing. Protocol formatting uses the shared implementation, but the
-protocol and markers themselves are never part of the production archive.
+The `support-library` API case exercises Picolibc string/memory operations,
+option parsing, floating-point and 64-bit formatting, and compiler builtins.
+Guest checks cover constructors, environment inheritance, fork isolation
+and fresh state after exec. The FAT32 scenario checks file-backed stdio,
+including `fdopen`, `getline`, positioning, error indicators, repeated
+`fflush(NULL)`, exit handlers and destructors, and the `_exit` bypass.
+Host checks cover translation of syscall results, errno, flags and clocks,
+and strict decimal conversion. Protocol markers stay out of production.
 `tests/user/shell_input.c` additionally checks the production editor's
 state transitions, cursor/draft positions, allocation failure, line/history bounds, CRLF,
 escape resynchronization, completion prefixes/suffixes and capacity edges, plus
@@ -707,6 +715,39 @@ These are user-reported physical-board observations, not agent-executed runs,
 QEMU timing measurements, or worst-case guarantees. The runtime ARM CPU rate,
 exact FIT/build identity, firmware version, and competing workload were not
 measured or supplied with the summaries.
+
+### Picolibc release comparison (issue 44)
+
+Release builds for the Pi 3B+, without wake profiling. Loaded pages are
+the 4 KiB pages covered by ELF `PT_LOAD` segments, not total process RSS.
+Both builds also provision a 64 KiB initial TLSF heap and a separate
+64 KiB working stack. Page tables and argument storage are not counted.
+
+| Program | ELF bytes before / after | Loaded pages before / after |
+| --- | ---: | ---: |
+| init | 27864 / 39744 | 6 / 8 |
+| shell | 32616 / 41944 | 8 / 9 |
+| sleep | 23744 / 30136 | 5 / 6 |
+| rtbench | 33120 / 43128 | 8 / 9 |
+
+The initramfs grew from 416396 to 792640 bytes, including 241837 bytes
+for the newly shipped Picolibc license notices.
+
+Physical board baseline via U-Boot TFTP RAM boot, four CPUs, FIT SHA-256
+`e7425a0cf039deda87793d7a5fbf061a1a8816c51ed0b446a956faa55dfd19c1`.
+Five consecutive `taskset 3 rtbench -p 7000 -n 10000 -o 300` runs each
+returned `result=3000000`. All times are in nanoseconds.
+
+| Build / run | Release avg / max | TET avg / max | Overruns | Overrun max |
+| --- | ---: | ---: | ---: | ---: |
+| Before 1 | 1475 / 6177 | 569 / 625 | 0 | 0 |
+| Before 2 | 1477 / 7375 | 568 / 625 | 1 | 948 |
+| Before 3 | 1476 / 6437 | 568 / 625 | 1 | 10 |
+| Before 4 | 1476 / 5656 | 569 / 625 | 0 | 0 |
+| Before 5 | 1509 / 5709 | 564 / 625 | 0 | 0 |
+
+Post-migration Pi timings and the paired process startup comparison are
+pending. QEMU functional results do not establish hardware latency.
 
 ## Raspberry Pi DMA verification
 

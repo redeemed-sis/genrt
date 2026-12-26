@@ -90,7 +90,8 @@ supported. `RUN.md` provides equivalent direct commands, console/exit guidance,
 and troubleshooting without referring to the source checkout.
 
 Both the QEMU bundle and Pi FIT contain the [TLSF notice](../user/initramfs/etc/TLSF-LICENSE)
-in their shared initramfs at `/etc/TLSF-LICENSE`.
+at `/etc/TLSF-LICENSE` and the [Picolibc notices](../user/initramfs/etc/PICOLIBC-LICENSE)
+at `/etc/PICOLIBC-LICENSE` in their shared initramfs.
 
 The bundle manifest records SemVer prerelease status, commit, tool versions,
 target/profile/features, and SHA-256 hashes of every payload file, including

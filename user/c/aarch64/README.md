@@ -3,7 +3,8 @@
 This directory contains the AArch64-specific freestanding C runtime pieces:
 
 - `crt0.S`: process entry stub;
-- `include/syscall.h`: raw syscall wrappers and AArch64 syscall numbers;
+- `include/genrt/raw.h`: syscall transport and AArch64 syscall numbers;
+- `include/syscall.h`: genrt extensions and guest convenience includes;
 - `include/genrt/counter.h`: read-only physical-counter/frequency adapter.
 
 Architecture-neutral [support APIs](../common/README.md) live in
@@ -11,10 +12,10 @@ Architecture-neutral [support APIs](../common/README.md) live in
 statically links the common archive; architecture wrappers keep ownership of
 the syscall ABI.
 
-The public `sched.h`, `time.h`, `unistd.h`, `sys/mount.h`, and `sys/reboot.h` headers live in
-`../include/`. They define architecture-neutral interfaces. `unistd.h` contains
-declarations only; other inline syscall wrappers delegate transport to
-`syscall.h`, selected through the architecture include path.
+Picolibc supplies standard headers. Genrt extensions stay under
+`../include/`; portable C adapters translate Picolibc values to raw ABI
+values. Unless explicitly describing a C function below, negative errors
+and numeric constants refer to raw SVC, not libc.
 
 ## FP and Advanced SIMD
 
@@ -53,9 +54,8 @@ higher VA  end of user mappings
 ```
 
 `argc` is the number of `argv` entries before the first NULL pointer. The kernel
-copies both `argv` and `envp` strings into the argument pages. The current `crt0.S`
-passes only `argc` and `argv` to `main(argc, argv)`, but `envp` is already present
-after the `argv` NULL terminator for future runtime support.
+copies both `argv` and `envp` strings into the argument pages. [Startup](../common/start.c) sets `environ`
+to `argv + argc + 1` before constructors and main.
 
 The [limits](../include/genrt/limits.h) are independent. The working stack
 always has 64 KiB below the initial SP. The entry block uses 1 to 16 additional
@@ -79,7 +79,7 @@ SPSR_EL1 EL0t
 The stub calls `genrt_heap_init` with the original 16-byte-aligned stack.
 On failure it passes status 125 directly to `SYS_EXIT`, without calling
 `main` or printing. On success it loads `argc` from `[sp]`, computes
-`argv = sp + 8`, calls `main`, then terminates with `SYS_EXIT`. The zero
+`argv = sp + 8`, calls `genrt_start`, then returns through Picolibc `exit` and `_exit`. The zero
 FP/SIMD entry guarantee applies before the first C call, not at `main`.
 
 ## Process heap
@@ -89,8 +89,8 @@ byte address in x0. Zero queries the current break. An equal address is a
 no-op. Success returns the resulting address; an invalid address returns
 `-EINVAL` and frame exhaustion returns `-ENOMEM`, leaving the break unchanged.
 
-`<unistd.h>` exposes `brk(void *)` (zero or negative errno) and
-`sbrk(intptr_t)` (previous break or `(void *)-1`; no libc `errno`).
+`<unistd.h>` exposes `brk(void *)` (zero or -1) and
+`sbrk(ptrdiff_t)` (previous break or `(void *)-1`). Both set errno on failure.
 `sbrk(0)` queries without allocating. The runtime reserves the first 64 KiB
 for [TLSF](../common/README.md#dynamic-allocation) before `main`. Application
 changes to the break would invalidate its ownership and are unsupported.
@@ -123,7 +123,7 @@ new position or direct negative errno. Endpoints return `-ESPIPE`, directories
 The AArch64 syscall wrappers use `x8` for the syscall number and `x0..x5` for
 arguments. `chdir(path)` changes the current process cwd. `getcwd(buf, size)`
 invokes a kernel ABI that returns the byte count including the terminating NUL;
-the C wrapper translates success to `buf` and any negative errno to `NULL`.
+the C wrapper translates success to `buf` and any negative errno to `NULL` with errno set.
 
 The initial process cwd is `/`. Forked children inherit the parent's stable cwd
 directory identity, and successful `execve` preserves it. Relative `open`,
@@ -159,7 +159,7 @@ prototype. See the [runtime transfer guide](../../../docs/uart-transfer.md).
 
 `mkdir(path, mode)` (24), `unlink(path)` (25) and `rmdir(path)` (26)
 take the path pointer in x0. mkdir takes mode in x1 but does not enforce
-permission bits. All return zero or direct negative errno. Include
+permission bits. The C functions return zero or -1 and set errno. Include
 `<sys/stat.h>` for mkdir and `<unistd.h>` for the removal calls.
 
 `mount(source, target, type, flags, data)` uses `SYS_MOUNT=23` and x0 through
@@ -180,7 +180,7 @@ no-op. Invalid descriptors return `-EBADF`, and full-table dup returns `-EMFILE`
 The replaced reference is released outside the process lock. See
 [ADR-0071](../../../memory/decisions/ADR-0071-unified-descriptors-and-shell-redirection.md).
 
-`fsync(int fd)` in `syscall.h` uses `SYS_FSYNC=20`, with fd in x0 and zero or
+`fsync(int fd)` in `<unistd.h>` uses `SYS_FSYNC=20`, with fd in x0 and zero or
 negative errno in x0 on return. It persists the backend's file and filesystem
 metadata, including a block-device flush for FAT32. UART endpoints return
 `-EINVAL`; absent descriptors return `-EBADF`. A VFS file installed at 0, 1, or
@@ -231,7 +231,7 @@ x8 = SYS_SCHED_GETAFFINITY
 return = 0 on success, negative errno on error
 ```
 
-`<sched.h>` defines a stable 1024-bit `cpu_set_t`, `CPU_SETSIZE`, `CPU_ZERO`,
+`<genrt/affinity.h>` defines a stable 1024-bit `cpu_set_t`, `CPU_SETSIZE`, `CPU_ZERO`,
 `CPU_SET`, `CPU_CLR`, and `CPU_ISSET`. This ABI capacity is independent of the
 kernel's configured CPU capacity. `cpusetsize` must be at least
 `sizeof(cpu_set_t)`; larger buffers are accepted, but the kernel writes exactly
@@ -262,7 +262,7 @@ The raw `clock_gettime`, `clock_getres`, and `clock_nanosleep` ABI uses syscall
 numbers 14, 15, and 16. Public library observation/resolution instead reads
 CNTPCT/CNTFRQ directly at EL0 through the counter adapter; only sleep enters
 the kernel. Each runtime CPU enables read permission, not EL0 timer control.
-`<time.h>` exposes only `CLOCK_MONOTONIC`; its epoch is unspecified, and all
+Only `CLOCK_MONOTONIC` is supported; its epoch is unspecified, and all
 CPUs observe the same architecture counter domain. `struct timespec`
 uses signed 64-bit `time_t`/`long` fields and successful observations are
 normalized to `0 <= tv_nsec < 1000000000`.
@@ -274,13 +274,13 @@ deadlines return immediately. `nanosleep` delegates to relative
 `clock_nanosleep`; `sleep` and `usleep` are userspace-only wrappers and add no
 kernel syscall.
 
-The freestanding runtime returns negative errno values directly instead of
-setting libc `errno`. Unsupported clocks, flags, or malformed timespec values
-return `-EINVAL`; invalid raw syscall pointers return `-EFAULT`; unrepresentable
-time conversion returns `-EOVERFLOW`. Public fast-clock non-NULL outputs must
-be writable C objects: invalid pointers may fault the process. NULL gettime
-returns `-EFAULT`, and `clock_getres` accepts a null result pointer. The raw clock
-ABI still performs bounded kernel usercopy validation.
+Picolibc uses 4 for both `CLOCK_MONOTONIC` and `TIMER_ABSTIME`; the
+raw ABI uses 1 for each. `clock_nanosleep` returns a positive error number.
+`nanosleep`, `clock_gettime` and `clock_getres` return -1 and set errno on
+failure. Unsupported clocks, flags and malformed durations give EINVAL;
+overflow gives EOVERFLOW. NULL gettime gives EFAULT; NULL getres is valid.
+Invalid non-NULL fast outputs can fault in EL0. Raw calls retain kernel
+usercopy checks and return negative errors.
 The nullable `rem` argument is preserved but not written because genrt has no
 userspace signal interruption yet. The [sleep utility](../../README.md#product-programs)
 parses seconds and fractional nanoseconds separately in `double` and makes

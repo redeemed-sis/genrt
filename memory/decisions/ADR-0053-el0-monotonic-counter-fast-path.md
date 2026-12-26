@@ -8,6 +8,8 @@ Supersedes [ADR-0045](ADR-0045-posix-monotonic-time-and-sleep-abi.md) only for
 public clock observation transport and its non-NULL pointer boundary. Raw
 syscall ABI, clock domain, conversion, and blocking sleep semantics remain.
 
+Partially superseded by [ADR-0098](ADR-0098-picolibc.md) for the public clock constants and error reporting.
+
 ## Context
 
 Periodic applications observe release and execution time through the public

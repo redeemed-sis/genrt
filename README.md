@@ -133,7 +133,7 @@ and [docs/releases.md](docs/releases.md).
 | `arch/aarch64/` | Boot, MMU, exceptions, timers, and QEMU/Pi platform drivers |
 | `kernel/` | Architecture-neutral kernel policy and mechanisms |
 | `crates/bootinfo/` | Early boot handoff types |
-| `user/` | Freestanding programs, shared support library, and initramfs data |
+| `user/` | Static C programs, Picolibc runtime, and initramfs data |
 | `tools/xtask/` | Canonical build, QEMU, test, and release workflows |
 | `tests/qemu/` | QEMU system contracts and test-only fixtures |
 | `memory/` | Current state, durable invariants, and ADRs |
@@ -182,6 +182,8 @@ calendar-based milestones.
 genrt is distributed under the [MIT License](LICENSE).
 The userspace [TLSF allocator](user/c/third_party/tlsf/README.md) retains
 its [BSD-3-Clause license](user/initramfs/etc/TLSF-LICENSE).
+[Picolibc](user/c/third_party/README.md) retains its
+[upstream notices](user/initramfs/etc/PICOLIBC-LICENSE).
 
 ## Contributing
 

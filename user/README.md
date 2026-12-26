@@ -1,9 +1,8 @@
 # Freestanding userspace
 
 genrt userspace consists of statically linked freestanding AArch64 C programs.
-Programs share a small freestanding support library, not a full libc. There is
-no dynamic linker, TLS runtime, ELF interpreter, or hosted process startup
-environment.
+They use [Picolibc 1.8.12](c/common/README.md), genrt syscall adapters and
+TLSF. There is no dynamic linker, TLS or ELF interpreter.
 
 ## Product programs
 
@@ -215,23 +214,13 @@ for host, virtual-board, and user-performed Raspberry Pi checks.
 The common linker script creates ELF64 little-endian AArch64 `ET_EXEC` images
 with static `PT_LOAD` segments. [CRT0](c/aarch64/crt0.S) initializes a
 [64 KiB process heap](c/common/README.md#dynamic-allocation), reads the
-kernel-built stack, calls `main(argc, argv)`, and exits through the syscall
-ABI. Initialization failure exits with status 125 without calling `main`.
-Native `float`, `double` and NEON intrinsics are available in EL0. This does
-not add a hosted math library or floating-point `printf` conversions.
-
-The initial stack and syscall conventions are documented in
-[`user/c/aarch64/README.md`](c/aarch64/README.md). Raw syscall transport and
-numbers stay in `user/c/aarch64/include/syscall.h`. Public headers, including
-`sched.h`, `time.h`, `unistd.h`, and `sys/reboot.h`, live in `user/c/include/`
-and use the architecture adapter through the configured include paths.
-
-Common [string/memory, formatting, and parsing code](c/common/README.md) is
-statically linked into every production, example, and QEMU userspace ELF.
-Products and tests use the same implementations; protocol emitters remain
-test-only. See [ADR-0046](../memory/decisions/ADR-0046-shared-freestanding-userspace-library.md)
-for the library and architecture boundary. Existing build commands require no
-per-program library configuration.
+kernel-built stack, initializes `environ`, runs constructors and calls
+`main(argc, argv)`. Normal return runs exit handlers, destructors and stream
+flushing. Heap initialization failure exits with status 125 before main.
+Native FP/SIMD, floating-point formatting and 64-bit integer conversions
+are available. See the [startup ABI](c/aarch64/README.md),
+[runtime and buffering](c/common/README.md) and
+[ADR-0098](../memory/decisions/ADR-0098-picolibc.md).
 
 ## Initramfs
 
@@ -247,12 +236,12 @@ does not set the userspace PC.
 ## ABI boundaries
 
 - Syscall number in `x8`, arguments in `x0..x5`, return in `x0`.
-- Errors are negative errno values.
-- The architecture `syscall.h` exposes `dup` and `dup2`. All 32 slots, including
+- Raw errors are negative. Standard C/POSIX wrappers use libc errno conventions.
+- `<unistd.h>` exposes `dup` and `dup2`. All 32 slots, including
   0, 1, and 2, can be closed, reused, and replaced. Open/dup use the lowest free
   number; duplication shares the underlying VFS position or I/O endpoint.
 - Pathnames, argv/envp, I/O, and directory buffers are bounded.
-- Use `malloc`, `calloc`, `realloc` and `free` from [stdlib.h](c/include/stdlib.h).
+- Use `malloc`, `calloc`, `realloc` and `free` from `<stdlib.h>`.
   The allocator owns the [program break](c/aarch64/README.md#process-heap);
   applications may query it but must not move it.
 - `fork` eagerly copies process memory. `execve` captures a static AArch64 ELF
@@ -263,13 +252,13 @@ does not set the userspace PC.
   opens have independent positions. Exec preserves ordinary descriptors and mount-aware
   cwd. The production VFS root remains readonly.
 - Writable FAT32 mounts on QEMU and Pi support ordinary file I/O and
-  `fsync(fd)` through `syscall.h`. File requests are not capped at 1024 bytes;
+  `fsync(fd)` through `<unistd.h>`. File requests are not capped at 1024 bytes;
   short results still require the usual retry loop. See [storage](../docs/storage.md).
 - `<sys/mount.h>` exposes the Linux-shaped genrt subset: partition selectors,
   absolute existing targets, `vfat`/`fat32`, flags zero or `MS_RDONLY`, NULL data.
   It returns direct negative errno, not libc `errno`. Mount changes are global;
   no credentials/privilege enforcement or unmount is implemented.
-- `<sched.h>` exposes fixed CPU sets and immutable process-affinity queries.
+- `<genrt/affinity.h>` exposes fixed CPU sets and immutable process-affinity queries.
 - `<sys/reboot.h>` exposes Linux-compatible restart and power-off operations;
   the wrapper hides raw reboot magic values.
 - `<time.h>` and `<unistd.h>` expose monotonic clock observation, relative and
@@ -279,5 +268,5 @@ does not set the userspace PC.
   kernel pointer validation and EFAULT. Sleep still enters the kernel.
 - Shell line editing and command policy are userspace responsibilities.
 
-Do not add libc assumptions or raw flat-binary loading paths. Syscall changes
+Do not assume unimplemented OS services or raw flat-binary loading paths. Syscall changes
 require an ADR, synchronized kernel/header updates, and exact contract coverage.

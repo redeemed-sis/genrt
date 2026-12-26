@@ -74,7 +74,9 @@ remain uninstrumented and reject diagnostic kernel markers.
   directories and removals. Concurrent creators must produce just one winner.
   Two separate QEMU processes reuse the same
   two-partition image. Configuration is staged as initramfs `/etc/fstab` and
-  applied by the exact production initializer. It checks runtime mount errors,
+  applied by the exact production initializer. FAT32 checks cover Picolibc
+  FILE positioning, append, buffered errors, exit versus _exit, repeated
+  flushes, atexit and static constructors/destructors. It checks runtime mount errors,
   concurrent publication and retained cwd/FDs. The guest syncs redirected
   output and checks it after restart, including the ends of the printf file.
   The second boot uses a different fstab to check a readonly nested mount and
@@ -103,7 +105,7 @@ remain uninstrumented and reject diagnostic kernel markers.
   production-program invocations, and production `taskset` argument, failure,
   status propagation, child-reaping, monotonic time, relative/absolute sleep,
   production `/bin/sleep` (including a fractional duration lower bound and
-  malformed operands), shared support-library boundary checks, and exact
+  malformed operands), Picolibc formatting, compiler builtins, errno and parsing, and exact
   production `/bin/rtbench` execution plus positive-workload and invalid-CLI
   wait/exit contracts, including verbose output and duplicate verbosity rejection.
   The exact production initializer executes two failing mount requests in a

@@ -10,6 +10,8 @@ observation transport and its non-NULL pointer boundary only.
 Superseded in part by [ADR-0085](ADR-0085-fractional-sleep.md) for the
 whole-second CLI restriction only.
 
+Partially superseded by [ADR-0098](ADR-0098-picolibc.md) for the public clock constants and error reporting.
+
 ## Context
 
 genrt already schedules kernel sleeps and timeouts with the AArch64 generic

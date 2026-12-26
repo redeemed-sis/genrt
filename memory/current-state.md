@@ -341,13 +341,12 @@ accepted ADRs remain authoritative when details differ.
 
 ## Processes and userspace
 
-- All userspace ELF programs statically link the common freestanding support
-  library. Generic string/memory, integer formatting, short-option parsing,
-  and checked decimal conversion are shared by products and tests; the write
-  syscall adapter remains architecture-owned. There is no TLS, file stream
-  or dynamic linker.
-  The common ELF builder applies `-O0` to debug and `-O2` to release programs,
-  CRT0, and library members, with freestanding flags and EL0 FP/SIMD.
+- Production, examples and guest contracts share a static Picolibc 1.8.12
+  sysroot. Genrt provides startup, strict decimal parsing, TLSF and OS adapters.
+  Standard calls translate errno and constants; raw SVC remains unchanged.
+  Constructors see environ; exit runs handlers, destructors and stream flushing.
+  There is no TLS or dynamic linker. See [ADR-0098](decisions/ADR-0098-picolibc.md).
+  Clang uses -O0/-O2 for genrt debug/release code, MinSizeRel for Picolibc.
 - CRT0 initializes [TLSF](../user/c/common/README.md#dynamic-allocation)
   before main using a 64 KiB extension of the break, or exits with status
   125. `malloc`, `calloc`, `realloc` and `free` use process-owned pools with

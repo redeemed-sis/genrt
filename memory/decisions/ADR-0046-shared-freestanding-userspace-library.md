@@ -7,6 +7,8 @@ Accepted
 Superseded by [ADR-0088](ADR-0088-userspace-tlsf.md) for the exclusion
 of dynamic allocation only.
 
+Partially superseded by [ADR-0098](ADR-0098-picolibc.md) for the standard C library.
+
 ## Context
 
 Production utilities and QEMU userspace programs duplicate string comparisons,

@@ -81,19 +81,12 @@ poweroff. On real hardware reset returns to U-Boot, not directly to genrt.
 ## Physical Pi: CPU3 latency during a UART upload
 
 The [manual fixture](uart_transfer_load.c) uses the normal genrt userspace ABI.
-It is uploaded to DATA, not included in the FIT. After building the release
-initramfs, link it with the same startup object and support library:
+It is uploaded to DATA, not included in the FIT. Build it with the same
+static Picolibc runtime and release flags as the other guest programs:
 
 ```bash
-cargo xtask build-initramfs --profile release
-u=target/aarch64-unknown-none-softfloat/release/user
-clang --target=aarch64-none-elf -O2 -ffreestanding -fno-builtin \
-  -fno-stack-protector -fno-pic -march=armv8-a+simd -nostdlib \
-  -Iuser/c/aarch64/include -Iuser/c/include -Wall -Wextra -Werror \
-  -c tests/arch/uart_transfer_load.c -o target/uart-transfer-load.o
-ld.lld -T user/c/linker.ld --build-id=none -z max-page-size=0x1000 \
-  -z common-page-size=0x1000 -o target/uart-transfer-load.elf \
-  "$u/echo.crt0.o" target/uart-transfer-load.o "$u/support/libgenrt.a"
+cargo xtask build-uart-transfer-load
+# target/aarch64-unknown-none-softfloat/release/user/test_uart_transfer_load.elf
 ```
 
 Follow the [runtime transfer guide](../../docs/uart-transfer.md) to upload

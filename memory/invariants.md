@@ -373,9 +373,10 @@ Changes that invalidate one require architecture review and an ADR.
 
 ## Userspace and ABI
 
-- Shared freestanding userspace code stays separate from architecture syscall
-  adapters and from test protocol implementation. Static library linkage adds
-  no hosted runtime or TLS dependency.
+- Link the same static Picolibc sysroot into products, examples and guests,
+  without semihosting, TLS or a second allocator. Keep test protocol code
+  out of production. Only the raw syscall layer owns SVC and its register ABI.
+  Translate standard errors and constants in userspace, not in the kernel.
 - The userspace runtime owns the break and initializes TLSF before main.
   The kernel owns page mappings only. Fork preserves independent pools at
   identical virtual addresses; exec initializes fresh state. Do not treat

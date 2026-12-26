@@ -65,6 +65,14 @@ Product source paths are canonicalized and must stay below `user/c`. Production
 program identity, install path, contract role, and exact invocation coverage are
 manifest-driven.
 
+[Picolibc](../../user/c/third_party/README.md) builds offline with Clang,
+CMake, Ninja and patch under `target/picolibc/<key>/build`. The source digest
+is checked before reuse. The key covers the recipe, patch, compiler/build
+tool versions and workspace path. A file lock serializes setup and a digest
+checks the installed headers and libc.a. Clean an inconsistent cache before
+retrying. Both profiles use this MinSizeRel sysroot and AArch64 libgcc
+builtins, not a Linux libc. Only linked sections reach the static ELF.
+
 The support archive is built from production userspace sources, without test
 defines, marker includes, or generated invocation headers. Test programs receive
 their own marker at compilation, outside the archive. Release identity checks
@@ -88,10 +96,8 @@ inspects the final disassembly for FP/AdvSIMD register operands outside
 `arch_user_registers_save` and `arch_user_registers_restore` and requires
 both transfers to be present. The Rust kernel target remains soft-float.
 
-The host support test links portable library modules with `--wrap=write` to
-inject output behavior. Guest builds instead link the common public `write()`
-wrapper using architecture syscall transport and the sleep wrappers; test linker
-options never enter production ELF builds.
+The host support test checks flag, clock and errno conversions and decimal
+parsing. Guest tests exercise Picolibc with the real genrt syscall adapters.
 The same host check builds the shell-private input/parser tests without write
 interposition. `tests/user/shell.c` additionally executes the production command
 path with child syscalls substituted by `tests/user/shell_host_include` only in
@@ -102,8 +108,8 @@ Production shell history/completion is exercised separately by
 `check` also builds `tests/user/rtbench.c`, including the actual production
 utility under a renamed entry point. Only this host target receives
 `tests/user/rtbench_host_include`, which supplies controlled public clock
-observations and syscall-backed sleeps. Shared formatting and parsing
-remain real library implementations, with output injected via `--wrap=write`.
+observations and sleep mocks. Host printf and dprintf wrappers use vsnprintf
+and the same injected partial-write sink as direct writes.
 No test adapter path or production test conditional enters guest builds.
 
 `tests/user/time.c` substitutes only the architecture counter adapter to test
