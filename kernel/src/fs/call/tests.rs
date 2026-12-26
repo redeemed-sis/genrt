@@ -2,11 +2,12 @@
 
 use super::*;
 use crate::fs::{
-    backend::{Backend, IO_CAPACITY, Node, Request, Stat},
+    backend::{Backend, Child, FileOps, IO_CAPACITY, Node, Progress, Stat},
     fd::OpenDescription,
-    vfs::{Namespace, NodeLife},
+    inode::{Dentry, Inode},
+    vfs::Namespace,
 };
-use core::any::Any;
+use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 const ROOT: Node = Node {
@@ -22,9 +23,7 @@ const FILE: Node = Node {
 enum Fault {
     #[default]
     None,
-    StatReply,
     StatNode,
-    ReadReply,
     ReadCount,
     ReadNext,
     ReadError,
@@ -39,12 +38,11 @@ struct Counts {
     stats: usize,
     reads: usize,
     closes: usize,
-    staging: Option<(usize, usize, usize)>,
+    staging: Option<usize>,
 }
 
-use alloc::{boxed::Box, vec::Vec};
 struct Source {
-    image: NodeLife,
+    removed: AtomicBool,
     data: Vec<u8>,
     size: u64,
     short: usize,
@@ -52,101 +50,105 @@ struct Source {
     counts: Mutex<Counts>,
 }
 
+struct Reader(Arc<Inode<Source>>);
+
 impl Backend for Source {
-    fn root(&self) -> Node {
-        ROOT
+    type InodeData = ();
+    type Open = Reader;
+    fn root(&self) -> (Node, ()) {
+        (ROOT, ())
     }
-
-    fn execute(&self, target: Node, request: &mut Request) -> Result<Reply, Errno> {
-        match request.operation {
-            Operation::Lookup(ref name) if name.eq_ignore_ascii_case(b"image") => {
-                self.counts.lock().unwrap().lookups += 1;
-                Ok(Reply::Pinned(FILE, self.image.pin()?))
-            }
-            Operation::Remove {
-                node: FILE,
-                directory: false,
-            } => {
-                assert!(matches!(self.image.pin(), Err(errno::EBUSY)));
-                self.counts.lock().unwrap().removals += 1;
-                if matches!(self.fault, Fault::RemoveError) {
-                    Err(errno::EIO)
-                } else {
-                    Ok(Reply::Done)
-                }
-            }
-            Operation::Open(flags) => {
-                assert!(
-                    flags.read && !flags.write && !flags.create && !flags.truncate && !flags.append
-                );
-                assert!(request.open.is_none(), "open replayed");
-                request.open = Some(Box::new(()));
-                self.counts.lock().unwrap().opens += 1;
-                Ok(Reply::Done)
-            }
-            Operation::Stat => {
-                self.counts.lock().unwrap().stats += 1;
-                match self.fault {
-                    Fault::StatReply => Ok(Reply::Done),
-                    Fault::StatNode => Ok(Reply::Stat(Stat::generated(ROOT, self.size))),
-                    _ => Ok(Reply::Stat(Stat::generated(target, self.size))),
-                }
-            }
-            Operation::Read { offset, limit } => {
-                let identity = (
-                    request as *const Request as usize,
-                    request.buffer.as_ptr() as usize,
-                    request.buffer.capacity(),
-                );
-                let mut counts = self.counts.lock().unwrap();
-                if let Some(staging) = counts.staging {
-                    assert_eq!(identity, staging);
-                }
-                counts.staging = Some(identity);
-                counts.reads += 1;
-                assert_eq!(identity.2, IO_CAPACITY);
-                assert!(limit <= IO_CAPACITY);
-                let start = offset as usize;
-                let count = self
-                    .data
-                    .len()
-                    .saturating_sub(start)
-                    .min(limit)
-                    .min(self.short);
-                if count != 0 {
-                    request.buffer[..count].copy_from_slice(&self.data[start..start + count]);
-                }
-                match self.fault {
-                    Fault::ReadReply => Ok(Reply::Done),
-                    Fault::ReadCount => Ok(Reply::Io {
-                        count: limit + 1,
-                        next: offset + limit as u64 + 1,
-                    }),
-                    Fault::ReadNext => Ok(Reply::Io {
-                        count,
-                        next: offset,
-                    }),
-                    Fault::ReadError if offset != 0 => Err(errno::ENOTSUP),
-                    _ => Ok(Reply::Io {
-                        count,
-                        next: offset + count as u64,
-                    }),
-                }
-            }
-
-            _ => Err(errno::ENOENT),
+    fn readonly(&self) -> bool {
+        false
+    }
+    fn lookup(&self, _: &Inode<Self>, name: &[u8]) -> Result<Child<()>, Errno> {
+        if self.removed.load(Ordering::Acquire) || !name.eq_ignore_ascii_case(b"image") {
+            return Err(errno::ENOENT);
         }
+        self.counts.lock().unwrap().lookups += 1;
+        Ok(Child {
+            node: FILE,
+            data: (),
+            name: b"image".to_vec(),
+        })
     }
-
-    fn close(&self, _: Node, state: Option<Box<dyn Any + Send>>) {
-        assert!(state.is_some());
-        self.counts.lock().unwrap().closes += 1;
+    fn remove(
+        &self,
+        _: &Inode<Self>,
+        _: &Dentry,
+        _: &[u8],
+        target: &Inode<Self>,
+    ) -> Result<(), Errno> {
+        assert_eq!(target.node, FILE);
+        self.counts.lock().unwrap().removals += 1;
+        if matches!(self.fault, Fault::RemoveError) {
+            return Err(errno::EIO);
+        }
+        self.removed.store(true, Ordering::Release);
+        Ok(())
+    }
+    fn open(&self, inode: Arc<Inode<Self>>, _: &Dentry, flags: OpenFlags) -> Result<Reader, Errno> {
+        assert!(flags.read && !flags.write && !flags.create && !flags.truncate && !flags.append);
+        self.counts.lock().unwrap().opens += 1;
+        Ok(Reader(inode))
+    }
+    fn stat(&self, inode: &Inode<Self>) -> Result<Stat, Errno> {
+        self.counts.lock().unwrap().stats += 1;
+        Ok(Stat::generated(
+            if matches!(self.fault, Fault::StatNode) {
+                ROOT
+            } else {
+                inode.node
+            },
+            self.size,
+        ))
+    }
+}
+impl Drop for Reader {
+    fn drop(&mut self) {
+        self.0.backend().counts.lock().unwrap().closes += 1;
+    }
+}
+impl FileOps for Reader {
+    fn read(&mut self, offset: u64, out: &mut [u8]) -> Result<Progress, Errno> {
+        let source = self.0.backend();
+        let limit = out.len();
+        let identity = out.as_ptr() as usize;
+        let mut counts = source.counts.lock().unwrap();
+        assert_eq!(*counts.staging.get_or_insert(identity), identity);
+        counts.reads += 1;
+        assert!(limit <= IO_CAPACITY);
+        let start = offset as usize;
+        let count = source
+            .data
+            .len()
+            .saturating_sub(start)
+            .min(limit)
+            .min(source.short);
+        if count != 0 {
+            out[..count].copy_from_slice(&source.data[start..start + count]);
+        }
+        match source.fault {
+            Fault::ReadCount => Ok(Progress {
+                count: limit + 1,
+                next: offset + limit as u64 + 1,
+            }),
+            Fault::ReadNext => Ok(Progress {
+                count,
+                next: offset,
+            }),
+            Fault::ReadError if offset != 0 => Err(errno::ENOTSUP),
+            _ => Ok(Progress {
+                count,
+                next: offset + count as u64,
+            }),
+        }
     }
 }
 
 fn fixture(length: usize, short: usize, fault: Fault) -> (Namespace, Arc<Source>) {
     let source = Arc::new(Source {
-        image: NodeLife::new(),
+        removed: AtomicBool::new(false),
         data: (0..length).map(|n| n as u8).collect(),
         size: length as u64,
         short,
@@ -233,9 +235,7 @@ fn exec_private_open_ignores_fd_capacity() {
 #[test]
 fn capture_rejects_early_eof_malformed_replies_overflow_and_allocation_failure() {
     for fault in [
-        Fault::StatReply,
         Fault::StatNode,
-        Fault::ReadReply,
         Fault::ReadCount,
         Fault::ReadNext,
         Fault::ReadError,

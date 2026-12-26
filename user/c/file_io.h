@@ -18,16 +18,3 @@ static inline int copy_to_stdout(int fd, char *buffer) {
         }
     }
 }
-
-/* Consume one aligned, NUL-terminated record in a getdents64 batch. */
-static inline const struct genrt_dirent64 *next_dirent(const char *buffer,
-                                                       size_t count, size_t *offset) {
-    const size_t header = offsetof(struct genrt_dirent64, d_name);
-    if (count - *offset <= header) return NULL;
-    const struct genrt_dirent64 *entry = (const struct genrt_dirent64 *)(buffer + *offset);
-    size_t size = entry->d_reclen;
-    if (size <= header || size % 8 != 0 || size > count - *offset
-        || strnlen(entry->d_name, size - header) == size - header) return NULL;
-    *offset += size;
-    return entry;
-}

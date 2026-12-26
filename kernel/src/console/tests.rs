@@ -3,7 +3,10 @@ use super::*;
 use crate::fs::io::Descriptor;
 use crate::{
     console::try_write_fmt,
-    fs::{fd::FdTable, io::IoTransaction},
+    fs::{
+        fd::FdTable,
+        io::{IoTransaction, Transfer},
+    },
     test_arch_stubs::COUNTER_NOW,
 };
 use std::{cell::RefCell, vec::Vec};
@@ -74,34 +77,16 @@ pub(super) fn tx_idle() -> i32 {
 }
 
 fn read(fd: &Descriptor, out: &mut [u8]) -> Result<usize, Errno> {
-    let mut tx = IoTransaction::new(
-        fd,
-        Operation::Read {
-            offset: 0,
-            limit: out.len(),
-        },
-        out.len(),
-    )?;
-    let Reply::Io { count, .. } = tx.execute()? else {
-        panic!()
-    };
+    let mut tx = IoTransaction::new(fd, Transfer::Read, out.len())?;
+    let count = tx.execute()?.count;
     out[..count].copy_from_slice(&tx.buffer()[..count]);
     Ok(count)
 }
 
 fn write(fd: &Descriptor, bytes: &[u8]) -> Result<usize, Errno> {
-    let mut tx = IoTransaction::new(
-        fd,
-        Operation::Write {
-            offset: 0,
-            append: false,
-        },
-        bytes.len(),
-    )?;
+    let mut tx = IoTransaction::new(fd, Transfer::Write, bytes.len())?;
     tx.buffer_mut().copy_from_slice(bytes);
-    let Reply::Io { count, .. } = tx.execute()? else {
-        panic!()
-    };
+    let count = tx.execute()?.count;
     Ok(count)
 }
 
@@ -193,7 +178,7 @@ fn raw_descriptor_exclusivity_retry_tx_drain_and_lifecycle() {
     TX.with_borrow_mut(|tx| tx.room = 2);
     on_uart_irq();
     TX.with_borrow(|tx| assert_eq!(tx.bytes, bytes));
-    drop(fds.detach_image_private());
+    drop(fds.detach_for_exec());
     assert!(fds.is_empty());
     assert!(matches!(open_raw(), Err(errno::EBUSY)));
     drop(fd);

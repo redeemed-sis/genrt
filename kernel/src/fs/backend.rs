@@ -1,17 +1,16 @@
 //! Pinned targets and synchronous, potentially blocking backend operations.
 
-use super::vfs::NodePin;
+use super::inode::{Dentry, Inode};
 use crate::errno::{self, Errno};
-use alloc::{boxed::Box, vec::Vec};
-use core::any::Any;
+use alloc::{sync::Arc, vec::Vec};
 
-/// Maximum component size in bytes, keeping every dirent within bounded usercopy.
+/// Maximum component size in bytes, excluding the directory record terminator.
 pub(crate) const NAME_MAX: usize = 255;
 
 /// Minimum reusable staging capacity, allocated once on successful open.
 pub(crate) const IO_CAPACITY: usize = 4096;
 
-/// Backend-owned stable node identity; meaningful only within its instance.
+/// Plain inode number and type for metadata and enumeration, not a live reference.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Node {
     /// Instance-local identity; never reused for a different object.
@@ -108,14 +107,6 @@ impl Stat {
     }
 }
 
-/// Owned immediate-child directory metadata.
-pub(crate) struct DirEntry {
-    /// Nonempty child component, at most NAME_MAX bytes, without slash or NUL.
-    pub(crate) name: Vec<u8>,
-    /// Instance-local node identity.
-    pub(crate) node: Node,
-}
-
 /// Validated access and creation policy, independent of syscall encoding.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct OpenFlags {
@@ -135,45 +126,6 @@ pub(crate) struct OpenFlags {
     pub(crate) directory: bool,
 }
 
-/// One backend operation. Inputs remain stable while the caller sleeps.
-pub(crate) enum Operation {
-    Lookup(Vec<u8>),
-    Create(Vec<u8>),
-    /// Atomically create and pin a new child, or return EEXIST without opening
-    /// or modifying the existing object. Includes backend aliases.
-    CreateExclusive(Vec<u8>),
-    Mkdir(Vec<u8>),
-    /// Delete the inspected child, not whatever might later occupy its name.
-    /// VFS owns exclusive admission for the whole call, including waits.
-    /// On abandonment no deferred mutation may run after request destruction.
-    Remove {
-        node: Node,
-        directory: bool,
-    },
-    Open(OpenFlags),
-    Read {
-        offset: u64,
-        limit: usize,
-    },
-    Write {
-        offset: u64,
-        append: bool,
-    },
-    Readdir {
-        offset: u64,
-    },
-    Truncate {
-        size: u64,
-    },
-    Seek {
-        current: u64,
-        displacement: i64,
-        whence: u8,
-    },
-    Sync,
-    Stat,
-}
-
 /// Compute a signed-ABI seek result without overflow or side effects.
 /// # Arguments
 /// * `current` - Leased open-description position.
@@ -189,7 +141,7 @@ pub(super) fn seek_position(
     size: u64,
     displacement: i64,
     whence: u8,
-) -> Result<Reply, Errno> {
+) -> Result<u64, Errno> {
     let base = match whence {
         0 => 0,
         1 => current,
@@ -201,90 +153,99 @@ pub(super) fn seek_position(
         return Err(errno::EINVAL);
     }
     let next = i64::try_from(next).map_err(|_| errno::EOVERFLOW)?;
-    Ok(Reply::Position(next as u64))
+    Ok(next as u64)
 }
 
-/// Backend completion, separate from its private open state.
-#[allow(dead_code)] // Metadata completion is consumed by kernel callers/tests.
-pub(crate) enum Reply {
-    /// Permanent node (e.g. immutable ramfs). VFS never submits its removal.
-    Node(Node),
-    /// Deletable node: lookup acquires this pin before releasing backend ownership.
-    Pinned(Node, NodePin),
-    Done,
-    /// Byte count and actual next position, including atomic append selection.
-    Io {
-        count: usize,
-        next: u64,
-    },
-    Entry(Option<DirEntry>),
-    Position(u64),
-    Stat(Stat),
+/// Confirmed byte count and the position to commit after successful copyout.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Progress {
+    /// Confirmed bytes.
+    pub(crate) count: usize,
+    /// Next file position or continuation cookie.
+    pub(crate) next: u64,
 }
 
-/// One operation with exclusive access to its reusable staging.
-/// The caller's pinned location selects the backend and target node separately.
-pub(crate) struct Request {
-    /// Immutable request inputs.
-    pub(crate) operation: Operation,
-    /// Owned bounded I/O staging; read fills it, write consumes its bytes.
-    pub(crate) buffer: Vec<u8>,
-    /// Backend-specific per-open state, exclusively leased from the OFD.
-    pub(crate) open: Option<Box<dyn Any + Send>>,
+/// A candidate binding. Only the VFS can publish it or retain the private data.
+pub(super) struct Child<D> {
+    pub(super) node: Node,
+    pub(super) name: Vec<u8>,
+    pub(super) data: D,
 }
 
-impl Request {
-    /// Construct an unsubmitted request; may subsequently allocate in task work.
-    /// # Arguments
-    /// * `operation` - Operation with owned inputs.
-    /// # Returns
-    /// Empty staging/private state; no allocation or IRQ changes.
-    pub(crate) fn new(operation: Operation) -> Self {
-        Self {
-            operation,
-            buffer: Vec::new(),
-            open: None,
+/// Namespace methods run under one filesystem's sleepable publication lease.
+/// Metadata and open need only the pinned inode. No callback receives a user
+/// pointer, scheduler token or spinlock. On error, partial opens clean up by RAII.
+pub(super) trait Backend: Send + Sync + Sized + 'static {
+    type InodeData: Send + Sync;
+    type Open: FileOps;
+
+    fn root(&self) -> (Node, Self::InodeData);
+    fn lookup(&self, parent: &Inode<Self>, name: &[u8]) -> Result<Child<Self::InodeData>, Errno>;
+    // An existing name can block exclusive create even when this VFS cannot
+    // represent its canonical spelling. Such backends override this query.
+    fn exists(&self, parent: &Inode<Self>, name: &[u8]) -> Result<bool, Errno> {
+        match self.lookup(parent, name) {
+            Ok(_) => Ok(true),
+            Err(errno::ENOENT) => Ok(false),
+            Err(error) => Err(error),
         }
     }
-}
 
-/// Filesystem instance. Runtime operations may sleep on the caller's stack;
-/// no process, scheduler or descriptor lock spans a callback. Bootstrap only
-/// uses operations known to complete without sleeping.
-pub(crate) trait Backend: Send + Sync {
-    /// Check advisory traversal permission. Synthetic directories are searchable.
-    /// # Arguments
-    /// * `directory` - Pinned directory within this instance.
-    /// # Returns
-    /// Success when searchable; the default does no I/O or allocation.
-    /// # Errors
-    /// EACCES for missing search permission or a backend lookup error.
-    fn check_search(&self, directory: Node) -> Result<(), Errno> {
-        let _ = directory;
+    /// Create a new, empty regular file. Only called for an absent name.
+    fn create(
+        &self,
+        _parent: &Inode<Self>,
+        _dir: &Dentry,
+        _name: &[u8],
+    ) -> Result<Child<Self::InodeData>, Errno> {
+        Err(errno::EROFS)
+    }
+    fn mkdir(&self, _parent: &Inode<Self>, _dir: &Dentry, _name: &[u8]) -> Result<(), Errno> {
+        Err(errno::EROFS)
+    }
+    fn readonly(&self) -> bool {
+        true
+    }
+    fn remove(
+        &self,
+        _parent: &Inode<Self>,
+        _dir: &Dentry,
+        _name: &[u8],
+        _target: &Inode<Self>,
+    ) -> Result<(), Errno> {
+        Err(errno::EROFS)
+    }
+    fn check_search(&self, _directory: &Inode<Self>) -> Result<(), Errno> {
         Ok(())
     }
+    fn stat(&self, inode: &Inode<Self>) -> Result<Stat, Errno>;
+    fn open(
+        &self,
+        inode: Arc<Inode<Self>>,
+        binding: &Dentry,
+        flags: OpenFlags,
+    ) -> Result<Self::Open, Errno>;
+}
 
-    /// Return the immutable instance root.
-    /// # Returns
-    /// A pinned directory node, without allocation or blocking.
-    fn root(&self) -> Node;
-
-    /// Execute once in task context. Prepare reusable I/O resources on open.
-    /// # Arguments
-    /// * `target` - Pinned node, or parent for component operations.
-    /// * `request` - Exclusive inputs, staging and private open state.
-    /// # Returns
-    /// Completed operation. Small reads and writes reuse existing storage.
-    /// # Errors
-    /// Propagates operation, storage and device errors.
-    fn execute(&self, target: Node, request: &mut Request) -> Result<Reply, Errno>;
-
-    /// Release final open state; must neither block nor allocate unbounded work.
-    /// Durable flushing belongs to explicit `Sync`, not destructor context.
-    /// # Arguments
-    /// * `node` - Pinned node previously opened by this instance.
-    /// * `state` - Exclusive final private open state, or none on partial open.
-    /// # Returns
-    /// Nothing; runs with IRQs enabled, outside all shared owner locks.
-    fn close(&self, node: Node, state: Option<Box<dyn Any + Send>>);
+/// Typed per-open object, erased only after construction. Drop releases local
+/// resources without I/O. Each method borrows the OFD's exclusive staging.
+pub(super) trait FileOps: Send + 'static {
+    fn read(&mut self, _offset: u64, _out: &mut [u8]) -> Result<Progress, Errno> {
+        Err(errno::ENOTSUP)
+    }
+    fn write(&mut self, _offset: u64, _append: bool, _bytes: &[u8]) -> Result<Progress, Errno> {
+        Err(errno::EROFS)
+    }
+    fn readdir(&mut self, _offset: u64, _out: &mut [u8]) -> Result<Progress, Errno> {
+        Err(errno::ENOTDIR)
+    }
+    fn truncate(&mut self, _size: u64) -> Result<(), Errno> {
+        Err(errno::EROFS)
+    }
+    fn seek(&mut self, _current: u64, _displacement: i64, _whence: u8) -> Result<u64, Errno> {
+        Err(errno::ESPIPE)
+    }
+    fn sync(&mut self) -> Result<(), Errno> {
+        Ok(())
+    }
 }

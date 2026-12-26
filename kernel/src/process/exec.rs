@@ -74,9 +74,9 @@ pub(crate) fn execve_current(
     let pid = current_process_id().ok_or(errno::EINVAL)?;
     let owner_cpu = process_owner_cpu(pid).ok_or(errno::EINVAL)?;
     let staged = stage_exec_image(image, &args, owner_cpu)?;
-    let (old, old_stack, private_fds) = commit_exec_image(pid, staged, context);
-    private_fds.abandon_private();
-    drop(private_fds);
+    let (old, old_stack, detached_fds) = commit_exec_image(pid, staged, context);
+    detached_fds.abandon_private();
+    drop(detached_fds);
     drop(old_stack);
     cleanup_process_image_resources(pid, old);
     Ok(())
@@ -142,7 +142,7 @@ fn commit_exec_image(
     };
     slot.process.state = super::state::ProcessState::Running;
     slot.process.exit_status = None;
-    let private_fds = slot.process.resources.files.fds.detach_image_private();
+    let detached_fds = slot.process.resources.files.fds.detach_for_exec();
     context.replace_user_context_after_exec(entry, initial_sp);
-    (old, old_stack, private_fds)
+    (old, old_stack, detached_fds)
 }

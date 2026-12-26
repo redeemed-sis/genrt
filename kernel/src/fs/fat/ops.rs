@@ -1,4 +1,5 @@
-//! Task-context operations on persistent, volume-owned canonical handles.
+//! Typed FAT inode and open-file methods. The volume lease serializes library
+//! calls; the VFS namespace lease is never needed for payload I/O.
 
 use super::*;
 use crate::block::{BlockError, MAX_TRANSFER_SECTORS, SECTOR_SIZE};
@@ -6,142 +7,367 @@ use core::ops::Range;
 
 type Mounted = resident_fat::FileSystem<io::Disk>;
 
-/// Complete an operation under exclusive logical volume ownership, unlocked.
-/// # Arguments
-/// * `fs` - Persistent filesystem; only its default epoch clock is permitted.
-/// * `nodes` - Stable registry owning one authoritative file per opened node.
-/// * `target` - Instance-local identity from the caller's pinned location.
-/// * `request` - Reusable OFD staging and operation; positions remain VFS-owned.
-/// # Returns
-/// Completion, EOF or confirmed partial write progress. FAT may allocate small
-/// metadata/run vectors in IRQ-enabled task context, never under shared locks.
-/// # Errors
-/// Mapped media, name, allocation, capacity and device timeout errors.
-/// Deletion rejects stale or non-child IDs with `ENOENT` and nonempty
-/// directories with `ENOTEMPTY`. The VFS owns deletion admission.
-/// Failed library calls may have changed bytes; no failed call is replayed.
-pub(super) fn execute(
-    fs: &mut Mounted,
-    nodes: &mut Registry,
-    target: Node,
-    request: &mut Request,
-) -> Result<Reply, Errno> {
-    let readonly = fs.device().is_read_only();
-    if readonly
-        && matches!(
-            request.operation,
-            Operation::Create(_) | Operation::Mkdir(_) | Operation::Remove { .. }
-        )
-    {
-        return Err(errno::EROFS);
-    }
-    if let Operation::Remove { node, directory } = &request.operation {
-        return remove(fs, nodes, target, *node, *directory);
-    }
-
-    let index = nodes.index_of(target.id).ok_or(errno::ENOENT)?;
-    let entry = nodes.entries[index].as_mut().unwrap();
-    if entry.kind() != target.kind {
-        return Err(errno::EINVAL);
-    }
-    match &request.operation {
-        Operation::Stat => metadata(fs, entry, readonly).map(Reply::Stat),
-        Operation::Lookup(component)
-        | Operation::Create(component)
-        | Operation::CreateExclusive(component)
-        | Operation::Mkdir(component) => {
-            let Handle::Directory {
-                cluster,
-                path: parent_path,
-            } = &entry.handle
-            else {
-                return Err(errno::ENOTDIR);
-            };
-            let cluster = *cluster;
-            let component = core::str::from_utf8(component).map_err(|_| errno::EINVAL)?;
-            // Validate before giving a component to the library's path API.
-            let path = child_path(parent_path, component)?;
-            if matches!(request.operation, Operation::Mkdir(_)) {
-                fs.create_dir(&path).map_err(fat_errno)?;
-                return Ok(Reply::Done);
-            }
-            if let Some(found) = fs.read_dir(cluster).map_err(fat_errno)?.get(component) {
-                if matches!(request.operation, Operation::CreateExclusive(_)) {
-                    return Err(errno::EEXIST);
-                }
-                let key = entry_key(cluster, found)?;
-                let canonical = child_path(parent_path, found.name())?;
-                let entry = register_found(nodes, key, canonical, found)?;
-                // This mount cannot become writable, so these IDs never retire.
-                return if readonly {
-                    Ok(Reply::Node(entry.node()))
-                } else {
-                    entry.pinned()
-                };
-            }
-            if matches!(request.operation, Operation::Lookup(_)) {
-                return Err(errno::ENOENT);
-            }
-            if readonly {
-                return Err(errno::EROFS);
-            }
-            // The alias-aware check and creation share this volume lease.
-            let slot = nodes.reserve()?;
-            let file = fs.create(&path).map_err(fat_errno)?;
-            let key = EntryKey {
-                parent: cluster,
-                short: *file.short_name().as_bytes(),
-            };
-            nodes.insert(slot, key, Handle::File(file)).pinned()
+impl FatData {
+    fn directory(&self) -> Result<Directory, Errno> {
+        match self.handle {
+            Handle::Directory(dir) => Ok(dir),
+            Handle::File(_) => Err(errno::ENOTDIR),
         }
-        Operation::Sync => {
-            // Readonly mounts never publish FAT/FSInfo or dirty-state metadata.
-            if readonly {
-                return Ok(Reply::Done);
-            }
-            fs.sync().map_err(fat_errno)?;
-            fs.device_mut().sync().map_err(block_errno)?;
-            Ok(Reply::Done)
-        }
-        Operation::Readdir { offset } => {
-            let Handle::Directory { cluster, path } = &entry.handle else {
-                return Err(errno::ENOTDIR);
-            };
-            let offset = usize::try_from(*offset).map_err(|_| errno::EOVERFLOW)?;
-            let found = fs
-                .read_dir(*cluster)
-                .map_err(fat_errno)?
-                .iter()
-                .filter(|entry| !matches!(entry.name(), "." | ".."))
-                .nth(offset);
-            let Some(found) = found else {
-                return Ok(Reply::Entry(None));
-            };
-            let name = found.name().as_bytes().to_vec();
-            let key = entry_key(*cluster, found)?;
-            let path = child_path(path, found.name())?;
-            let node = register_found(nodes, key, path, found)?.node();
-            Ok(Reply::Entry(Some(DirEntry { name, node })))
-        }
-        _ => file_io(fs, &mut entry.handle, request, readonly),
     }
 }
 
-// The volume lease pins the directory slot and the authoritative mutable
-// handle. Read timestamps by stable short key, never by resolving a pathname.
-fn metadata(fs: &mut Mounted, entry: &Entry, readonly: bool) -> Result<Stat, Errno> {
-    let directory = entry.kind() == Kind::Directory;
+fn identity(ids: &Identities, parent: u32, entry: &resident_fat::DirEntry) -> Result<Node, Errno> {
+    if entry.long_name().is_none() && !entry.short_name().as_bytes().is_ascii() {
+        return Err(errno::ENOTSUP);
+    }
+    let kind = if entry.is_directory() {
+        Kind::Directory
+    } else {
+        Kind::File
+    };
+    Ok(Node {
+        id: ids.id(parent, entry),
+        kind,
+    })
+}
+
+fn child(
+    ids: &Identities,
+    dir: Directory,
+    entry: &resident_fat::DirEntry,
+) -> Result<Child<FatData>, Errno> {
+    let node = identity(ids, dir.cluster, entry)?;
+    let length = dir.child_length(entry.name())?;
+    let handle = if entry.is_directory() {
+        Handle::Directory(Directory {
+            cluster: entry.first_cluster(),
+            depth: dir.depth + 1,
+            length,
+        })
+    } else {
+        Handle::File(SpinLock::new(None))
+    };
+    Ok(Child {
+        node,
+        name: entry.name().as_bytes().to_vec(),
+        data: FatData {
+            entry: Entry::Slot {
+                parent: dir.cluster,
+                index: entry.index(),
+            },
+            handle,
+        },
+    })
+}
+
+impl Backend for Fat {
+    type InodeData = FatData;
+    type Open = Arc<Inode<Self>>;
+
+    fn root(&self) -> (Node, FatData) {
+        (
+            ROOT,
+            FatData {
+                entry: Entry::Root,
+                handle: Handle::Directory(Directory {
+                    cluster: self.root,
+                    length: 0,
+                    depth: 0,
+                }),
+            },
+        )
+    }
+
+    fn readonly(&self) -> bool {
+        self.readonly
+    }
+
+    fn exists(&self, parent: &Inode<Self>, name: &[u8]) -> Result<bool, Errno> {
+        let dir = parent.data.directory()?;
+        let name = component(name)?;
+        dir.child_length(name)?;
+        self.checked(|vol| {
+            Ok(vol
+                .filesystem
+                .read_dir(dir.cluster)
+                .map_err(fat_errno)?
+                .get(name)
+                .is_some())
+        })
+    }
+
+    fn lookup(&self, parent: &Inode<Self>, name: &[u8]) -> Result<Child<FatData>, Errno> {
+        let dir = parent.data.directory()?;
+        let name = component(name)?;
+        dir.child_length(name)?;
+        self.checked(|vol| {
+            let entries = vol.filesystem.read_dir(dir.cluster).map_err(fat_errno)?;
+            let found = entries.get(name).ok_or(errno::ENOENT)?;
+            // resident-fat opens by path. Never publish an alias whose stored
+            // spelling would reopen a different slot (including ancestors).
+            if entries.get(found.name()).map(|e| e.index()) != Some(found.index()) {
+                return Err(errno::ENOTSUP);
+            }
+            child(&vol.identities, dir, found)
+        })
+    }
+
+    fn create(
+        &self,
+        parent: &Inode<Self>,
+        binding: &Dentry,
+        name: &[u8],
+    ) -> Result<Child<FatData>, Errno> {
+        if self.readonly {
+            return Err(errno::EROFS);
+        }
+        let dir = parent.data.directory()?;
+        let path = dir.child_path(binding, name)?;
+        // With the default ASCII codepage, only pure 8.3 names can change
+        // spelling on storage. LFN entries preserve the original UTF-8.
+        let name = match resident_fat::ShortName::from_8_3(component(name)?) {
+            Some(short) => short.to_display_string().into_bytes(),
+            None => name.to_vec(),
+        };
+        let parent = dir.cluster;
+        self.checked(|vol| {
+            let (id, file) = vol.identities.create(|| {
+                let file = vol.filesystem.create(&path).map_err(fat_errno)?;
+                let key = CreatedKey::File {
+                    parent,
+                    short: *file.short_name().as_bytes(),
+                };
+                Ok((key, file))
+            })?;
+            Ok(Child {
+                node: Node {
+                    id,
+                    kind: Kind::File,
+                },
+                name,
+                data: FatData {
+                    entry: Entry::Created {
+                        parent,
+                        short: *file.short_name(),
+                    },
+                    handle: Handle::File(SpinLock::new(Some(file))),
+                },
+            })
+        })
+    }
+
+    fn mkdir(&self, parent: &Inode<Self>, binding: &Dentry, name: &[u8]) -> Result<(), Errno> {
+        if self.readonly {
+            return Err(errno::EROFS);
+        }
+        let dir = parent.data.directory()?;
+        let path = dir.child_path(binding, name)?;
+        self.checked(|vol| {
+            vol.identities.create(|| {
+                let cluster = vol.filesystem.create_dir(&path).map_err(fat_errno)?;
+                Ok((
+                    CreatedKey::Directory {
+                        parent: dir.cluster,
+                        cluster,
+                    },
+                    (),
+                ))
+            })?;
+            Ok(())
+        })
+    }
+
+    fn remove(
+        &self,
+        parent: &Inode<Self>,
+        binding: &Dentry,
+        name: &[u8],
+        target: &Inode<Self>,
+    ) -> Result<(), Errno> {
+        let dir = parent.data.directory()?;
+        let path = dir.child_path(binding, name)?;
+        self.checked(|vol| {
+            let fs = &mut vol.filesystem;
+            let found = fs
+                .read_dir(dir.cluster)
+                .map_err(fat_errno)?
+                .get(component(name)?)
+                .ok_or(errno::ENOENT)?;
+            if identity(&vol.identities, dir.cluster, found)? != target.node {
+                return Err(errno::ENOENT);
+            }
+            let directory = found.is_directory();
+            if directory && found.first_cluster() == self.root {
+                return Err(errno::EIO);
+            }
+            let key = CreatedKey::of(dir.cluster, found);
+            let result = if directory {
+                fs.remove_dir(&path)
+            } else {
+                fs.remove(&path)
+            };
+            result.map_err(|error| match error {
+                resident_fat::Error::DirectoryFull => errno::EIO,
+                error => fat_errno(error),
+            })?;
+            vol.identities.remove(key);
+            Ok(())
+        })
+    }
+
+    fn stat(&self, inode: &Inode<Self>) -> Result<Stat, Errno> {
+        self.checked(|vol| metadata(&mut vol.filesystem, inode, self.readonly))
+    }
+
+    fn open(
+        &self,
+        inode: Arc<Inode<Self>>,
+        binding: &Dentry,
+        flags: OpenFlags,
+    ) -> Result<Self::Open, Errno> {
+        if self.readonly && flags.write {
+            return Err(errno::EROFS);
+        }
+        self.checked(|vol| {
+            if let Handle::File(slot) = &inode.data.handle {
+                if slot.lock().is_some() {
+                    return Ok(());
+                }
+                let path = binding.local_path()?;
+                let file = vol.filesystem.open(component(&path)?).map_err(fat_errno)?;
+                *slot.lock() = Some(file);
+            }
+            Ok(())
+        })?;
+        Ok(inode)
+    }
+}
+
+impl Inode<Fat> {
+    fn with_file<R>(
+        &self,
+        work: impl FnOnce(&mut Mounted, &mut resident_fat::File) -> Result<R, Errno>,
+    ) -> Result<R, Errno> {
+        let Handle::File(slot) = &self.data.handle else {
+            return Err(errno::EISDIR);
+        };
+        self.backend().checked(|vol| {
+            let mut file = slot.lock().take().ok_or(errno::EIO)?;
+            let result = work(&mut vol.filesystem, &mut file);
+            *slot.lock() = Some(file);
+            result
+        })
+    }
+}
+
+impl FileOps for Arc<Inode<Fat>> {
+    fn read(&mut self, offset: u64, out: &mut [u8]) -> Result<Progress, Errno> {
+        self.with_file(|fs, file| {
+            offset
+                .checked_add(out.len() as u64)
+                .ok_or(errno::EOVERFLOW)?;
+            let count = out
+                .len()
+                .min(u64::from(file.len()).saturating_sub(offset) as usize);
+            transfer(fs, offset, count, |fs, at, range| {
+                fs.read_at(file, at, &mut out[range])
+            })
+        })
+    }
+
+    fn write(&mut self, offset: u64, append: bool, bytes: &[u8]) -> Result<Progress, Errno> {
+        if self.backend().readonly {
+            return Err(errno::EROFS);
+        }
+        self.with_file(|fs, file| {
+            let size = u64::from(file.len());
+            let offset = if append { size } else { offset };
+            let end = offset
+                .checked_add(bytes.len() as u64)
+                .filter(|&end| end <= u64::from(u32::MAX))
+                .ok_or(errno::EOVERFLOW)?;
+            // FAT has no sparse extents: write_at zero-fills every byte of a
+            // gap synchronously. Bound the work hidden behind a small write.
+            if !bytes.is_empty()
+                && offset.saturating_sub(size) > crate::fs::backend::IO_CAPACITY as u64
+            {
+                return Err(errno::ENOTSUP);
+            }
+            let count = writable_prefix(fs, file, offset, end)?;
+            transfer(fs, offset, count, |fs, at, range| {
+                let bytes = &bytes[range];
+                fs.write_at(file, at, bytes)?;
+                Ok(bytes.len())
+            })
+        })
+    }
+
+    fn seek(&mut self, current: u64, displacement: i64, whence: u8) -> Result<u64, Errno> {
+        self.with_file(|_, file| {
+            seek_position(current, u64::from(file.len()), displacement, whence)
+        })
+    }
+
+    fn truncate(&mut self, size: u64) -> Result<(), Errno> {
+        if self.backend().readonly {
+            return Err(errno::EROFS);
+        }
+        let size = u32::try_from(size).map_err(|_| errno::EOVERFLOW)?;
+        self.with_file(|fs, file| fs.truncate(file, size).map_err(fat_errno))
+    }
+
+    fn sync(&mut self) -> Result<(), Errno> {
+        self.backend().checked(|vol| {
+            let fs = &mut vol.filesystem;
+            if fs.device().is_read_only() {
+                return Ok(());
+            }
+            fs.sync().map_err(fat_errno)?;
+            fs.device_mut().sync().map_err(block_errno)
+        })
+    }
+
+    fn readdir(&mut self, offset: u64, out: &mut [u8]) -> Result<Progress, Errno> {
+        let cluster = self.data.directory()?.cluster;
+        self.backend().checked(|vol| {
+            let entries = vol
+                .filesystem
+                .read_dir(cluster)
+                .map_err(fat_errno)?
+                .iter()
+                .filter(|e| !matches!(e.name(), "." | ".."))
+                .map(|e| (e.name().as_bytes(), e));
+            super::super::dirent::batch(out, offset, entries, |entry| {
+                identity(&vol.identities, cluster, entry)
+            })
+        })
+    }
+}
+
+fn metadata(fs: &mut Mounted, inode: &Inode<Fat>, readonly: bool) -> Result<Stat, Errno> {
+    let directory = inode.node.kind == Kind::Directory;
     let mut attrs = Attributes::synthetic(if directory { 0o755 } else { 0o644 });
     if readonly {
         attrs.permissions &= !0o222;
     }
-    let record = if let Some(key) = entry.key {
-        let found = fs
-            .read_dir(key.parent)
-            .map_err(fat_errno)?
-            .iter()
-            .find(|candidate| candidate.short_name().as_bytes() == &key.short)
-            .ok_or(errno::EIO)?;
+    let entry = match &inode.data.entry {
+        Entry::Root => None,
+        Entry::Slot { parent, index } => Some(
+            fs.read_dir(*parent)
+                .map_err(fat_errno)?
+                .at(*index)
+                .ok_or(errno::EIO)?,
+        ),
+        Entry::Created { parent, short } => {
+            let entries = fs.read_dir(*parent).map_err(fat_errno)?;
+            let entry = entries
+                .get(&short.to_display_string())
+                .filter(|e| e.short_name() == short)
+                .ok_or(errno::EIO)?;
+            Some(entry)
+        }
+    };
+    let (size, first) = if let Some(found) = entry {
         if !directory
             && found
                 .attributes()
@@ -151,18 +377,18 @@ fn metadata(fs: &mut Mounted, entry: &Entry, readonly: bool) -> Result<Stat, Err
         }
         attrs.accessed = timestamp(found.accessed());
         attrs.modified = timestamp(found.modified());
-        Some(found)
-    } else {
-        None // The volume root has no parent directory entry.
-    };
-    let (size, first) = match &entry.handle {
-        Handle::Directory { cluster, .. } => (0, *cluster),
-        Handle::File(file) => (file.len(), file.first_cluster()),
-        Handle::Unopened(_) => {
-            let found = record.ok_or(errno::EIO)?;
+        // The volume lease also excludes a concurrent handle checkout.
+        if let Handle::File(slot) = &inode.data.handle
+            && let Some(file) = *slot.lock()
+        {
+            (file.len(), file.first_cluster())
+        } else {
             (found.len(), found.first_cluster())
         }
+    } else {
+        (0, fs.root_cluster())
     };
+    let size = if directory { 0 } else { size };
     let block_size = fs.boot_sector().cluster_bytes();
     if first == 0 && directory {
         return Err(errno::EIO);
@@ -173,7 +399,7 @@ fn metadata(fs: &mut Mounted, entry: &Entry, readonly: bool) -> Result<Stat, Err
         return Err(errno::EIO);
     }
     Ok(Stat {
-        node: entry.node(),
+        node: inode.node,
         size: size.into(),
         attrs,
         readonly,
@@ -199,168 +425,6 @@ fn timestamp(date: resident_fat::DateTime) -> i64 {
         0
     } else {
         date.to_unix_seconds()
-    }
-}
-
-fn entry_key(parent: u32, found: &resident_fat::DirEntry) -> Result<EntryKey, Errno> {
-    let short = *found.short_name().as_bytes();
-    if found.long_name().is_none() && !short.is_ascii() {
-        return Err(errno::ENOTSUP);
-    }
-    Ok(EntryKey { parent, short })
-}
-
-fn register_found<'a>(
-    nodes: &'a mut Registry,
-    key: EntryKey,
-    path: String,
-    found: &resident_fat::DirEntry,
-) -> Result<&'a Entry, Errno> {
-    if let Some(index) = nodes.find(key) {
-        // Never replace the authoritative file with another mutable handle.
-        return Ok(nodes.entries[index].as_ref().unwrap());
-    }
-    let slot = nodes.reserve()?;
-    let handle = if found.is_directory() {
-        Handle::Directory {
-            cluster: found.first_cluster(),
-            path,
-        }
-    } else {
-        Handle::Unopened(path)
-    };
-    Ok(nodes.insert(slot, key, handle))
-}
-
-fn remove(
-    fs: &mut Mounted,
-    nodes: &mut Registry,
-    parent: Node,
-    node: Node,
-    directory: bool,
-) -> Result<Reply, Errno> {
-    let parent_index = nodes.index_of(parent.id).ok_or(errno::ENOENT)?;
-    let index = nodes.index_of(node.id).ok_or(errno::ENOENT)?;
-    let parent_entry = nodes.entries[parent_index].as_ref().unwrap();
-    let entry = nodes.entries[index].as_ref().unwrap();
-    let Handle::Directory { cluster, path } = &parent_entry.handle else {
-        return Err(errno::ENOTDIR);
-    };
-    if parent_entry.node() != parent || entry.node() != node {
-        return Err(errno::EINVAL);
-    }
-    let key = entry.key.ok_or(errno::ENOENT)?;
-    if key.parent != *cluster {
-        return Err(errno::ENOENT);
-    }
-    if directory != (node.kind == Kind::Directory) {
-        return Err(if directory {
-            errno::ENOTDIR
-        } else {
-            errno::EISDIR
-        });
-    }
-    let parsed = fs.read_dir(*cluster).map_err(fat_errno)?;
-    let found = parsed
-        .iter()
-        .find(|entry| entry.short_name().as_bytes() == &key.short)
-        .ok_or(errno::ENOENT)?;
-    // The library removes by path. Check that the canonical spelling still
-    // resolves to this slot before asking it to mutate anything.
-    if parsed.get(found.name()).map(resident_fat::DirEntry::index) != Some(found.index())
-        || found.is_directory() != directory
-    {
-        return Err(errno::EIO);
-    }
-    let path = child_path(path, found.name())?;
-    let first_cluster = found.first_cluster();
-    if directory && first_cluster == fs.root_cluster() {
-        return Err(errno::EIO);
-    }
-    // resident-fat 0.3.1 removes the full name run, invalidates the affected
-    // directory cache and only bumps the deleted slots' handle generations.
-    // It frees the chain after unlinking it, and forgets a removed directory's
-    // own cache before that cluster can be used again.
-    let result = if directory {
-        fs.remove_dir(&path)
-    } else {
-        fs.remove(&path)
-    };
-    result.map_err(|error| match error {
-        // Deleting requires no free slots. This error can only come from
-        // locating an existing slot in a broken directory chain.
-        resident_fat::Error::DirectoryFull => errno::EIO,
-        error => fat_errno(error),
-    })?;
-    nodes.entries[index] = None;
-    Ok(Reply::Done)
-}
-
-fn file_io(
-    fs: &mut Mounted,
-    handle: &mut Handle,
-    request: &mut Request,
-    readonly: bool,
-) -> Result<Reply, Errno> {
-    if readonly && matches!(&request.operation, Operation::Open(flags) if flags.write) {
-        return Err(errno::EROFS);
-    }
-    if let Handle::Unopened(path) = handle {
-        *handle = Handle::File(fs.open(path).map_err(fat_errno)?);
-    }
-    if matches!(request.operation, Operation::Open(_)) {
-        return Ok(Reply::Done);
-    }
-    let Handle::File(file) = handle else {
-        return Err(errno::EISDIR);
-    };
-    let size = u64::from(file.len());
-    match &request.operation {
-        Operation::Read { offset, limit } => {
-            let count = (*limit).min(request.buffer.len());
-            offset.checked_add(count as u64).ok_or(errno::EOVERFLOW)?;
-            let count = count.min(size.saturating_sub(*offset) as usize);
-            transfer(fs, *offset, count, |fs, at, range| {
-                fs.read_at(file, at, &mut request.buffer[range])
-            })
-        }
-        Operation::Write { offset, append } => {
-            if readonly {
-                return Err(errno::EROFS);
-            }
-            let offset = if *append { size } else { *offset };
-            let end = offset
-                .checked_add(request.buffer.len() as u64)
-                .filter(|&end| end <= u64::from(u32::MAX))
-                .ok_or(errno::EOVERFLOW)?;
-            // FAT has no sparse extents: write_at zero-fills every byte of a
-            // gap synchronously. Bound the work hidden behind a small write.
-            if !request.buffer.is_empty()
-                && offset.saturating_sub(size) > crate::fs::backend::IO_CAPACITY as u64
-            {
-                return Err(errno::ENOTSUP);
-            }
-            let count = writable_prefix(fs, file, offset, end)?;
-            transfer(fs, offset, count, |fs, at, range| {
-                let bytes = &request.buffer[range];
-                fs.write_at(file, at, bytes)?;
-                Ok(bytes.len())
-            })
-        }
-        Operation::Truncate { size } => {
-            if readonly {
-                return Err(errno::EROFS);
-            }
-            let size = u32::try_from(*size).map_err(|_| errno::EOVERFLOW)?;
-            fs.truncate(file, size).map_err(fat_errno)?;
-            Ok(Reply::Done)
-        }
-        Operation::Seek {
-            current,
-            displacement,
-            whence,
-        } => super::super::backend::seek_position(*current, size, *displacement, *whence),
-        _ => Err(errno::ENOTSUP),
     }
 }
 
@@ -418,7 +482,7 @@ fn transfer(
         u64,
         Range<usize>,
     ) -> Result<usize, resident_fat::Error<BlockError>>,
-) -> Result<Reply, Errno> {
+) -> Result<Progress, Errno> {
     let mut done = 0;
     while done < length {
         let at = offset + done as u64;
@@ -455,7 +519,7 @@ fn transfer(
             }
         }
     }
-    Ok(Reply::Io {
+    Ok(Progress {
         count: done,
         next: offset + done as u64,
     })

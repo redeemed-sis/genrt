@@ -2,15 +2,14 @@
 //! layout so an invalid destination fails usercopy, not a later EL0 store.
 use super::{
     Descriptor, Kind, PreemptGuard, SyscallRequest, copy_errno, copy_path, errno, namespace,
-    process, user,
+    path_base, process, user,
 };
 use crate::{
     errno::Errno,
-    fs::{backend::Stat, vfs::Location},
+    fs::backend::Stat,
     syscall::{SYS_FACCESSAT, SYS_FSTAT},
 };
 
-const AT_FDCWD: isize = -100;
 const AT_SYMLINK_NOFOLLOW: usize = 0x100;
 const AT_EACCESS: usize = 0x200;
 const S_IFREG: u32 = 0o100000;
@@ -90,24 +89,6 @@ impl WireStat {
         // SAFETY: repr(C), all fields are initialized integers, both alignment
         // gaps are explicit reserved words and the fields total exactly 120 bytes.
         unsafe { core::slice::from_raw_parts(core::ptr::from_ref(self).cast(), size_of::<Self>()) }
-    }
-}
-
-/// Snapshot the actual base, not its pathname. Absolute lookups never consult
-/// the descriptor table, even when the caller supplied an invalid descriptor.
-pub(super) fn path_base(dirfd: isize, path: &[u8]) -> Result<Location, Errno> {
-    if path.starts_with(b"/") {
-        return Ok(namespace()?.root());
-    }
-    if dirfd == AT_FDCWD {
-        return process::current_cwd_dir();
-    }
-    let entry = process::current_fd(dirfd as usize)?;
-    match &*entry {
-        Descriptor::Vfs(file) if file.location().node().kind == Kind::Directory => {
-            Ok(file.location().clone())
-        }
-        _ => Err(errno::ENOTDIR),
     }
 }
 

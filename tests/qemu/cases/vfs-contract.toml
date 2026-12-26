@@ -12,6 +12,7 @@ step_timeout_secs = 15
 [[steps]]
 action = "expect_case"
 producer = "vfs-supervisor"
+# Includes exact-fit directory reads and cursor rollback after copyout faults.
 subject = "mount-paths"
 
 [[steps]]

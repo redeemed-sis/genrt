@@ -7,18 +7,20 @@ pub(super) use shared::SharedDisk;
 #[cfg(test)]
 mod tests;
 
-use super::{backend::*, vfs::NodeLife};
+use super::{
+    backend::*,
+    inode::{Dentry, Inode},
+};
 #[cfg(test)]
 use crate::block::BlockDevice;
+use crate::sync::SpinLock;
 use crate::{
     block::{BlockError, PartitionEntry},
     errno::{self, Errno},
     fs::slot::Slot,
 };
-use alloc::{boxed::Box, string::String, sync::Arc, vec, vec::Vec};
-use core::any::Any;
+use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
 
-const MAX_NODES: usize = 4096;
 const MAX_PATH: usize = 1024;
 const MAX_DEPTH: usize = 32;
 const ROOT: Node = Node {
@@ -26,108 +28,113 @@ const ROOT: Node = Node {
     kind: Kind::Directory,
 };
 
-enum Handle {
-    Directory { cluster: u32, path: String },
-    // Lookup and enumeration need identity, not an open file.
-    Unopened(String),
-    File(resident_fat::File),
+// The library returns the short name on create and the cluster on mkdir,
+// but neither returns a directory slot. Track only live additions since
+// mount. Visiting existing entries requires no identity allocation.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum CreatedKey {
+    File { parent: u32, short: [u8; 11] },
+    Directory { parent: u32, cluster: u32 },
 }
 
-// On valid FAT, a short name is unique within its parent directory. Use the
-// bytes on disk rather than any spelling the caller or decoder produces.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct EntryKey {
-    parent: u32,
-    short: [u8; 11],
-}
-
-struct Entry {
-    id: u64,
-    key: Option<EntryKey>,
-    handle: Handle,
-    life: NodeLife,
-}
-
-impl Entry {
-    fn kind(&self) -> Kind {
-        match self.handle {
-            Handle::Directory { .. } => Kind::Directory,
-            Handle::Unopened(_) | Handle::File(_) => Kind::File,
-        }
-    }
-
-    fn node(&self) -> Node {
-        Node {
-            id: self.id,
-            kind: self.kind(),
-        }
-    }
-
-    fn pinned(&self) -> Result<Reply, Errno> {
-        Ok(Reply::Pinned(self.node(), self.life.pin()?))
-    }
-}
-
-struct Registry {
-    entries: Vec<Option<Entry>>,
-    // The low slot number is reused, but the high part never wraps or repeats.
-    next_base: u64,
-}
-
-impl Registry {
-    fn index_of(&self, id: u64) -> Option<usize> {
-        let index = (id.checked_sub(1)? % MAX_NODES as u64) as usize;
-        self.entries
-            .get(index)
-            .and_then(Option::as_ref)
-            .filter(|entry| entry.id == id)
-            .map(|_| index)
-    }
-
-    fn find(&self, key: EntryKey) -> Option<usize> {
-        self.entries
-            .iter()
-            .position(|slot| slot.as_ref().is_some_and(|entry| entry.key == Some(key)))
-    }
-
-    fn reserve(&mut self) -> Result<(usize, u64), Errno> {
-        let index = if let Some(index) = self.entries.iter().position(Option::is_none) {
-            index
-        } else {
-            if self.entries.len() == MAX_NODES {
-                return Err(errno::ENOMEM);
+impl CreatedKey {
+    fn of(parent: u32, entry: &resident_fat::DirEntry) -> Self {
+        if entry.is_directory() {
+            Self::Directory {
+                parent,
+                cluster: entry.first_cluster(),
             }
-            self.entries.try_reserve(1).map_err(|_| errno::ENOMEM)?;
-            self.entries.len()
-        };
-        let next_base = self
-            .next_base
-            .checked_add(MAX_NODES as u64)
-            .ok_or(errno::EOVERFLOW)?;
-        let id = self.next_base + index as u64 + 1;
-        self.next_base = next_base;
-        Ok((index, id))
+        } else {
+            Self::File {
+                parent,
+                short: *entry.short_name().as_bytes(),
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Identities {
+    created: Vec<(CreatedKey, u64)>,
+    generation: u64,
+}
+
+impl Identities {
+    // Valid FAT32 clusters occupy at most 28 bits. Keep both ID domains
+    // disjoint and positive even for clients using signed inode numbers.
+    const NEW: u64 = 1 << 62;
+
+    fn id(&self, parent: u32, entry: &resident_fat::DirEntry) -> u64 {
+        let key = CreatedKey::of(parent, entry);
+        match self.created.binary_search_by_key(&key, |e| e.0) {
+            Ok(i) => self.created[i].1,
+            Err(_) => (u64::from(parent) << 32) | u64::from(entry.index()),
+        }
     }
 
-    fn insert(&mut self, (index, id): (usize, u64), key: EntryKey, handle: Handle) -> &Entry {
-        let entry = Some(Entry {
-            id,
-            key: Some(key),
-            handle,
-            life: NodeLife::new(),
-        });
-        if index == self.entries.len() {
-            self.entries.push(entry);
-        } else {
-            self.entries[index] = entry;
+    // Reserve all fallible bookkeeping before modifying the disk.
+    fn create<R>(
+        &mut self,
+        work: impl FnOnce() -> Result<(CreatedKey, R), Errno>,
+    ) -> Result<(u64, R), Errno> {
+        self.created.try_reserve(1).map_err(|_| errno::ENOMEM)?;
+        let generation = self.generation + 1;
+        if generation >= Self::NEW {
+            return Err(errno::EOVERFLOW);
         }
-        self.entries[index].as_ref().unwrap()
+        let (key, result) = work()?;
+        let i = self
+            .created
+            .binary_search_by_key(&key, |e| e.0)
+            .err()
+            .ok_or(errno::EIO)?;
+        self.generation = generation;
+        let id = Self::NEW | generation;
+        self.created.insert(i, (key, id));
+        Ok((id, result))
     }
+
+    fn remove(&mut self, key: CreatedKey) {
+        if let Ok(i) = self.created.binary_search_by_key(&key, |e| e.0) {
+            self.created.remove(i);
+        }
+    }
+}
+
+enum Entry {
+    Root,
+    Slot {
+        parent: u32,
+        index: u32,
+    },
+    Created {
+        parent: u32,
+        short: resident_fat::ShortName,
+    },
+}
+
+#[derive(Clone, Copy)]
+struct Directory {
+    cluster: u32,
+    depth: usize,
+    length: usize,
+}
+
+enum Handle {
+    Directory(Directory),
+    // Moved out only by the volume owner. No library or device call under
+    // this lock; the surrounding volume lease excludes competing borrowers.
+    File(SpinLock<Option<resident_fat::File>>),
+}
+
+pub(super) struct FatData {
+    entry: Entry,
+    handle: Handle,
 }
 
 struct Volume {
     filesystem: resident_fat::FileSystem<io::Disk>,
-    nodes: Registry,
+    identities: Identities,
     failed: Option<Errno>,
 }
 
@@ -142,6 +149,8 @@ unsafe impl Send for Volume {}
 /// Only lease transfer uses a lock; library allocations and I/O are task work.
 pub(crate) struct Fat {
     volume: Slot<Box<Volume>>,
+    root: u32,
+    readonly: bool,
 }
 
 impl Fat {
@@ -186,44 +195,19 @@ impl Fat {
         validate_geometry(&boot)?;
         let mut filesystem = resident_fat::FileSystem::mount(disk).map_err(fat_errno)?;
         let root = filesystem.root_cluster();
+        let readonly = filesystem.device().is_read_only();
         filesystem.device_mut().release();
         Ok(Self {
+            root,
+            readonly,
             volume: Slot::new(Box::new(Volume {
                 filesystem,
-                nodes: Registry {
-                    entries: vec![Some(Entry {
-                        id: ROOT.id,
-                        key: None,
-                        handle: Handle::Directory {
-                            cluster: root,
-                            path: String::new(),
-                        },
-                        life: NodeLife::new(),
-                    })],
-                    next_base: MAX_NODES as u64,
-                },
+                identities: Identities::default(),
                 failed: None,
             })),
         })
     }
-}
 
-impl Backend for Fat {
-    fn root(&self) -> Node {
-        ROOT
-    }
-
-    fn execute(&self, target: Node, request: &mut Request) -> Result<Reply, Errno> {
-        self.with_volume(|volume| volume.operate(target, request))
-    }
-
-    fn close(&self, _node: Node, _state: Option<Box<dyn Any + Send>>) {
-        // Canonical library handles belong to the mounted volume, not OFDs.
-        // Their drop performs no I/O; durability is an explicit fsync operation.
-    }
-}
-
-impl Fat {
     fn with_volume<R>(&self, work: impl FnOnce(&mut Volume) -> R) -> R {
         // Always acquire volume before disk. Keep append's EOF selection and
         // the entire transfer under the same logical owner, not a spinlock.
@@ -234,24 +218,24 @@ impl Fat {
         self.volume.put(volume);
         result
     }
-}
-impl Volume {
-    fn operate(&mut self, target: Node, request: &mut Request) -> Result<Reply, Errno> {
-        if let Some(error) = self.failed.or(self.filesystem.device().failure) {
-            return Err(error);
-        }
-        let result = ops::execute(&mut self.filesystem, &mut self.nodes, target, request);
-        if matches!(result, Err(errno::EIO)) {
-            self.failed = Some(errno::EIO);
-        }
-        if let Some(error) = self.filesystem.device().failure {
-            self.failed = Some(error);
-            return match result {
-                Ok(reply @ Reply::Io { count: 1.., .. }) => Ok(reply),
-                _ => Err(error),
-            };
-        }
-        result
+
+    fn checked<R>(&self, work: impl FnOnce(&mut Volume) -> Result<R, Errno>) -> Result<R, Errno> {
+        self.with_volume(|volume| {
+            if let Some(error) = volume.failed {
+                return Err(error);
+            }
+            let result = work(volume);
+            if let Some(error) = volume.filesystem.device().failure {
+                volume.failed = Some(error);
+                // Only transfer() can convert a device failure to a confirmed
+                // partial success. Preserve that prefix, never replay the tail.
+                return result.map_err(|_| error);
+            }
+            if matches!(result, Err(errno::EIO)) {
+                volume.failed = Some(errno::EIO);
+            }
+            result
+        })
     }
 }
 
@@ -284,28 +268,42 @@ fn validate_geometry(boot: &[u8; 512]) -> Result<(), Errno> {
     Ok(())
 }
 
-fn child_path(parent: &str, name: &str) -> Result<String, Errno> {
-    let length = parent.len() + usize::from(!parent.is_empty()) + name.len();
-    if name.is_empty()
-        || name.len() > NAME_MAX
-        || name.starts_with(' ')
-        || name.ends_with([' ', '.'])
-        || name.contains(['"', '*', '/', ':', '<', '>', '?', '\\', '|'])
-        || name.bytes().any(|byte| byte < 0x20)
-    {
-        return Err(errno::EINVAL);
+impl Directory {
+    fn child_length(&self, name: &str) -> Result<usize, Errno> {
+        let length = self.length + usize::from(self.length != 0) + name.len();
+        if name.is_empty()
+            || name.len() > NAME_MAX
+            // The VFAT decoder treats 0xffff as padding, not a character.
+            || name.contains('\u{ffff}')
+            || name.starts_with(' ')
+            || name.ends_with([' ', '.'])
+            || name.contains(['"', '*', '/', ':', '<', '>', '?', '\\', '|'])
+            || name.bytes().any(|byte| byte < 0x20)
+        {
+            return Err(errno::EINVAL);
+        }
+        if length > MAX_PATH || self.depth >= MAX_DEPTH {
+            return Err(errno::ENAMETOOLONG);
+        }
+        Ok(length)
     }
-    if length > MAX_PATH || parent.bytes().filter(|b| *b == b'/').count() + 1 >= MAX_DEPTH {
-        return Err(errno::ENAMETOOLONG);
+
+    fn child_path(&self, dir: &Dentry, name: &[u8]) -> Result<String, Errno> {
+        let name = component(name)?;
+        let len = self.child_length(name)?;
+        let mut path = String::from_utf8(dir.local_path()?).map_err(|_| errno::EINVAL)?;
+        path.try_reserve_exact(len.saturating_sub(path.len()))
+            .map_err(|_| errno::ENOMEM)?;
+        if !path.is_empty() {
+            path.push('/');
+        }
+        path.push_str(name);
+        Ok(path)
     }
-    let mut path = String::new();
-    path.try_reserve_exact(length).map_err(|_| errno::ENOMEM)?;
-    path.push_str(parent);
-    if !parent.is_empty() {
-        path.push('/');
-    }
-    path.push_str(name);
-    Ok(path)
+}
+
+fn component(name: &[u8]) -> Result<&str, Errno> {
+    core::str::from_utf8(name).map_err(|_| errno::EINVAL)
 }
 
 fn fat_errno(error: resident_fat::Error<BlockError>) -> Errno {

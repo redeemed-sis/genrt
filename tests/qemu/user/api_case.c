@@ -5,6 +5,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "support_case.h"
+#include "directory_case.h"
 
 #define DIRENT64_HEADER_SIZE 19
 #define TASKSET_LARGE_ARG_BYTES 62000
@@ -83,6 +84,8 @@ static int fd_exec_probe(void) {
     char bytes[5];
     /* FD 1 is deliberately a readonly VFS description, inherited through exec.
      * Its offset is shared with the waiting parent, not copied at fork. */
+    if (fcntl(3, F_GETFD) != -1 || errno != EBADF || fcntl(4, F_GETFD)
+        || fcntl(5, F_GETFD) != -1 || errno != EBADF) return 2;
     return read(1, bytes, sizeof(bytes)) == sizeof(bytes)
            && memcmp(bytes, "content", sizeof(bytes)) == 0
            && (write(1, bytes, 0) == -1 && errno == EBADF) ? 0 : 1;
@@ -127,7 +130,7 @@ static int raw_descriptors(void) {
         if (waitpid(pid, &status, 0) != pid || (fault ? !status : status)) return 5;
     }
     fd = open_test_uart();
-    if (fd < 0) return 6;
+    if (fd < 0 || fcntl(fd, F_SETFD, FD_CLOEXEC) || fcntl(fd, F_SETFD, 0)) return 6;
     char *args[] = {"api-case", "raw-exec-probe", NULL};
     execve("/.__genrt_test__/bin/api-case", args, NULL);
     return 7;
@@ -136,7 +139,7 @@ static int raw_descriptors(void) {
 static int descriptors(void) {
     const char *path = "/.__genrt_test__/fixtures/known-content";
     char bytes[8];
-    int fd = open(path, O_RDONLY);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
     int alias = dup(fd);
     int console = dup(1);
     char message[600];
@@ -149,6 +152,13 @@ static int descriptors(void) {
         || read(fd, bytes, 4) != 4 || memcmp(bytes, "fixt", 4) != 0
         || read(alias, bytes, 4) != 4 || memcmp(bytes, "ure-", 4) != 0
         || dup2(alias, 1) != 1) return 1;
+    if (fcntl(fd, F_GETFD) != FD_CLOEXEC || fcntl(alias, F_GETFD)
+        || fcntl(fd, F_SETFD, 2) != -1 || errno != EINVAL
+        || fcntl(fd, F_GETFL) != -1 || errno != EINVAL
+        || fcntl(alias, F_SETFD, FD_CLOEXEC) || dup2(fd, alias) != alias
+        || fcntl(alias, F_GETFD) || fcntl(fd, F_GETFD) != FD_CLOEXEC
+        || genrt_syscall3(SYS_FCNTL, fd, GENRT_F_SETFD, 1L << 32) != -GENRT_EINVAL
+        || genrt_syscall2(SYS_FCNTL, fd, GENRT_F_GETFD) != GENRT_FD_CLOEXEC) return 10;
     struct stat redirected, original;
     if (fstat(1, &redirected) || !S_ISREG(redirected.st_mode) || fstat(fd, &original)
         || redirected.st_dev != original.st_dev || redirected.st_ino != original.st_ino
@@ -157,6 +167,13 @@ static int descriptors(void) {
     if (child < 0) return 2;
     if (child == 0) {
         char *argv[] = {"api-case", "fd-exec-probe", NULL};
+        if (fcntl(fd, F_GETFD) != FD_CLOEXEC || fcntl(console, F_GETFD)
+            || fcntl(console, F_SETFD, FD_CLOEXEC)
+            || fcntl(alias, F_SETFD, FD_CLOEXEC)
+            || execve("/missing", argv, NULL) != -1 || errno != ENOENT
+            || fcntl(alias, F_GETFD) != FD_CLOEXEC || fcntl(alias, F_SETFD, 0)
+            || fcntl(1, F_SETFD, FD_CLOEXEC) || dup2(alias, 1) != 1
+            || fcntl(1, F_GETFD)) _exit(125);
         execve("/.__genrt_test__/bin/api-case", argv, NULL);
         _exit(126);
     }
@@ -164,11 +181,12 @@ static int descriptors(void) {
     if (waitpid(child, &status, 0) != child || !WIFEXITED(status)
         || WEXITSTATUS(status) != 0 || read(fd, bytes, 3) != 3
         || memcmp(bytes, "nt-", 3) != 0
+        || fcntl(1, F_GETFD) || fcntl(console, F_GETFD)
         || dup2(console, 1) != 1 || close(console) != 0
         || close(alias) != 0 || close(fd) != 0) return 3;
     /* Closing/reusing stdio is table-driven, including zero-length calls. */
-    if (close(0) != 0 || !(read(0, bytes, 0) == -1 && errno == EBADF)
-        || open(path, O_RDONLY) != 0 || read(0, bytes, 4) != 4
+    if (fcntl(0, F_SETFD, FD_CLOEXEC) || close(0) != 0 || !(read(0, bytes, 0) == -1 && errno == EBADF)
+        || open(path, O_RDONLY) != 0 || fcntl(0, F_GETFD) || read(0, bytes, 4) != 4
         || memcmp(bytes, "fixt", 4) != 0 || fsync(0) != 0 || close(0) != 0
         || dup(1) != 0 || write(0, bytes, 0) != 0
         || !(read(0, bytes, 0) == -1 && errno == EBADF) || close(0) != 0) return 4;
@@ -181,6 +199,27 @@ static int descriptors(void) {
     for (int i = 3; i < 32; i++) if (close(i) != 0) return 8;
     return (getdents64(0, bytes, sizeof(bytes)) == -1 && errno == ENOTDIR)
            && (fsync(0) == -1 && errno == EINVAL) ? 0 : 9;
+}
+
+static int directory_streams(void) {
+    const char *path = "/.__genrt_test__/batch";
+    int fd = (int)genrt_syscall4(SYS_OPENAT, GENRT_AT_FDCWD, (long)".", 0, 0);
+    if (fd < 0 || close(fd)
+        || genrt_syscall3(SYS_MKDIRAT, -1, (long)"dir", 0755) != -GENRT_EBADF
+        || genrt_syscall3(SYS_UNLINKAT, -1, (long)path, 1) != -GENRT_EINVAL
+        || mkdirat(-1, "/readonly", 0755) != -1 || errno != EROFS
+        || unlinkat(-1, "/bin/ls", 0) != -1 || errno != EROFS
+        || openat(-100, ".", O_DIRECTORY) != -1 || errno != EBADF
+        || openat(AT_FDCWD, ".", O_NONBLOCK) != -1 || errno != EINVAL) return 20;
+    fd = openat(AT_FDCWD, "bin/ls", O_RDONLY);
+    if (fd < 0 || fdopendir(fd) || errno != ENOTDIR || fcntl(fd, F_GETFD)
+        || openat(fd, ".", O_DIRECTORY) != -1 || errno != ENOTDIR
+        || mkdirat(fd, "name", 0755) != -1 || errno != ENOTDIR
+        || unlinkat(fd, "name", 0) != -1 || errno != ENOTDIR || close(fd)
+        || fdopendir(fd) || errno != EBADF) return 21;
+    DIR *dir = opendir(path);
+    if (!dir || fcntl(dirfd(dir), F_GETFD) != FD_CLOEXEC || closedir(dir)) return 22;
+    return directory_batch(-1, path);
 }
 
 static int directory_io(void) {
@@ -304,7 +343,8 @@ static int syscall_boundaries(void) {
      * terminate only this child, and leave the parent's syscall path working. */
     /* Number 19 belonged to the withdrawn, unpublished counter-sleep trial.
      * Zero would return success if its handler accidentally remained. */
-    const long unknown_calls[] = {19, 0x7fffffff};
+    /* The old path-only filesystem entry points have no ABI shims. */
+    const long unknown_calls[] = {3, 19, 24, 25, 26, 0x7fffffff};
     for (size_t i = 0; i < sizeof(unknown_calls) / sizeof(*unknown_calls); i++) {
         pid_t child = fork();
         if (child < 0) return 7;
@@ -653,6 +693,7 @@ int main(int argc, char **argv) {
     if (strcmp(argv[1], "raw-exec-probe") == 0) {
         return (close(3) == -1 && errno == EBADF) && open_test_uart() == 3 ? 0 : 1;
     }
+    if (!strcmp(argv[1], "directory-streams")) return directory_streams();
     if ((strcmp(argv[1], "directory-io") == 0)) {
         return directory_io();
     }

@@ -27,6 +27,16 @@ subject = "mount-paths"
 [[steps]]
 action = "expect_case"
 producer = "storage-supervisor"
+subject = "fat-scale-enumerate"
+
+[[steps]]
+action = "expect_case"
+producer = "storage-supervisor"
+subject = "fat-scale-open"
+
+[[steps]]
+action = "expect_case"
+producer = "storage-supervisor"
 subject = "writable-io"
 
 [[steps]]
@@ -53,6 +63,11 @@ subject = "shell-redirection"
 action = "expect_case"
 producer = "storage-supervisor"
 subject = "file-exec"
+
+[[steps]]
+action = "expect_case"
+producer = "storage-supervisor"
+subject = "directory-relative"
 
 [[steps]]
 action = "expect_case"

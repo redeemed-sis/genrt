@@ -14,8 +14,10 @@ extern char **environ;
 #define O_TRUNC 01000
 #define O_APPEND 02000
 #define O_DIRECTORY 0200000
-#define DT_REG 8
-#define DT_DIR 4
+#define O_CLOEXEC 02000000
+#define GENRT_DT_UNKNOWN 0
+#define GENRT_DT_REG 8
+#define GENRT_DT_DIR 4
 
 
 struct genrt_dirent64 {

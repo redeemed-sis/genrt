@@ -296,16 +296,18 @@ mod tests {
     }
     fn read(ns: &Namespace, path: &[u8]) -> Vec<u8> {
         let location = resolve(ns, path).unwrap();
-        let mut request = Request::new(Operation::Read {
-            offset: 0,
-            limit: 64,
-        });
-        request.buffer = vec![0; 64];
-        let Ok(Reply::Io { count, .. }) = location.execute(&mut request) else {
-            panic!("read")
-        };
-        request.buffer.truncate(count);
-        request.buffer
+        let mut bytes = vec![0; 64];
+        let count = location
+            .open(OpenFlags {
+                read: true,
+                ..Default::default()
+            })
+            .unwrap()
+            .read(0, &mut bytes)
+            .unwrap()
+            .count;
+        bytes.truncate(count);
+        bytes
     }
 
     #[test]
@@ -397,13 +399,21 @@ mod tests {
         assert_eq!(read(&ns, b"/mnt/disk/EXTRA/MARKER"), b"second");
         let node = resolve(&ns, b"/mnt/disk/EXTRA/MARKER").unwrap();
         assert!(matches!(
-            node.execute(&mut Request::new(Operation::Truncate { size: 0 })),
+            node.open(OpenFlags {
+                write: true,
+                ..Default::default()
+            })
+            .and_then(|mut file| file.truncate(0)),
             Err(errno::EROFS)
         ));
         let node = resolve(&ns, b"/mnt/disk/MARKER").unwrap();
         assert!(matches!(
-            node.execute(&mut Request::new(Operation::Truncate { size: 0 })),
-            Ok(Reply::Done)
+            node.open(OpenFlags {
+                write: true,
+                ..Default::default()
+            })
+            .and_then(|mut file| file.truncate(0)),
+            Ok(())
         ));
     }
 
@@ -423,7 +433,7 @@ mod tests {
         });
         assert_eq!(read(&ns, b"/mnt/disk/EXTRA/MARKER"), b"second");
         assert_eq!(
-            resolve(&ns, b"/mnt/disk/EXTRA/..").unwrap().path(),
+            resolve(&ns, b"/mnt/disk/EXTRA/..").unwrap().path().unwrap(),
             b"/mnt/disk"
         );
     }

@@ -32,8 +32,8 @@ pub use fault::kill_current_process_on_user_fault;
 pub use state::{ProcessExitStatus, UserFault, UserFaultKind};
 
 pub(crate) use access::{
-    close_current_fd, current_cwd_dir, current_fd, current_next_fd, dup_current_fd,
-    install_current_fd, set_current_cwd,
+    close_current_fd, current_cwd_dir, current_fd, current_fd_cloexec, current_next_fd,
+    dup_current_fd, install_current_fd, set_current_cwd,
 };
 pub(crate) use affinity::process_affinity;
 pub(crate) use exec::{copy_exec_args_from_user, execve_current};

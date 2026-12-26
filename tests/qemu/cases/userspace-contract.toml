@@ -40,6 +40,11 @@ subject = "directory-io"
 [[steps]]
 action = "expect_case"
 producer = "api-supervisor"
+subject = "directory-streams"
+
+[[steps]]
+action = "expect_case"
+producer = "api-supervisor"
 subject = "syscall-boundaries"
 
 [[steps]]

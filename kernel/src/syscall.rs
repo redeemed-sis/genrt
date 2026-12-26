@@ -1,17 +1,13 @@
 use crate::{
     arch::{ActiveContext, SyscallRequest},
     errno, fs,
-    memory::{
-        self,
-        user::{self, UserCopyError},
-    },
+    memory::user::{self, UserCopyError},
     power, process, sched, time,
 };
 
 pub const SYS_READ: usize = 0;
 pub const SYS_WRITE: usize = 1;
 pub const SYS_EXIT: usize = 2;
-pub const SYS_OPEN: usize = 3;
 pub const SYS_CLOSE: usize = 4;
 pub const SYS_FORK: usize = 5;
 pub const SYS_EXECVE: usize = 6;
@@ -46,13 +42,7 @@ pub const SYS_DUP: usize = 21;
 pub const SYS_DUP2: usize = 22;
 /// Attach a FAT32 partition at an existing absolute directory in the namespace.
 pub const SYS_MOUNT: usize = 23;
-/// Create a directory; permission modes are not implemented.
-pub const SYS_MKDIR: usize = 24;
-/// Remove a regular file that has no active references.
-pub const SYS_UNLINK: usize = 25;
-/// Remove an empty directory that has no active references.
-pub const SYS_RMDIR: usize = 26;
-/// Set/query a regular file description's signed 64-bit byte offset.
+/// Seek a regular file or rewind a directory to its first entry.
 pub const SYS_LSEEK: usize = 27;
 /// Acquire exclusive binary UART ownership and return a read/write FD.
 /// Arguments: read, write and acquisition timeouts in positive milliseconds.
@@ -65,6 +55,14 @@ pub const SYS_FSTAT: usize = 30;
 pub const SYS_FSTATAT: usize = 31;
 /// Check advisory access relative to a directory descriptor or cwd.
 pub const SYS_FACCESSAT: usize = 32;
+/// Open a pathname relative to a directory descriptor or cwd.
+pub const SYS_OPENAT: usize = 33;
+/// Create a directory relative to a directory descriptor or cwd.
+pub const SYS_MKDIRAT: usize = 34;
+/// Remove a file or empty directory relative to a directory descriptor or cwd.
+pub const SYS_UNLINKAT: usize = 35;
+/// Query or update descriptor-local close-on-exec flags.
+pub const SYS_FCNTL: usize = 36;
 
 const CLOCK_MONOTONIC: isize = 1;
 const TIMER_ABSTIME: usize = 1;
@@ -75,26 +73,7 @@ const USER_TIMESPEC_SIZE: usize = USER_TIMESPEC_FIELD_SIZE * 2;
 // Stable userspace ABI capacity, independent of bounded kernel CPU storage.
 const USER_CPU_SET_BITS: usize = 1024;
 const USER_CPU_SET_BYTES: usize = USER_CPU_SET_BITS / 8;
-const DIRENT64_ALIGN: usize = 8;
 const _: () = assert!(USER_CPU_SET_BITS % 8 == 0);
-
-/// Fixed-width prefix of the userspace `genrt_dirent64` ABI record.
-///
-/// `packed` keeps the flexible `d_name[]` payload immediately after `d_type`
-/// instead of including the trailing padding of a standalone C structure. The
-/// integer fields use the target's native byte order, matching userspace built
-/// for the same target architecture.
-#[repr(C, packed)]
-#[derive(Copy, Clone)]
-struct Dirent64Header {
-    ino: u64,
-    off: i64,
-    record_len: u16,
-    entry_type: u8,
-}
-
-const DIRENT64_HEADER_SIZE: usize = core::mem::size_of::<Dirent64Header>();
-const _: [(); 19] = [(); DIRENT64_HEADER_SIZE];
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum DispatchError {
@@ -157,10 +136,6 @@ fn dispatch_other(
             sys_write(context, request);
             Ok(())
         }
-        SYS_OPEN => {
-            sys_open(context, request);
-            Ok(())
-        }
         SYS_CLOSE => {
             sys_close(context, request);
             Ok(())
@@ -195,7 +170,7 @@ fn dispatch_other(
             sys_getdents64(context, request);
             Ok(())
         }
-        SYS_FSYNC | SYS_MOUNT | SYS_MKDIR | SYS_UNLINK | SYS_RMDIR | SYS_LSEEK
+        SYS_FSYNC | SYS_MOUNT | SYS_OPENAT | SYS_MKDIRAT | SYS_UNLINKAT | SYS_FCNTL | SYS_LSEEK
         | SYS_UART_RAW_OPEN | SYS_FSTAT | SYS_FSTATAT | SYS_FACCESSAT => {
             fs::call::dispatch(context, request);
             Ok(())
@@ -244,10 +219,6 @@ fn sys_read(context: &mut ActiveContext<'_>, request: SyscallRequest) {
 }
 
 fn sys_write(context: &mut ActiveContext<'_>, request: SyscallRequest) {
-    fs::call::dispatch(context, request);
-}
-
-fn sys_open(context: &mut ActiveContext<'_>, request: SyscallRequest) {
     fs::call::dispatch(context, request);
 }
 
@@ -503,13 +474,13 @@ fn sys_getcwd(context: &mut ActiveContext<'_>, request: SyscallRequest) {
     let size = request.arg(1);
     let result = (|| {
         let location = process::current_cwd_dir()?;
-        let cwd = location.path();
+        let cwd = location.path()?;
         let required = cwd.len().checked_add(1).ok_or(errno::ERANGE)?;
         if size < required {
             return Err(errno::ERANGE);
         }
 
-        user::copy_cstr_to_user(ptr, cwd, crate::config::GENRT_PATH_MAX + 1)
+        user::copy_cstr_to_user(ptr, &cwd, crate::config::GENRT_PATH_MAX + 1)
             .map_err(user_copy_errno)?;
         Ok(required)
     })();
@@ -529,52 +500,4 @@ fn user_copy_errno(err: UserCopyError) -> errno::Errno {
         | UserCopyError::NotWritable
         | UserCopyError::NoCurrentAddressSpace => errno::EFAULT,
     }
-}
-
-/// Encode one bounded native dirent record without user access or allocation.
-/// # Arguments
-/// * `dst` - Owned kernel output staging.
-/// * `ino` - Instance-local inode number.
-/// * `off` - Next directory cursor.
-/// * `d_type` - ABI directory entry type.
-/// * `name` - Immediate child component.
-/// # Returns
-/// Record length, or none for invalid names or insufficient staging.
-pub(crate) fn encode_dirent64(
-    dst: &mut [u8],
-    ino: u64,
-    off: i64,
-    d_type: u8,
-    name: &[u8],
-) -> Option<usize> {
-    let raw_len = DIRENT64_HEADER_SIZE
-        .checked_add(name.len())?
-        .checked_add(1)?;
-    let record_len = memory::align_up(raw_len, DIRENT64_ALIGN)?;
-    if record_len > dst.len()
-        || record_len > u16::MAX as usize
-        || name.is_empty()
-        || name.contains(&0)
-        || name.contains(&b'/')
-    {
-        return None;
-    }
-
-    for byte in &mut dst[..record_len] {
-        *byte = 0;
-    }
-    let header = Dirent64Header {
-        ino,
-        off,
-        record_len: record_len as u16,
-        entry_type: d_type,
-    };
-    // SAFETY: the size check above guarantees space for the complete header.
-    // `write_unaligned` does not require the byte slice to satisfy the header's
-    // alignment and writes native-endian fields for the current target ABI.
-    unsafe {
-        core::ptr::write_unaligned(dst.as_mut_ptr().cast::<Dirent64Header>(), header);
-    }
-    dst[DIRENT64_HEADER_SIZE..DIRENT64_HEADER_SIZE + name.len()].copy_from_slice(name);
-    Some(record_len)
 }

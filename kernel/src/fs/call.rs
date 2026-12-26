@@ -1,11 +1,11 @@
 //! Blocking file syscalls. The caller's kernel stack owns all work until return.
 use super::{
-    backend::{Kind, NAME_MAX, OpenFlags, Operation, Reply},
+    backend::{Kind, OpenFlags},
     fd::open,
-    io::{Descriptor, IoTransaction},
+    io::{Descriptor, IoTransaction, Transfer},
     mounts::mount,
     read::read_file,
-    vfs::{MutationKind, namespace},
+    vfs::{Location, MutationKind, namespace},
 };
 use crate::{
     arch::{ActiveContext, SyscallRequest},
@@ -18,7 +18,12 @@ use crate::{
 };
 use alloc::{sync::Arc, vec::Vec};
 
-const DIRENT_BUFFER_BYTES: usize = (19 + NAME_MAX + 1).next_multiple_of(8);
+const O_CLOEXEC: usize = 0o2000000;
+const AT_FDCWD: isize = -100;
+const AT_REMOVEDIR: usize = 0x200;
+const F_GETFD: usize = 1;
+const F_SETFD: usize = 2;
+const FD_CLOEXEC: usize = 1;
 
 mod metadata;
 #[cfg(test)]
@@ -48,6 +53,24 @@ fn copy_path(ptr: usize) -> Result<Vec<u8>, Errno> {
     user::copy_path_cstr_from_user(ptr).map_err(path_copy_errno)
 }
 
+/// Snapshot the actual base, not its pathname. Absolute lookups never consult
+/// the descriptor table, even when the caller supplied an invalid descriptor.
+fn path_base(dirfd: isize, path: &[u8]) -> Result<Location, Errno> {
+    if path.starts_with(b"/") {
+        return Ok(namespace()?.root());
+    }
+    if dirfd == AT_FDCWD {
+        return process::current_cwd_dir();
+    }
+    let entry = process::current_fd(dirfd as usize)?;
+    match &*entry {
+        Descriptor::Vfs(file) if file.location().node().kind == Kind::Directory => {
+            Ok(file.location().clone())
+        }
+        _ => Err(errno::ENOTDIR),
+    }
+}
+
 /// Execute on the preemptible syscall stack, keeping the original EL0 frame.
 fn execute(context: &mut ActiveContext<'_>, request: SyscallRequest) -> Result<usize, Errno> {
     match request.number() {
@@ -55,17 +78,43 @@ fn execute(context: &mut ActiveContext<'_>, request: SyscallRequest) -> Result<u
         SYS_UART_RAW_OPEN => {
             process::current_next_fd()?;
             let endpoint = console::open_raw(request.arg(0), request.arg(1), request.arg(2))?;
-            process::install_current_fd(&mut Some(endpoint))
+            process::install_current_fd(&mut Some(endpoint), false)
         }
-        SYS_MKDIR | SYS_UNLINK | SYS_RMDIR => {
-            let path = copy_path(request.arg(0))?;
-            let operation = match request.number() {
-                SYS_MKDIR => MutationKind::Mkdir,
-                SYS_UNLINK => MutationKind::Unlink,
-                _ => MutationKind::Rmdir,
+        SYS_FCNTL => {
+            let fd = request.arg(0);
+            match request.arg(1) {
+                F_GETFD => Ok(usize::from(process::current_fd_cloexec(fd, None)?)),
+                F_SETFD if request.arg(2) & !FD_CLOEXEC == 0 => {
+                    process::current_fd_cloexec(fd, Some(request.arg(2) != 0))?;
+                    Ok(0)
+                }
+                _ => Err(errno::EINVAL),
+            }
+        }
+        SYS_OPENAT => {
+            let raw = request.arg(2);
+            let flags = flags(raw & !O_CLOEXEC)?;
+            // One user thread owns this table, so the slot stays free across
+            // waits. Check capacity before any create or truncate side effect.
+            process::current_next_fd()?;
+            let path = copy_path(request.arg(1))?;
+            let base = path_base(request.arg(0) as isize, &path)?;
+            let description = open(namespace()?, base, &path, flags)?;
+            process::install_current_fd(
+                &mut Some(Arc::new(Descriptor::Vfs(description))),
+                raw & O_CLOEXEC != 0,
+            )
+        }
+        SYS_MKDIRAT | SYS_UNLINKAT => {
+            let operation = match (request.number(), request.arg(2)) {
+                (SYS_MKDIRAT, _) => MutationKind::Mkdir,
+                (_, 0) => MutationKind::Unlink,
+                (_, AT_REMOVEDIR) => MutationKind::Rmdir,
+                _ => return Err(errno::EINVAL),
             };
-
-            namespace()?.mutate(process::current_cwd_dir()?, &path, operation)?;
+            let path = copy_path(request.arg(1))?;
+            let base = path_base(request.arg(0) as isize, &path)?;
+            namespace()?.mutate(base, &path, operation)?;
             Ok(0)
         }
         SYS_MOUNT => {
@@ -86,23 +135,10 @@ fn execute(context: &mut ActiveContext<'_>, request: SyscallRequest) -> Result<u
             )?;
             Ok(0)
         }
-        SYS_OPEN | SYS_CHDIR | SYS_EXECVE => {
-            let open_flags = if request.number() == SYS_OPEN {
-                let flags = flags(request.arg(1))?;
-                // One user thread owns this table, so this slot stays free over
-                // waits. No backend side effect may precede this capacity check.
-                process::current_next_fd()?;
-                Some(flags)
-            } else {
-                None
-            };
+        SYS_CHDIR | SYS_EXECVE => {
             let path = copy_path(request.arg(0))?;
             let cwd = process::current_cwd_dir()?;
-
-            if let Some(flags) = open_flags {
-                let description = open(namespace()?, cwd, &path, flags)?;
-                process::install_current_fd(&mut Some(Arc::new(Descriptor::Vfs(description))))
-            } else if request.number() == SYS_CHDIR {
+            if request.number() == SYS_CHDIR {
                 let location = namespace()?.resolve(cwd, &path, OpenFlags::default())?;
                 process::set_current_cwd(location)?;
                 Ok(0)
@@ -119,13 +155,10 @@ fn execute(context: &mut ActiveContext<'_>, request: SyscallRequest) -> Result<u
                 if file.location().node().kind == Kind::Directory {
                     return Err(errno::EACCES);
                 }
+                let executable = file.location().path()?;
                 let args = {
                     let _copy = PreemptGuard::enter();
-                    process::copy_exec_args_from_user(
-                        file.location().path(),
-                        request.arg(1),
-                        request.arg(2),
-                    )?
+                    process::copy_exec_args_from_user(&executable, request.arg(1), request.arg(2))?
                 };
                 let image = read_file(&file)?;
                 process::execve_current(context, &image, args)?;
@@ -138,53 +171,30 @@ fn execute(context: &mut ActiveContext<'_>, request: SyscallRequest) -> Result<u
             if whence > 2 {
                 return Err(errno::EINVAL);
             }
-            transfer(
-                request,
-                IoTransaction::new(
-                    &description,
-                    Operation::Seek {
-                        current: 0,
-                        displacement: request.arg(1) as i64,
-                        whence: whence as u8,
-                    },
-                    0,
-                )?,
-            )
-        }
-        SYS_READ | SYS_WRITE | SYS_GETDENTS64 | SYS_FSYNC => {
-            let count = if request.number() == SYS_FSYNC {
-                0
-            } else {
-                request.arg(2)
-            };
-            if count > isize::MAX as usize {
-                return Err(errno::EINVAL);
+            match &*description {
+                Descriptor::Vfs(file) => file.seek(request.arg(1) as i64, whence as u8),
+                Descriptor::Endpoint(_) => Err(errno::ESPIPE),
             }
-            // A directory call emits one bounded record, not the caller's
-            // complete buffer. Regular read/write lease the requested size.
-            let count = if request.number() == SYS_GETDENTS64 {
-                count.min(DIRENT_BUFFER_BYTES)
-            } else {
-                count
-            };
-            if request.number() == SYS_GETDENTS64 && count == 0 {
+        }
+        SYS_FSYNC => {
+            match &*process::current_fd(request.arg(0))? {
+                Descriptor::Vfs(file) => file.sync()?,
+                Descriptor::Endpoint(_) => return Err(errno::EINVAL),
+            }
+            Ok(0)
+        }
+        SYS_READ | SYS_WRITE | SYS_GETDENTS64 => {
+            let count = request.arg(2);
+            if count > isize::MAX as usize || (request.number() == SYS_GETDENTS64 && count == 0) {
                 return Err(errno::EINVAL);
             }
             let description = process::current_fd(request.arg(0))?;
-            let operation = match request.number() {
-                SYS_WRITE => Operation::Write {
-                    offset: 0,
-                    append: false,
-                },
-                SYS_READ => Operation::Read {
-                    offset: 0,
-                    limit: count,
-                },
-                SYS_FSYNC => Operation::Sync,
-                _ => Operation::Readdir { offset: 0 },
+            let direction = match request.number() {
+                SYS_WRITE => Transfer::Write,
+                SYS_READ => Transfer::Read,
+                _ => Transfer::Readdir,
             };
-
-            transfer(request, IoTransaction::new(&description, operation, count)?)
+            transfer(request, IoTransaction::new(&description, direction, count)?)
         }
         _ => Err(errno::ENOSYS),
     }
@@ -202,55 +212,11 @@ fn transfer(request: SyscallRequest, mut transaction: IoTransaction<'_>) -> Resu
         let _copy = PreemptGuard::enter();
         user::validate_user_write_range(request.arg(1), length).map_err(copy_errno)?;
     }
-    let reply = transaction.execute()?;
-    let count = match reply {
-        Reply::Done if request.number() == SYS_FSYNC => 0,
-        Reply::Position(position) if request.number() == SYS_LSEEK => {
-            // Negative syscall results encode errno, not offsets.
-            isize::try_from(position).map_err(|_| errno::EOVERFLOW)? as usize
-        }
-        _ if request.number() == SYS_LSEEK => return Err(errno::EIO),
-        Reply::Io { count, .. } => {
-            if request.number() == SYS_READ {
-                let _copy = PreemptGuard::enter();
-                user::copy_to_user(request.arg(1), &transaction.buffer()[..count])
-                    .map_err(copy_errno)?;
-            }
-            count
-        }
-        Reply::Entry(None) => return Ok(0),
-        Reply::Entry(Some(entry)) => {
-            if entry.name.is_empty()
-                || entry.name.len() > NAME_MAX
-                || entry.name.contains(&0)
-                || entry.name.contains(&b'/')
-            {
-                return Err(errno::EIO);
-            }
-            // A single record is a valid bounded partial directory read.
-            // It also keeps an unencodable record out of committed offsets.
-            let kind = if entry.node.kind == Kind::Directory {
-                4
-            } else {
-                8
-            };
-            let offset = i64::try_from(transaction.next_offset().ok_or(errno::EOVERFLOW)?)
-                .map_err(|_| errno::EOVERFLOW)?;
-            let length = encode_dirent64(
-                transaction.buffer_mut(),
-                entry.node.id,
-                offset,
-                kind,
-                &entry.name,
-            )
-            .ok_or(errno::EINVAL)?;
-            let _copy = PreemptGuard::enter();
-            user::copy_to_user(request.arg(1), &transaction.buffer()[..length])
-                .map_err(copy_errno)?;
-            length
-        }
-        _ => return Err(errno::EIO),
-    };
+    let count = transaction.execute()?.count;
+    if matches!(request.number(), SYS_READ | SYS_GETDENTS64) {
+        let _copy = PreemptGuard::enter();
+        user::copy_to_user(request.arg(1), &transaction.buffer()[..count]).map_err(copy_errno)?;
+    }
     transaction.commit();
 
     Ok(count)

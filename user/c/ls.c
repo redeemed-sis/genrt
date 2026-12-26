@@ -1,9 +1,10 @@
 #include <errno.h>
 #include <stdio.h>
-#include <stdlib.h>
+#include <dirent.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <time.h>
-#include "file_io.h"
+#include <unistd.h>
 
 static int error(const char *name, const char *message) {
     dprintf(STDERR_FILENO, "ls: %s: %s\n", name, message);
@@ -34,46 +35,40 @@ static int print_long(const char *name, const struct stat *st) {
                   date, name) < 0 ? error(name, "cannot write") : 0;
 }
 
-static int list_dir(int fd, const char *path, char *buffer, int detailed) {
+static int list_dir(DIR *dir, const char *path, int detailed) {
     int failed = 0;
     for (;;) {
-        long n = getdents64(fd, buffer, FILE_IO_SIZE);
-        if (n < 0 || n > FILE_IO_SIZE) return error(path, "cannot read");
-        if (n == 0) return failed;
-
-        size_t offset = 0;
-        while (offset < (size_t)n) {
-            const struct genrt_dirent64 *entry = next_dirent(buffer, (size_t)n, &offset);
-            if (!entry) return error(path, "bad dirent");
-            const char *name = entry->d_name;
-            if (!detailed) {
-                if (printf("%s\n", name) < 0) return error(path, "cannot write");
-                continue;
-            }
-            struct stat st;
-            if (fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) < 0)
-                failed = error(name, "cannot stat");
-            else
-                failed |= print_long(name, &st);
+        errno = 0;
+        struct dirent *entry = readdir(dir);
+        if (!entry) return errno ? error(path, "cannot read") : failed;
+        const char *name = entry->d_name;
+        if (!detailed) {
+            if (printf("%s\n", name) < 0) return error(path, "cannot write");
+            continue;
         }
+        struct stat st;
+        if (fstatat(dirfd(dir), name, &st, AT_SYMLINK_NOFOLLOW) < 0)
+            failed = error(name, "cannot stat");
+        else
+            failed |= print_long(name, &st);
     }
 }
 
-static int list_path(const char *path, char *buffer, int detailed) {
+static int list_path(const char *path, int detailed) {
     struct stat st;
     if (detailed) {
         if (lstat(path, &st) < 0) return error(path, "cannot stat");
         if (!S_ISDIR(st.st_mode)) return print_long(path, &st);
     }
-    int fd = open(path, O_RDONLY | O_DIRECTORY);
-    if (fd < 0) {
+    DIR *dir = opendir(path);
+    if (!dir) {
         /* Preserve plain directory listings without an extra metadata walk. */
         if (!detailed && errno == ENOTDIR && lstat(path, &st) == 0 && S_ISREG(st.st_mode))
             return printf("%s\n", path) < 0 ? error(path, "cannot write") : 0;
         return error(path, "cannot open");
     }
-    int failed = list_dir(fd, path, buffer, detailed);
-    if (close(fd) < 0) return error(path, "cannot close");
+    int failed = list_dir(dir, path, detailed);
+    if (closedir(dir) < 0) return error(path, "cannot close");
     return failed;
 }
 
@@ -85,12 +80,9 @@ int main(int argc, char **argv) {
         if (opt != 'l') return error("invalid option", "usage: ls [-l] [path ...]");
         detailed = 1;
     }
-    char *buffer = malloc(FILE_IO_SIZE);
-    if (!buffer) return error("listing", "out of memory");
-    int failed = optind == argc ? list_path(".", buffer, detailed) : 0;
+    int failed = optind == argc ? list_path(".", detailed) : 0;
     for (int i = optind; i < argc; i++)
-        failed |= list_path(argv[i], buffer, detailed);
-    free(buffer);
+        failed |= list_path(argv[i], detailed);
     if (fflush(stdout) != 0) failed = error("stdout", "cannot write");
     return failed;
 }

@@ -8,7 +8,6 @@
 #define SYS_READ 0
 #define SYS_WRITE 1
 #define SYS_EXIT 2
-#define SYS_OPEN 3
 #define SYS_CLOSE 4
 #define SYS_FORK 5
 #define SYS_EXECVE 6
@@ -28,15 +27,21 @@
 #define SYS_DUP 21
 #define SYS_DUP2 22
 #define SYS_MOUNT 23
-#define SYS_MKDIR 24
-#define SYS_UNLINK 25
-#define SYS_RMDIR 26
 #define SYS_LSEEK 27
 #define SYS_UART_OPEN 28
 #define SYS_BRK 29
 #define SYS_FSTAT 30
 #define SYS_FSTATAT 31
 #define SYS_FACCESSAT 32
+#define SYS_OPENAT 33
+#define SYS_MKDIRAT 34
+#define SYS_UNLINKAT 35
+#define SYS_FCNTL 36
+
+#define GENRT_F_GETFD 1
+#define GENRT_F_SETFD 2
+#define GENRT_FD_CLOEXEC 1
+#define GENRT_AT_REMOVEDIR 0x200
 
 #define GENRT_AT_FDCWD (-100L)
 #define GENRT_AT_SYMLINK_NOFOLLOW 0x100

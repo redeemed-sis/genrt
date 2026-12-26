@@ -1,11 +1,11 @@
 //! One logical lease per shared descriptor, including across kernel sleeps.
 use super::{
-    backend::{IO_CAPACITY, Kind, Operation, Reply, Request},
+    backend::{FileOps, IO_CAPACITY, Kind, Progress},
     fd::OpenDescription,
     slot::Slot,
 };
 use crate::errno::{self, Errno};
-use alloc::{boxed::Box, sync::Arc};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 
 /// Shared descriptor target. The outer Arc keeps every table slot one word.
 pub(crate) enum Descriptor {
@@ -35,7 +35,7 @@ impl Descriptor {
     }
 }
 
-/// Non-VFS endpoint. Execute may block in task context; lifecycle callbacks cannot.
+/// Non-VFS endpoint. Transfers may block in task context; lifecycle callbacks cannot.
 pub(crate) trait IoObject: Send + Sync {
     /// Revoke image-private resources on exit, fault or successful exec.
     /// # Returns
@@ -43,14 +43,23 @@ pub(crate) trait IoObject: Send + Sync {
     /// The process and descriptor table locks are not held.
     fn abandon(&self) {}
 
-    /// Execute once, without an endpoint or scheduler lock.
+    /// Fill leased staging once in task context; may sleep, never allocates.
     /// # Arguments
-    /// * `request` - Leased staging and operation, retained across sleeps.
+    /// * `out` - Bounded kernel destination.
     /// # Returns
-    /// Completed transfer, without per-call allocations.
+    /// Byte count.
     /// # Errors
     /// Endpoint access, timeout or transport failure.
-    fn execute(&self, request: &mut Request) -> Result<Reply, Errno>;
+    fn read(&self, out: &mut [u8]) -> Result<usize, Errno>;
+
+    /// Submit leased staging once in task context; may sleep, never allocates.
+    /// # Arguments
+    /// * `bytes` - Bounded kernel source.
+    /// # Returns
+    /// Accepted byte count.
+    /// # Errors
+    /// Endpoint access, timeout or transport failure.
+    fn write(&self, bytes: &[u8]) -> Result<usize, Errno>;
 
     /// Bound a single partial transfer to the endpoint's natural capacity.
     /// # Arguments
@@ -62,11 +71,52 @@ pub(crate) trait IoObject: Send + Sync {
 }
 
 pub(super) struct OpenState {
-    pub(super) offset: u64,
-    pub(super) request: Request,
+    offset: u64,
+    buffer: Vec<u8>,
+    pub(super) file: Option<Box<dyn FileOps>>,
 }
 
-/// Shared access policy, object and reusable request for a non-VFS endpoint.
+impl OpenState {
+    pub(super) fn new() -> Result<Box<Self>, Errno> {
+        let mut buffer = Vec::new();
+        buffer
+            .try_reserve_exact(IO_CAPACITY)
+            .map_err(|_| errno::ENOMEM)?;
+        Ok(Box::new(Self {
+            offset: 0,
+            buffer,
+            file: None,
+        }))
+    }
+    fn file(&mut self) -> &mut dyn FileOps {
+        self.file.as_deref_mut().expect("VFS description")
+    }
+}
+
+impl OpenDescription {
+    pub(super) fn seek(&self, displacement: i64, whence: u8) -> Result<usize, Errno> {
+        self.state.with(|state| {
+            let current = state.offset;
+            let position = if self.location().node().kind == Kind::Directory {
+                if displacement != 0 || whence != 0 {
+                    return Err(errno::EISDIR);
+                }
+                0
+            } else {
+                state.file().seek(current, displacement, whence)?
+            };
+            let result = isize::try_from(position).map_err(|_| errno::EOVERFLOW)?;
+            state.offset = position;
+            Ok(result as usize)
+        })
+    }
+
+    pub(super) fn sync(&self) -> Result<(), Errno> {
+        self.state.with(|state| state.file().sync())
+    }
+}
+
+/// Shared access policy, object and reusable staging for a non-VFS endpoint.
 pub(crate) struct Endpoint {
     object: Arc<dyn IoObject>,
     read: bool,
@@ -81,9 +131,8 @@ impl Endpoint {
     /// * `object` - Shared endpoint implementation without a VFS identity.
     /// * `read` - Read permission, checked even for zero-byte I/O.
     /// * `write` - Write permission, checked even for zero-byte I/O.
-    /// * `inherit` - True to share on fork and retain on exec; false for
+    /// * `inherit` - True for normal fork and close-on-exec rules; false for
     ///   endpoint ownership restricted to the opening process image.
-    /// * `request` - Prepared private state; staging is reserved here if needed.
     /// # Returns
     /// Shared descriptor with reusable storage. Allocates only in task context.
     /// # Errors
@@ -93,21 +142,13 @@ impl Endpoint {
         read: bool,
         write: bool,
         inherit: bool,
-        mut request: Request,
     ) -> Result<Arc<Descriptor>, Errno> {
-        if request.buffer.capacity() < IO_CAPACITY {
-            request
-                .buffer
-                .try_reserve_exact(IO_CAPACITY - request.buffer.len())
-                .map_err(|_| errno::ENOMEM)?;
-        }
         Ok(Arc::new(Descriptor::Endpoint(Box::new(Self {
             object,
             read,
             write,
             inherit,
-
-            state: Slot::new(Box::new(OpenState { offset: 0, request })),
+            state: Slot::new(OpenState::new()?),
         }))))
     }
 }
@@ -126,19 +167,31 @@ impl Target<'_> {
     }
 }
 
+/// Which permission and staging policy applies to this descriptor transfer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Transfer {
+    /// Stage file or endpoint bytes for copyout.
+    Read,
+    /// Copy input into leased staging before submission.
+    Write,
+    /// Pack whole directory records and commit their next cookie.
+    Readdir,
+}
+
 /// Keeps one offset and buffer exclusive through copyout. Drop always returns
 /// storage; only commit advances the shared position.
 pub(crate) struct IoTransaction<'a> {
     target: Target<'a>,
     lease: Option<Box<OpenState>>,
     next: Option<u64>,
+    transfer: Transfer,
 }
 
 impl<'a> IoTransaction<'a> {
-    /// Validate and lease a shared request. Task context only, may sleep.
+    /// Validate and lease a shared buffer. Task context only, may sleep.
     /// # Arguments
     /// * `descriptor` - Pinned target held across the entire transfer.
-    /// * `operation` - Descriptor operation with offsets supplied by the lease.
+    /// * `transfer` - Descriptor operation with offsets supplied by the lease.
     /// * `length` - Requested staging size, clipped to endpoint capacity.
     /// # Returns
     /// Exclusive transaction; staging only grows beyond its retained capacity.
@@ -147,168 +200,127 @@ impl<'a> IoTransaction<'a> {
     /// Access, type or operation errors, or ENOMEM for staging growth.
     pub(crate) fn new(
         descriptor: &'a Descriptor,
-        operation: Operation,
+        transfer: Transfer,
         length: usize,
     ) -> Result<Self, Errno> {
         match descriptor {
-            Descriptor::Vfs(description) => Self::file(description, operation, length),
+            Descriptor::Vfs(description) => Self::file(description, transfer, length),
             Descriptor::Endpoint(endpoint) => {
-                let read = match operation {
-                    Operation::Read { .. } if endpoint.read => true,
-                    Operation::Write { .. } if endpoint.write => false,
-                    Operation::Read { .. } | Operation::Write { .. } => return Err(errno::EBADF),
-                    Operation::Readdir { .. } => return Err(errno::ENOTDIR),
-                    Operation::Seek { .. } => return Err(errno::ESPIPE),
-                    _ => return Err(errno::EINVAL),
+                let read = match transfer {
+                    Transfer::Read if endpoint.read => true,
+                    Transfer::Write if endpoint.write => false,
+                    Transfer::Readdir => return Err(errno::ENOTDIR),
+                    _ => return Err(errno::EBADF),
                 };
                 let length = endpoint.object.transfer_len(read, length).min(length);
-
-                Self::acquire(Target::Endpoint(endpoint), operation, length)
+                Self::acquire(Target::Endpoint(endpoint), transfer, length)
             }
         }
     }
 
     pub(super) fn file(
         description: &'a OpenDescription,
-        operation: Operation,
+        transfer: Transfer,
         length: usize,
     ) -> Result<Self, Errno> {
-        let kind = description.location().node().kind;
-        match operation {
-            Operation::Read { .. } => {
-                if !description.flags.read {
-                    return Err(errno::EBADF);
-                }
-                if kind == Kind::Directory {
-                    return Err(errno::EISDIR);
-                }
+        let directory = description.location().node().kind == Kind::Directory;
+        match transfer {
+            Transfer::Read | Transfer::Readdir if !description.flags.read => {
+                return Err(errno::EBADF);
             }
-            Operation::Write { .. } => {
-                if !description.flags.write {
-                    return Err(errno::EBADF);
-                }
-                if kind == Kind::Directory {
-                    return Err(errno::EISDIR);
-                }
-            }
-            Operation::Readdir { .. } => {
-                if !description.flags.read {
-                    return Err(errno::EBADF);
-                }
-                if kind != Kind::Directory {
-                    return Err(errno::ENOTDIR);
-                }
-            }
-            Operation::Truncate { .. } => {
-                if !description.flags.write {
-                    return Err(errno::EBADF);
-                }
-                if kind == Kind::Directory {
-                    return Err(errno::EISDIR);
-                }
-            }
-            Operation::Seek { .. } if kind == Kind::Directory => return Err(errno::EISDIR),
-            Operation::Seek { .. } | Operation::Sync | Operation::Stat => {}
-            _ => return Err(errno::EINVAL),
+            Transfer::Write if !description.flags.write => return Err(errno::EBADF),
+            Transfer::Read | Transfer::Write if directory => return Err(errno::EISDIR),
+            Transfer::Readdir if !directory => return Err(errno::ENOTDIR),
+            Transfer::Readdir if length == 0 => return Err(errno::EINVAL),
+            _ => {}
         }
-
-        Self::acquire(Target::File(description), operation, length)
+        Self::acquire(Target::File(description), transfer, length)
     }
 
-    fn acquire(target: Target<'a>, mut operation: Operation, length: usize) -> Result<Self, Errno> {
+    fn acquire(target: Target<'a>, transfer: Transfer, length: usize) -> Result<Self, Errno> {
         let mut tx = Self {
             target,
+            transfer,
             lease: None,
             next: None,
         };
-        if length == 0 && matches!(operation, Operation::Read { .. } | Operation::Write { .. }) {
-            return Ok(tx);
-        }
-        let state = tx.lease.insert(tx.target.slot().take());
-        let request = &mut state.request;
-        if length > request.buffer.capacity() {
-            request
-                .buffer
-                .try_reserve_exact(length - request.buffer.len())
-                .map_err(|_| errno::ENOMEM)?;
-        }
-        request.buffer.resize(length, 0);
-        match &mut operation {
-            Operation::Read { offset, limit } => {
-                *offset = state.offset;
-                *limit = length;
+        if length != 0 {
+            let state = tx.lease.insert(tx.target.slot().take());
+            if length > state.buffer.capacity() {
+                state
+                    .buffer
+                    .try_reserve_exact(length - state.buffer.len())
+                    .map_err(|_| errno::ENOMEM)?;
             }
-            Operation::Readdir { offset } => *offset = state.offset,
-            Operation::Write { offset, append } => {
-                *offset = state.offset;
-                if let Target::File(file) = tx.target {
-                    *append = file.flags.append;
-                }
-            }
-            Operation::Seek { current, .. } => *current = state.offset,
-            _ => {}
+            state.buffer.resize(length, 0);
         }
-        request.operation = operation;
         Ok(tx)
     }
 
     pub(super) fn consuming_read_len(&self) -> Option<usize> {
-        let request = &self.lease.as_ref()?.request;
-        (matches!(self.target, Target::Endpoint(_))
-            && matches!(request.operation, Operation::Read { .. }))
-        .then_some(request.buffer.len())
+        (matches!(self.target, Target::Endpoint(_)) && self.transfer == Transfer::Read)
+            .then_some(self.lease.as_ref()?.buffer.len())
     }
 
-    /// Submit the staged operation once, without an owner lock.
+    /// Perform the selected transfer once with exclusive staging. May sleep.
     /// # Returns
-    /// Completed reply, possibly after blocking. Small I/O reuses staging.
+    /// Confirmed progress, staged for commit after copyout.
     /// # Errors
-    /// Backend errors or EIO for malformed transfer counts.
-    pub(crate) fn execute(&mut self) -> Result<Reply, Errno> {
-        let Some(state) = self.lease.as_mut() else {
-            return Ok(Reply::Io { count: 0, next: 0 });
+    /// Backend errors or EIO for excess byte counts.
+    pub(crate) fn execute(&mut self) -> Result<Progress, Errno> {
+        let Some(state) = self.lease.as_deref_mut() else {
+            return Ok(Progress { count: 0, next: 0 });
         };
-        let request = &mut state.request;
-        let reply = match self.target {
-            Target::File(file) => file.location().execute(request)?,
-            Target::Endpoint(endpoint) => match endpoint.object.execute(request)? {
-                reply @ Reply::Io { .. } => reply,
-                _ => return Err(errno::EIO),
-            },
+        let progress = match self.target {
+            Target::File(description) => {
+                let file = state.file.as_deref_mut().expect("VFS description");
+                match self.transfer {
+                    Transfer::Read => file.read(state.offset, &mut state.buffer)?,
+                    Transfer::Write => {
+                        file.write(state.offset, description.flags.append, &state.buffer)?
+                    }
+                    Transfer::Readdir => file.readdir(state.offset, &mut state.buffer)?,
+                }
+            }
+            Target::Endpoint(endpoint) => {
+                let count = match self.transfer {
+                    Transfer::Read => endpoint.object.read(&mut state.buffer)?,
+                    Transfer::Write => endpoint.object.write(&state.buffer)?,
+                    Transfer::Readdir => return Err(errno::ENOTDIR),
+                };
+                Progress { count, next: 0 }
+            }
         };
-        self.next = match &reply {
-            Reply::Io { count, .. } if *count > request.buffer.len() => return Err(errno::EIO),
-            _ if matches!(self.target, Target::Endpoint(_)) => None,
-            Reply::Io { next, .. } | Reply::Position(next) => Some(*next),
-            Reply::Entry(Some(_)) => state.offset.checked_add(1),
-            _ => None,
-        };
-        Ok(reply)
+        if progress.count > state.buffer.len() {
+            return Err(errno::EIO);
+        }
+        if matches!(self.target, Target::File(_)) {
+            self.next = Some(progress.next);
+        }
+        Ok(progress)
     }
 
     /// Borrow staging without blocking or allocating.
     /// # Returns
     /// Current staging slice. Only the returned byte count is valid output.
     pub(crate) fn buffer(&self) -> &[u8] {
-        self.lease.as_ref().map_or(&[], |s| &s.request.buffer)
+        self.lease.as_ref().map_or(&[], |s| &s.buffer)
     }
 
     /// Borrow the exclusive staging area without blocking or allocating.
     /// # Returns
-    /// Writable bytes for copy-in or directory encoding.
+    /// Writable bytes for copy-in.
     pub(crate) fn buffer_mut(&mut self) -> &mut [u8] {
-        self.lease
-            .as_mut()
-            .map_or(&mut [], |s| &mut s.request.buffer)
+        self.lease.as_mut().map_or(&mut [], |s| &mut s.buffer)
     }
 
     #[cfg(test)]
     pub(super) fn staging_identity(&self) -> Option<(usize, usize, usize)> {
         self.lease.as_ref().map(|state| {
             (
-                &state.request as *const Request as usize,
-                state.request.buffer.as_ptr() as usize,
-                state.request.buffer.capacity(),
+                &**state as *const OpenState as usize,
+                state.buffer.as_ptr() as usize,
+                state.buffer.capacity(),
             )
         })
     }
@@ -320,14 +332,6 @@ impl<'a> IoTransaction<'a> {
         if let Some(next) = self.next.take() {
             self.lease.as_mut().unwrap().offset = next;
         }
-    }
-
-    /// Query the staged next position after a backend completion.
-    /// # Returns
-    /// Next position or none for an operation without a position change.
-    /// No allocation, blocking, or lock acquisition.
-    pub(super) fn next_offset(&self) -> Option<u64> {
-        self.next
     }
 }
 
@@ -349,17 +353,17 @@ mod tests {
         drops: Arc<AtomicUsize>,
     }
     impl IoObject for Probe {
-        fn execute(&self, request: &mut Request) -> Result<Reply, Errno> {
+        fn read(&self, out: &mut [u8]) -> Result<usize, Errno> {
             self.calls.fetch_add(1, Ordering::Relaxed);
-            if matches!(request.operation, Operation::Read { .. }) {
-                request.buffer.fill(b'x');
-            } else if request.buffer[0] == 0 {
+            out.fill(b'x');
+            Ok(out.len())
+        }
+        fn write(&self, bytes: &[u8]) -> Result<usize, Errno> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            if bytes[0] == 0 {
                 return Err(errno::EIO);
             }
-            Ok(Reply::Io {
-                count: request.buffer.len(),
-                next: 0,
-            })
+            Ok(bytes.len())
         }
         fn transfer_len(&self, _: bool, requested: usize) -> usize {
             requested.min(IO_CAPACITY)
@@ -378,14 +382,7 @@ mod tests {
             calls: AtomicUsize::new(0),
             drops: drops.clone(),
         });
-        let descriptor = Endpoint::descriptor(
-            object.clone(),
-            read,
-            write,
-            true,
-            Request::new(Operation::Sync),
-        )
-        .unwrap();
+        let descriptor = Endpoint::descriptor(object.clone(), read, write, true).unwrap();
         (descriptor, object, drops)
     }
 
@@ -424,53 +421,29 @@ mod tests {
 
         let (_, allocations) = crate::test_arch_stubs::allocations(|| {
             let fd = child.get(1).unwrap();
-            let mut tx = IoTransaction::new(
-                &fd,
-                Operation::Read {
-                    offset: 0,
-                    limit: 4,
-                },
-                4,
-            )
-            .unwrap();
-            assert!(matches!(tx.execute(), Ok(Reply::Io { count: 4, .. })));
+            let mut tx = IoTransaction::new(&fd, Transfer::Read, 4).unwrap();
+            assert!(matches!(tx.execute(), Ok(Progress { count: 4, .. })));
             assert_eq!(tx.buffer(), b"xxxx");
         });
         assert_eq!(allocations, (0, 0, 0));
         assert_eq!(
             core::mem::size_of::<FdTable>(),
-            MAX_FDS * core::mem::size_of::<usize>()
+            (MAX_FDS + 1) * core::mem::size_of::<usize>()
         );
     }
 
     #[test]
     fn endpoint_rights_and_failed_io_keep_the_same_staging() {
         let (fd, object, _) = fixture(false, true);
-        let write = |len| {
-            IoTransaction::new(
-                &fd,
-                Operation::Write {
-                    offset: 0,
-                    append: false,
-                },
-                len,
-            )
-        };
+        let write = |len| IoTransaction::new(&fd, Transfer::Write, len);
         let (_, counts) = crate::test_arch_stubs::allocations(|| {
             assert!(matches!(
-                IoTransaction::new(
-                    &fd,
-                    Operation::Read {
-                        offset: 0,
-                        limit: 0
-                    },
-                    0
-                ),
+                IoTransaction::new(&fd, Transfer::Read, 0),
                 Err(errno::EBADF)
             ));
             assert!(matches!(
                 write(0).unwrap().execute(),
-                Ok(Reply::Io { count: 0, .. })
+                Ok(Progress { count: 0, .. })
             ));
             let mut first = write(1).unwrap();
             let identity = first.staging_identity().unwrap();
@@ -481,7 +454,7 @@ mod tests {
             retry.buffer_mut().fill(42);
             assert!(matches!(
                 retry.execute(),
-                Ok(Reply::Io {
+                Ok(Progress {
                     count: IO_CAPACITY,
                     ..
                 })

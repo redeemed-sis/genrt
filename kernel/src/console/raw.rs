@@ -7,10 +7,7 @@ use super::{
 };
 use crate::{
     errno::{self, Errno},
-    fs::{
-        backend::{Operation, Reply, Request},
-        io::{Descriptor, Endpoint, IoObject},
-    },
+    fs::io::{Descriptor, Endpoint, IoObject},
     time,
 };
 use alloc::sync::Arc;
@@ -115,6 +112,18 @@ impl Session {
     }
 }
 
+impl Session {
+    fn finish_io(&self, result: Result<usize, IoFailure>) -> Result<usize, Errno> {
+        result.map_err(|failure| match failure {
+            IoFailure::Keep(error) => error,
+            IoFailure::Revoke(error) => {
+                self.release(true);
+                error
+            }
+        })
+    }
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         self.release(false);
@@ -126,20 +135,11 @@ impl IoObject for Session {
         self.release(true);
     }
 
-    fn execute(&self, request: &mut Request) -> Result<Reply, Errno> {
-        let result = match request.operation {
-            Operation::Read { .. } => self.read(&mut request.buffer),
-            Operation::Write { .. } => self.write(&request.buffer),
-            _ => return Err(errno::EINVAL),
-        };
-        match result {
-            Ok(count) => Ok(Reply::Io { count, next: 0 }),
-            Err(IoFailure::Keep(error)) => Err(error),
-            Err(IoFailure::Revoke(error)) => {
-                self.release(true);
-                Err(error)
-            }
-        }
+    fn read(&self, out: &mut [u8]) -> Result<usize, Errno> {
+        self.finish_io(Session::read(self, out))
+    }
+    fn write(&self, bytes: &[u8]) -> Result<usize, Errno> {
+        self.finish_io(Session::write(self, bytes))
     }
 
     fn transfer_len(&self, _read: bool, requested: usize) -> usize {
@@ -233,11 +233,5 @@ pub(crate) fn open_raw(
     console.raw_activity = false;
     console.transition(Phase::Active { id, emergency });
     drop(console);
-    Endpoint::descriptor(
-        Arc::new(session),
-        true,
-        true,
-        false,
-        Request::new(Operation::Sync),
-    )
+    Endpoint::descriptor(Arc::new(session), true, true, false)
 }

@@ -1,6 +1,13 @@
 use alloc::{sync::Arc, vec::Vec};
 
-use super::backend::Attributes;
+use super::{
+    backend::{
+        Attributes, Backend, Child, FileOps, IO_CAPACITY, Kind, Node, OpenFlags, Progress, Stat,
+        seek_position,
+    },
+    inode::{Dentry, Inode},
+};
+use crate::errno::{self, Errno};
 use crate::sync::OncePublication;
 
 /// File entry discovered in the mounted readonly ramfs.
@@ -396,160 +403,108 @@ fn ramfs() -> Option<&'static MountedRamfs> {
 /// Clone the root backend instance after initramfs indexing.
 /// # Returns
 /// Pinned instance or none before mount; no allocation or blocking.
-pub(crate) fn root_backend() -> Option<Arc<dyn super::backend::Backend>> {
-    RAMFS
-        .get()
-        .map(|fs| fs.clone() as Arc<dyn super::backend::Backend>)
+pub(crate) fn root_backend() -> Option<Arc<MountedRamfs>> {
+    RAMFS.get().cloned()
 }
 
-impl super::backend::Backend for MountedRamfs {
-    fn root(&self) -> super::backend::Node {
-        super::backend::Node {
-            id: dir_ino(self.lookup_dir(b"/").unwrap()),
-            kind: super::backend::Kind::Directory,
+impl RamDirEntry {
+    fn node(&self) -> Node {
+        Node {
+            id: self.ino,
+            kind: match self.kind {
+                DirEntryKind::Directory => Kind::Directory,
+                DirEntryKind::File => Kind::File,
+            },
         }
     }
+}
 
-    fn check_search(&self, directory: super::backend::Node) -> Result<(), crate::errno::Errno> {
-        node_index(directory)
-            .and_then(|i| self.dirs.get(i))
-            .ok_or(crate::errno::ENOTDIR)?
-            .attrs
-            .check(1)
+impl Backend for MountedRamfs {
+    type InodeData = usize;
+    type Open = Arc<Inode<Self>>;
+
+    fn root(&self) -> (Node, usize) {
+        let index = self.lookup_dir(b"/").unwrap();
+        (
+            Node {
+                id: dir_ino(index),
+                kind: Kind::Directory,
+            },
+            index,
+        )
     }
 
-    fn execute(
-        &self,
-        target: super::backend::Node,
-        request: &mut super::backend::Request,
-    ) -> Result<super::backend::Reply, crate::errno::Errno> {
-        use super::backend::{DirEntry, Kind, Node, Operation, Reply, Stat, seek_position};
-        use crate::errno;
-        let node = target;
-        let Some(index) = node_index(node) else {
-            return Err(errno::ENOENT);
-        };
-        let size = if node.kind == Kind::File {
-            self.files.get(index).map(|f| f.data.len() as u64)
-        } else {
-            self.dirs.get(index).map(|_| 0)
-        };
+    fn check_search(&self, directory: &Inode<Self>) -> Result<(), Errno> {
+        self.dirs[directory.data].attrs.check(1)
+    }
 
-        let size = size.ok_or(errno::ENOENT)?;
-        match &request.operation {
-            Operation::Lookup(name) | Operation::CreateExclusive(name) => {
-                if node.kind != Kind::Directory {
-                    return Err(errno::ENOTDIR);
-                }
-                let directory = &self.dirs[index];
-                let mut path = directory.path.clone();
-                if path != b"/" {
-                    path.push(b'/');
-                }
-                path.extend_from_slice(name);
-                let found = if let Some(i) = self.lookup_dir(&path) {
-                    Some(Node {
-                        id: dir_ino(i),
-                        kind: Kind::Directory,
-                    })
-                } else {
-                    self.lookup_file(&path).map(|i| Node {
-                        id: file_ino(i),
-                        kind: Kind::File,
-                    })
-                };
-                if matches!(request.operation, Operation::CreateExclusive(_)) {
-                    Err(if found.is_some() {
-                        errno::EEXIST
-                    } else {
-                        errno::EROFS
-                    })
-                } else {
-                    found.map(Reply::Node).ok_or(errno::ENOENT)
-                }
-            }
-            Operation::Open(flags) => {
-                if flags.write || flags.create || flags.truncate || flags.append {
-                    Err(errno::EROFS)
-                } else {
-                    Ok(Reply::Done)
-                }
-            }
-            Operation::Read { offset, limit } => {
-                if node.kind == Kind::Directory {
-                    return Err(errno::EISDIR);
-                }
-                let data = self.files[index].data;
-                let start = usize::try_from(*offset)
-                    .unwrap_or(usize::MAX)
-                    .min(data.len());
-                let count = (*limit).min(request.buffer.len()).min(data.len() - start);
-                request.buffer[..count].copy_from_slice(&data[start..start + count]);
-                Ok(Reply::Io {
-                    count,
-                    next: offset.checked_add(count as u64).ok_or(errno::EOVERFLOW)?,
-                })
-            }
-            Operation::Readdir { offset } => {
-                if node.kind != Kind::Directory {
-                    return Err(errno::ENOTDIR);
-                }
-                let entry = usize::try_from(*offset)
-                    .ok()
-                    .and_then(|i| self.dirs[index].entries.get(i));
-                let entry = entry.map(|entry| {
-                    let mut path = self.dirs[index].path.clone();
-                    if path != b"/" {
-                        path.push(b'/');
-                    }
-                    path.extend_from_slice(&entry.name);
-                    let node = match entry.kind {
-                        DirEntryKind::File => Node {
-                            id: file_ino(self.lookup_file(&path).unwrap()),
-                            kind: Kind::File,
-                        },
-                        DirEntryKind::Directory => Node {
-                            id: dir_ino(self.lookup_dir(&path).unwrap()),
-                            kind: Kind::Directory,
-                        },
-                    };
-                    DirEntry {
-                        name: entry.name.clone(),
-                        node,
-                    }
-                });
-                Ok(Reply::Entry(entry))
-            }
-            Operation::Mkdir(_)
-            | Operation::Remove { .. }
-            | Operation::Create(_)
-            | Operation::Truncate { .. }
-            | Operation::Write { .. } => Err(errno::EROFS),
-            Operation::Seek {
-                current,
-                displacement,
-                whence,
-            } => seek_position(*current, size, *displacement, *whence),
-            Operation::Stat => Ok(Reply::Stat(Stat {
-                node,
-                size,
-                readonly: true,
-                blocks: 0,
-                block_size: super::backend::IO_CAPACITY as u32,
-                attrs: match node.kind {
-                    Kind::File => self.files[index].attrs,
-                    Kind::Directory => self.dirs[index].attrs,
-                },
-            })),
-            Operation::Sync => Ok(Reply::Done),
+    fn lookup(&self, parent: &Inode<Self>, name: &[u8]) -> Result<Child<usize>, Errno> {
+        let entries = &self.dirs[parent.data].entries;
+        let index = entries
+            .binary_search_by(|e| e.name.as_slice().cmp(name))
+            .map_err(|_| errno::ENOENT)?;
+        let node = entries[index].node();
+        Ok(Child {
+            node,
+            data: node_index(node).ok_or(errno::EIO)?,
+            name: name.to_vec(),
+        })
+    }
+
+    fn open(
+        &self,
+        inode: Arc<Inode<Self>>,
+        _: &Dentry,
+        flags: OpenFlags,
+    ) -> Result<Self::Open, Errno> {
+        if flags.write || flags.create || flags.truncate || flags.append {
+            return Err(errno::EROFS);
         }
+        Ok(inode)
     }
 
-    fn close(
-        &self,
-        _node: super::backend::Node,
-        _state: Option<alloc::boxed::Box<dyn core::any::Any + Send>>,
-    ) {
+    fn stat(&self, inode: &Inode<Self>) -> Result<Stat, Errno> {
+        let (size, attrs) = match inode.node.kind {
+            Kind::Directory => (0, self.dirs[inode.data].attrs),
+            Kind::File => {
+                let file = &self.files[inode.data];
+                (file.data.len() as u64, file.attrs)
+            }
+        };
+        Ok(Stat {
+            node: inode.node,
+            size,
+            attrs,
+            readonly: true,
+            blocks: 0,
+            block_size: IO_CAPACITY as u32,
+        })
+    }
+}
+
+impl FileOps for Arc<Inode<MountedRamfs>> {
+    fn read(&mut self, offset: u64, out: &mut [u8]) -> Result<Progress, Errno> {
+        let bytes = self.backend().files[self.data].data;
+        let start = usize::try_from(offset)
+            .unwrap_or(usize::MAX)
+            .min(bytes.len());
+        let count = out.len().min(bytes.len() - start);
+        out[..count].copy_from_slice(&bytes[start..start + count]);
+        Ok(Progress {
+            count,
+            next: offset + count as u64,
+        })
+    }
+    fn readdir(&mut self, offset: u64, out: &mut [u8]) -> Result<Progress, Errno> {
+        let entries = self.backend().dirs[self.data]
+            .entries
+            .iter()
+            .map(|e| (e.name.as_slice(), e.node()));
+        super::dirent::batch(out, offset, entries, Ok)
+    }
+    fn seek(&mut self, current: u64, displacement: i64, whence: u8) -> Result<u64, Errno> {
+        let size = self.backend().files[self.data].data.len() as u64;
+        seek_position(current, size, displacement, whence)
     }
 }
 

@@ -65,12 +65,14 @@ pub(crate) fn current_next_fd() -> Result<usize, Errno> {
 /// Install a staged VFS/endpoint target by bounded ownership transfer only.
 /// # Arguments
 /// * `description` - Taken only on success; caller drops failures outside locks.
+/// * `cloexec` - Close this slot at successful image replacement.
 /// # Returns
 /// Lowest free descriptor, without callbacks or allocation.
 /// # Errors
 /// `EBADF` outside process, `EMFILE` for capacity.
 pub(crate) fn install_current_fd(
     description: &mut Option<Arc<Descriptor>>,
+    cloexec: bool,
 ) -> Result<usize, Errno> {
     let pid = current_process_id().ok_or(errno::EBADF)?;
     table_mut()
@@ -80,7 +82,27 @@ pub(crate) fn install_current_fd(
         .resources
         .files
         .fds
-        .install(description)
+        .install_with_flags(description, cloexec)
+}
+
+/// Query or replace one process-local descriptor flag under table ownership.
+/// # Arguments
+/// * `fd` - Current process descriptor.
+/// * `set` - New close-on-exec bit, or None for a query.
+/// # Returns
+/// Resulting bit; no allocation, blocking or callbacks.
+/// # Errors
+/// `EBADF` outside a process or for an invalid descriptor.
+pub(crate) fn current_fd_cloexec(fd: usize, set: Option<bool>) -> Result<bool, Errno> {
+    let pid = current_process_id().ok_or(errno::EBADF)?;
+    table_mut()
+        .slot_mut(pid)
+        .ok_or(errno::EBADF)?
+        .process
+        .resources
+        .files
+        .fds
+        .cloexec(fd, set)
 }
 
 /// Clone a shared descriptor without callbacks or allocation.

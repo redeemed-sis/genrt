@@ -1,6 +1,6 @@
 //! Descriptor tables and shared open descriptions.
 use super::{
-    backend::{IO_CAPACITY, Kind, OpenFlags, Operation, Reply, Request},
+    backend::{Kind, OpenFlags},
     io::{Descriptor, OpenState},
     slot::Slot,
     vfs::{Location, Namespace},
@@ -9,13 +9,15 @@ use crate::errno::{self, Errno};
 use alloc::{boxed::Box, sync::Arc};
 
 pub(crate) const MAX_FDS: usize = 32;
+const _: () = assert!(MAX_FDS <= u32::BITS as usize);
 
 /// Reference-counted open description. Fork shares this exact offset/private state.
 /// Its short lock only transfers ownership; callbacks and usercopy run unlocked.
 pub(crate) struct OpenDescription {
+    // Release private state while the namespace binding is still pinned.
+    pub(super) state: Slot<Box<OpenState>>,
     location: Location,
     pub(super) flags: OpenFlags,
-    pub(super) state: Slot<Box<OpenState>>,
 }
 
 impl OpenDescription {
@@ -27,20 +29,12 @@ impl OpenDescription {
     }
 }
 
-impl Drop for OpenDescription {
-    fn drop(&mut self) {
-        // The last reference cannot disappear while an operation borrows it.
-        let mut state = self.state.take();
-        self.location
-            .backend()
-            .close(self.location.node(), state.request.open.take());
-    }
-}
-
 /// Fixed-size descriptor table. Cloning only increments shared references.
 #[derive(Clone)]
 pub(crate) struct FdTable {
     entries: [Option<Arc<Descriptor>>; MAX_FDS],
+    // Vacant slots always have their bit cleared, including after fork.
+    cloexec: u32,
 }
 
 impl FdTable {
@@ -49,14 +43,14 @@ impl FdTable {
     /// Same slot numbers for inherited references, holes for private aliases.
     /// Bounded reference cloning, with no callbacks or allocation.
     pub(crate) fn for_fork(&self) -> Self {
-        Self {
-            entries: core::array::from_fn(|i| {
-                self.entries[i]
-                    .as_ref()
-                    .filter(|descriptor| !descriptor.is_image_private())
-                    .cloned()
-            }),
+        let mut child = Self::new();
+        for (i, entry) in self.entries.iter().enumerate() {
+            if let Some(fd) = entry.as_ref().filter(|fd| !fd.is_image_private()) {
+                child.entries[i] = Some(fd.clone());
+                child.cloexec |= self.cloexec & (1 << i);
+            }
         }
+        child
     }
 
     /// Signal loss of the owner to private endpoints in a detached table.
@@ -68,22 +62,24 @@ impl FdTable {
         }
     }
 
-    /// Detach every image-private alias at successful exec commit.
+    /// Detach marked slots and every image-private alias at successful exec commit.
     /// # Returns
     /// Removed references for destruction outside process ownership, preserving
     /// other slots. Bounded and allocation-free; does not invoke callbacks.
-    pub(crate) fn detach_image_private(&mut self) -> Self {
+    pub(crate) fn detach_for_exec(&mut self) -> Self {
         Self {
             entries: core::array::from_fn(|i| {
-                if self.entries[i]
-                    .as_ref()
-                    .is_some_and(|fd| fd.is_image_private())
+                if self.cloexec & (1 << i) != 0
+                    || self.entries[i]
+                        .as_ref()
+                        .is_some_and(|fd| fd.is_image_private())
                 {
                     self.entries[i].take()
                 } else {
                     None
                 }
             }),
+            cloexec: core::mem::take(&mut self.cloexec),
         }
     }
 
@@ -109,6 +105,7 @@ impl FdTable {
     pub(crate) const fn new() -> Self {
         Self {
             entries: [const { None }; MAX_FDS],
+            cloexec: 0,
         }
     }
 
@@ -123,12 +120,52 @@ impl FdTable {
         &mut self,
         description: &mut Option<Arc<Descriptor>>,
     ) -> Result<usize, Errno> {
+        self.install_with_flags(description, false)
+    }
+
+    /// Install a descriptor and its slot flag together under table ownership.
+    /// # Arguments
+    /// * `description` - Staged reference transferred only on success.
+    /// * `cloexec` - Whether to detach this slot on successful exec.
+    /// # Returns
+    /// Lowest free slot. No allocation, blocking or callbacks.
+    /// # Errors
+    /// `EMFILE` for a full table, `EBADF` for missing input.
+    pub(crate) fn install_with_flags(
+        &mut self,
+        description: &mut Option<Arc<Descriptor>>,
+        cloexec: bool,
+    ) -> Result<usize, Errno> {
         let fd = self.next_free()?;
         if description.is_none() {
             return Err(errno::EBADF);
         }
         self.entries[fd] = description.take();
+        if cloexec {
+            self.cloexec |= 1 << fd;
+        }
         Ok(fd)
+    }
+
+    /// Read or replace the close-on-exec bit, independent of target ownership.
+    /// # Arguments
+    /// * `fd` - Occupied slot.
+    /// * `set` - New value, or None to query.
+    /// # Returns
+    /// Resulting bit, without allocation, blocking or callbacks.
+    /// # Errors
+    /// `EBADF` for an invalid or closed slot.
+    pub(crate) fn cloexec(&mut self, fd: usize, set: Option<bool>) -> Result<bool, Errno> {
+        if self.entries.get(fd).is_none_or(Option::is_none) {
+            return Err(errno::EBADF);
+        }
+        let bit = 1 << fd;
+        match set {
+            Some(true) => self.cloexec |= bit,
+            Some(false) => self.cloexec &= !bit,
+            None => {}
+        }
+        Ok(self.cloexec & bit != 0)
     }
 
     /// Clone one descriptor under bounded table ownership.
@@ -153,10 +190,13 @@ impl FdTable {
     /// # Errors
     /// `EBADF` for invalid or closed descriptors.
     pub(crate) fn take(&mut self, fd: usize) -> Result<Arc<Descriptor>, Errno> {
-        self.entries
+        let descriptor = self
+            .entries
             .get_mut(fd)
             .and_then(Option::take)
-            .ok_or(errno::EBADF)
+            .ok_or(errno::EBADF)?;
+        self.cloexec &= !(1 << fd);
+        Ok(descriptor)
     }
 
     /// Duplicate a reference into the lowest free slot, without allocation.
@@ -196,6 +236,7 @@ impl FdTable {
         if fd == target {
             return Ok(None);
         }
+        self.cloexec &= !(1 << target);
         let replacement = self.entries[fd].clone();
         Ok(core::mem::replace(&mut self.entries[target], replacement))
     }
@@ -221,39 +262,25 @@ pub(super) fn open(
     {
         return Err(errno::EINVAL);
     }
-    let location = namespace.resolve(cwd, path, flags)?;
+    // Reserve staging before creating or truncating anything.
+    let mut state = OpenState::new()?;
+    let (location, created) = namespace.resolve_open(cwd, path, flags)?;
     if flags.directory && location.node().kind != Kind::Directory {
         return Err(errno::ENOTDIR);
     }
     if flags.write && location.node().kind == Kind::Directory {
         return Err(errno::EISDIR);
     }
-    let mut request = Request::new(Operation::Open(flags));
-    let setup = (|| {
-        if !matches!(location.execute(&mut request)?, Reply::Done) {
-            return Err(errno::EIO);
-        }
-        if flags.truncate {
-            request.operation = Operation::Truncate { size: 0 };
-            if !matches!(location.execute(&mut request)?, Reply::Done) {
-                return Err(errno::EIO);
-            }
-        }
-        request.buffer.clear();
-        request
-            .buffer
-            .try_reserve_exact(IO_CAPACITY)
-            .map_err(|_| errno::ENOMEM)
-    })();
-    if let Err(error) = setup {
-        location
-            .backend()
-            .close(location.node(), request.open.take());
-        return Err(error);
+    let mut file = location.open(flags)?;
+    // Creation already published an empty file. Another open can write it
+    // as soon as the namespace lease is released; do not erase that write.
+    if flags.truncate && !created {
+        file.truncate(0)?;
     }
+    state.file = Some(file);
     Ok(Arc::new(OpenDescription {
         location,
         flags,
-        state: Slot::new(Box::new(OpenState { offset: 0, request })),
+        state: Slot::new(state),
     }))
 }

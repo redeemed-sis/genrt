@@ -13,20 +13,21 @@ fn cpu_ns() -> u64 {
 fn sequential_io() {
     const TOTAL: usize = 256 * 1024;
     let (fs, faults, first_data) = traced_fixture();
-    let node = create(&fs, b"BENCH.BIN");
+    let ns = mounted(fs);
+    let node = resolve(&ns, b"BENCH.BIN", true);
+    let mut file = node.open(rw()).unwrap();
     std::println!(
         "op bytes calls payload_requests payload_sectors metadata_requests metadata_sectors wall_ns/op cpu_ns/op MiB/s"
     );
     for length in [512, 4096, 16384, 65536, TOTAL] {
         let calls = TOTAL / length;
-        let mut req = Request::new(Operation::Stat);
-        req.buffer = vec![0; length];
+        let mut buffer = vec![0; length];
         let mut times = [[(0u64, 0u64); 9]; 3];
         let mut counts = [[0usize; 4]; 3];
         for trial in 0..=times[0].len() {
-            perform(&fs, node, Operation::Truncate { size: 0 }).unwrap();
+            file.truncate(0).unwrap();
             for (phase, samples) in times.iter_mut().enumerate() {
-                req.buffer.fill([1, 2, 0][phase]);
+                buffer.fill([1, 2, 0][phase]);
                 // Count one separate untimed pass; never grow the trace in a timed pass.
                 if trial == 0 {
                     faults.lock().unwrap().trace = Some(Vec::new());
@@ -35,20 +36,18 @@ fn sequential_io() {
                 let start = Instant::now();
                 for offset in (0..TOTAL).step_by(length) {
                     let offset = offset as u64;
-                    req.operation = if phase == 2 {
-                        Operation::Read {
-                            offset,
-                            limit: length,
-                        }
+                    let progress = if phase == 2 {
+                        file.read(offset, &mut buffer)
                     } else {
-                        Operation::Write {
-                            offset,
-                            append: false,
+                        file.write(offset, false, &buffer)
+                    }
+                    .unwrap();
+                    assert_eq!(
+                        progress,
+                        Progress {
+                            count: length,
+                            next: offset + length as u64
                         }
-                    };
-                    assert!(
-                        matches!(execute(&fs, node, &mut req), Ok(Reply::Io {count, next})
-                        if count == length && next == offset + length as u64)
                     );
                 }
                 let elapsed = start.elapsed().as_nanos() as u64;
@@ -64,7 +63,7 @@ fn sequential_io() {
                     samples[trial - 1] = (elapsed, cpu);
                 }
                 if phase == 2 {
-                    assert!(req.buffer.iter().all(|&b| b == 2));
+                    assert!(buffer.iter().all(|&b| b == 2));
                 }
             }
         }

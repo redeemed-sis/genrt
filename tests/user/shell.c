@@ -1,5 +1,6 @@
 /* Execute the production shell command path with controlled child syscalls. */
 #include <setjmp.h>
+#include <sys/stat.h>
 #include <stdarg.h>
 #define main shell_program_main
 #include "../../user/c/shell.c"
@@ -15,8 +16,7 @@ static char opened_path[PATH_MAX], executed_path[PATH_MAX + 1], argument[128];
 static char output[32768];
 static size_t output_length;
 
-/* One record per getdents call forces streaming. The fixture stays bounded,
- * while allowing enough entries to catch a candidate-table truncation. */
+/* Enough entries to catch a candidate-table truncation. */
 static struct {
     char name[GENRT_NAME_MAX + 2];
     unsigned char kind;
@@ -27,7 +27,36 @@ static const char *fixture_directory;
 static int fixture_mode, directory_live, image_live, directory_fd;
 static int scan_fault, image_fault, fd_violation, getdents_calls;
 
+static unsigned stream_allocations;
+static int fail_stream_alloc;
+
+static void *stream_calloc(size_t count, size_t size) {
+    stream_allocations++;
+    return fail_stream_alloc ? NULL : calloc(count, size);
+}
+
+static int stream_stat(int fd, struct stat *st) {
+    if (fd != directory_fd || !directory_live) { errno = EBADF; return -1; }
+    st->st_mode = S_IFDIR;
+    return 0;
+}
+
+static off_t stream_seek(int fd, off_t offset, int whence) {
+    if (fd != directory_fd || !directory_live || offset || whence != SEEK_SET) return -1;
+    entry_offset = 0;
+    return 0;
+}
+
+#define fstat stream_stat
+#define lseek stream_seek
+#define calloc stream_calloc
+#include "../../user/c/common/directory.c"
+#undef calloc
+#undef lseek
+#undef fstat
+
 static void reset(void) {
+    stream_allocations = fail_stream_alloc = 0;
     fork_result = 0;
     open_result = 3;
     dup_result = 1;
@@ -131,24 +160,31 @@ long shell_test_getdents64(int fd, void *buffer, size_t count) {
     if (!fixture_mode) return 0;
     if (fd != directory_fd || !directory_live) { fd_violation = 1; return -9; }
     if (scan_fault && entry_offset == 1) {
-        if (scan_fault == 1) return -5;
+        if (scan_fault == 1) { errno = EIO; return -1; }
         if (scan_fault == 2) return (long)count + 1;
         struct genrt_dirent64 *entry = buffer;
         memset(buffer, 'x', 32);
         entry->d_reclen = scan_fault == 3 ? 7 : 32;
         return 32; // Bad framing or missing terminating NUL.
     }
-    if (entry_offset == entry_count) return 0;
-    size_t size = (offsetof(struct genrt_dirent64, d_name)
-                   + strlen(entries[entry_offset].name) + 1 + 7) & ~(size_t)7;
-    if (size > count) return -22;
-    memset(buffer, 0, size);
-    struct genrt_dirent64 *entry = buffer;
-    entry->d_reclen = (unsigned short)size;
-    entry->d_type = entries[entry_offset].kind;
-    memcpy(entry->d_name, entries[entry_offset].name, strlen(entries[entry_offset].name) + 1);
-    entry_offset++;
-    return (long)size;
+    size_t total = 0;
+    while (entry_offset < entry_count) {
+        size_t length = strlen(entries[entry_offset].name);
+        size_t size = (offsetof(struct genrt_dirent64, d_name) + length + 8) & ~(size_t)7;
+        if (size > count - total) break;
+        struct genrt_dirent64 *entry = (void *)((char *)buffer + total);
+        memset(entry, 0, size);
+        entry->d_reclen = (unsigned short)size;
+        entry->d_ino = 100 + entry_offset;
+        entry->d_off = entry_offset + 1;
+        entry->d_type = entries[entry_offset].kind == DT_REG ? GENRT_DT_REG :
+                        entries[entry_offset].kind == DT_DIR ? GENRT_DT_DIR : GENRT_DT_UNKNOWN;
+        memcpy(entry->d_name, entries[entry_offset].name, length + 1);
+        entry_offset++;
+        total += size;
+        if (scan_fault) break;
+    }
+    return (long)total;
 }
 __attribute__((noreturn)) void shell_test_exit(int code) { exit_code = code; longjmp(child_exit, 1); }
 int shell_test_printf(const char *format, ...) {
@@ -361,8 +397,34 @@ static int command_completion(void) {
     add_entry("zz-last", DT_REG, 1);
     edit_line("zz", 2);
     complete_input();
-    CHECK(strcmp(input.line, "zz-last ") == 0 && getdents_calls == 102);
+    CHECK(strcmp(input.line, "zz-last ") == 0 && getdents_calls == 8);
     CHECK(opens == closes && !image_live && !directory_live && !fd_violation);
+    return 0;
+}
+
+static int directory_stream(void) {
+    fixture(".");
+    add_entry("file", DT_REG, 0);
+    add_entry("folder", DT_DIR, 0);
+    DIR *dir = opendir(".");
+    CHECK(dir && dirfd(dir) == directory_fd && (opened_flags & O_CLOEXEC));
+    struct dirent *first = readdir(dir);
+    CHECK(first && first->d_type == DT_REG && first->d_ino == 100);
+    rewinddir(dir);
+    CHECK(readdir(dir) == first && !strcmp(first->d_name, "file"));
+    CHECK(readdir(dir) == first && first->d_type == DT_DIR && first->d_ino == 101);
+    CHECK(stream_allocations == 1 && getdents_calls == 2);
+    errno = EBUSY;
+    CHECK(!readdir(dir) && !readdir(dir) && errno == EBUSY && getdents_calls == 3);
+    rewinddir(dir);
+    CHECK(readdir(dir) == first && !strcmp(first->d_name, "file") && getdents_calls == 4);
+    CHECK(closedir(dir) == 0 && closes == 1 && stream_allocations == 1);
+
+    fail_stream_alloc = 1;
+    CHECK(!opendir(".") && errno == ENOMEM && closes == 2);
+    int fd = open(".", O_DIRECTORY);
+    CHECK(fd >= 0 && !fdopendir(fd) && errno == ENOMEM && directory_live);
+    CHECK(close(fd) == 0 && !fd_violation);
     return 0;
 }
 
@@ -561,6 +623,7 @@ int main(void) {
     int line = commands();
     if (!line) line = paths();
     if (!line) line = command_completion();
+    if (!line) line = directory_stream();
     if (!line) line = scan_errors();
     if (!line) line = rendering();
     shell_destroy();

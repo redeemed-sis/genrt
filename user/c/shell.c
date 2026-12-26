@@ -1,4 +1,5 @@
 #include "syscall.h"
+#include <dirent.h>
 #include <genrt/errno.h>
 #include <unistd.h>
 #include <stdio.h>
@@ -52,7 +53,7 @@ static int is_builtin(const char *name) {
     return 0;
 }
 
-/* getdents64 supplies kind but not mode. This readonly runtime executes
+/* readdir supplies kind but not mode. This readonly runtime executes
  * static ELF images, so omit directories and non-ET_EXEC files. Inspect only
  * ELF identification/type, not architecture-specific registers or machine IDs;
  * execve remains responsible for validating the complete image. */
@@ -92,43 +93,36 @@ static int scan_completion(const struct shell_completion *completion,
             }
         }
     }
-    int fd = open(completion->commands ? "/bin" : completion->directory,
-                  O_RDONLY | O_DIRECTORY);
-    if (fd < 0) return completion->commands ? 0 : -1;
+    DIR *dir = opendir(completion->commands ? "/bin" : completion->directory);
+    if (!dir) return completion->commands ? 0 : -1;
     int result = 0;
     for (;;) {
-        long count = getdents64(fd, work->buffer, sizeof(work->buffer));
-        if (count == 0) break;
-        if (count < 0 || (size_t)count > sizeof(work->buffer)) {
-            result = -1;
+        errno = 0;
+        struct dirent *entry = readdir(dir);
+        if (!entry) {
+            if (errno) result = -1;
             break;
         }
-        size_t offset = 0;
-        while (offset < (size_t)count) {
-            const struct genrt_dirent64 *entry = next_dirent(work->buffer, (size_t)count, &offset);
-            if (!entry) { result = -1; break; }
-            const char *name = entry->d_name;
-            size_t length = strlen(name);
-            int directory = entry->d_type == DT_DIR;
-            int usable = length != 0 && length <= GENRT_NAME_MAX
-                && (directory || entry->d_type == DT_REG)
-                && strcmp(name, ".") != 0 && strcmp(name, "..") != 0;
-            for (size_t i = 0; usable && i < length; i++) {
-                if (!shell_name_byte((unsigned char)name[i])) usable = 0;
-            }
-            if (usable && completion->commands) {
-                usable = !directory && !is_builtin(name)
-                    && strncmp(name, completion->prefix, strlen(completion->prefix)) == 0
-                    && is_command_image(name);
-            }
-            if (usable && shell_completion_add(matches, &input, completion, name, directory)
-                && visit) {
-                visit(name, directory);
-            }
+        const char *name = entry->d_name;
+        size_t length = strlen(name);
+        int directory = entry->d_type == DT_DIR;
+        int usable = length != 0 && length <= GENRT_NAME_MAX
+            && (directory || entry->d_type == DT_REG)
+            && strcmp(name, ".") != 0 && strcmp(name, "..") != 0;
+        for (size_t i = 0; usable && i < length; i++) {
+            if (!shell_name_byte((unsigned char)name[i])) usable = 0;
         }
-        if (result != 0) break;
+        if (usable && completion->commands) {
+            usable = !directory && !is_builtin(name)
+                && strncmp(name, completion->prefix, strlen(completion->prefix)) == 0
+                && is_command_image(name);
+        }
+        if (usable && shell_completion_add(matches, &input, completion, name, directory)
+            && visit) {
+            visit(name, directory);
+        }
     }
-    close(fd);
+    if (closedir(dir) < 0) result = -1;
     return result;
 }
 

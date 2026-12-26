@@ -1,7 +1,6 @@
 use crate::{
     errno::{self, Errno},
     fs::{
-        backend::{Operation, Reply, Request},
         fd::FdTable,
         io::{Endpoint, IoObject},
     },
@@ -288,13 +287,11 @@ fn stdin_read(bytes: &mut [u8]) -> Result<usize, Errno> {
 }
 
 impl IoObject for Uart {
-    fn execute(&self, request: &mut Request) -> Result<Reply, Errno> {
-        let count = match request.operation {
-            Operation::Read { .. } => stdin_read(&mut request.buffer)?,
-            Operation::Write { .. } => write_text(&request.buffer)?,
-            _ => return Err(errno::EINVAL),
-        };
-        Ok(Reply::Io { count, next: 0 })
+    fn read(&self, out: &mut [u8]) -> Result<usize, Errno> {
+        stdin_read(out)
+    }
+    fn write(&self, bytes: &[u8]) -> Result<usize, Errno> {
+        write_text(bytes)
     }
 
     fn transfer_len(&self, read: bool, requested: usize) -> usize {
@@ -309,20 +306,18 @@ impl IoObject for Uart {
 /// Stage ordinary replaceable UART descriptors 0/1/2 before process publication.
 /// # Returns
 /// Table owning stdin (read), stdout and stderr (write); allocates reusable
-/// requests in task context, without holding a process lock or blocking.
+/// buffers in task context, without holding a process lock or blocking.
 /// # Errors
 /// `ENOMEM` if endpoint staging cannot be reserved.
 pub(crate) fn stdio() -> Result<FdTable, Errno> {
     let object: Arc<dyn IoObject> = Arc::new(Uart);
     let mut table = FdTable::new();
     for fd in 0..3 {
-        let request = Request::new(Operation::Sync);
         let mut descriptor = Some(Endpoint::descriptor(
             object.clone(),
             fd == 0,
             fd != 0,
             true,
-            request,
         )?);
         table
             .install(&mut descriptor)

@@ -127,7 +127,35 @@ pub(super) fn prepare(directory: &Path) -> Result<PathBuf> {
         ],
         None,
     )?;
+    seed_traversal(directory, &spec)?;
     crate::qemu::validate_disk(&image)
+}
+
+// Reuse the same 256 small source files in 17 separate FAT directories.
+// Each partition-relative directory slot is a distinct object, even for
+// identical names. Bound host work to one mcopy process per directory.
+fn seed_traversal(directory: &Path, spec: &str) -> Result<()> {
+    let source = crate::disk::Staging::new(directory)?;
+    let mut files = Vec::new();
+    for index in 0..256 {
+        let path = source.path().join(format!("F{index:03}"));
+        let mut file = fs::File::create_new(&path)?;
+        file.write_all(&[index as u8])?;
+        file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000))?;
+        files.push(path);
+    }
+    run("mmd", &["-i", spec, "::/SCALE"], None)?;
+    for shard in 0..17 {
+        let target = format!("::/SCALE/D{shard:02}");
+        run("mmd", &["-i", spec, &target], None)?;
+        let mut args = vec!["-m", "-i", spec];
+        for path in &files {
+            args.push(path.to_str().context("non-UTF8 traversal seed path")?);
+        }
+        args.push(&target);
+        run("mcopy", &args, None)?;
+    }
+    Ok(())
 }
 
 /// Independently extract, compare and structurally check the stopped guest disk.

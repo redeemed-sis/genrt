@@ -198,7 +198,7 @@ pub(crate) fn create(
     }
 
     let staging = Staging::new(&parent)?;
-    let image = staging.0.join("image.raw");
+    let image = staging.path().join("image.raw");
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -341,10 +341,25 @@ fn run(tool: &str, arguments: &[&str], input: Option<&[u8]>) -> Result<Output> {
     Ok(output)
 }
 
-struct Staging(PathBuf);
+/// Private temporary directory removed on drop, including after tool failures.
+pub(crate) struct Staging(PathBuf);
 
 impl Staging {
-    fn new(parent: &Path) -> Result<Self> {
+    /// Borrow the exclusive staging directory.
+    /// # Returns
+    /// Path valid until this owner is dropped. No I/O.
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+
+    /// Create a private staging directory without replacing existing paths.
+    /// # Arguments
+    /// * `parent` - Existing output directory.
+    /// # Returns
+    /// New cleanup owner after bounded filesystem attempts.
+    /// # Errors
+    /// Directory creation failed or all candidates were taken.
+    pub(crate) fn new(parent: &Path) -> Result<Self> {
         for _ in 0..128 {
             let path = parent.join(format!(
                 ".genrt-disk-{}-{}",

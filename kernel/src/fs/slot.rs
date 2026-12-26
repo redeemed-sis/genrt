@@ -65,6 +65,14 @@ impl<T> Slot<T> {
         value.unwrap()
     }
 
+    /// Run with exclusive logical ownership, never under the transfer lock.
+    pub(super) fn with<R>(&self, work: impl FnOnce(&mut T) -> R) -> R {
+        let mut value = self.take();
+        let result = work(&mut value);
+        self.put(value);
+        result
+    }
+
     #[cfg(test)]
     pub(super) fn wait_for_contention(&self) {
         let q = &self.waiters;

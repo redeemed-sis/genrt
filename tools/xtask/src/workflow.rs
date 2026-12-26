@@ -19,12 +19,13 @@ const AARCH64_USER_CRT0: &str = "user/c/aarch64/crt0.S";
 const AARCH64_USER_INCLUDE_DIR: &str = "user/c/aarch64/include";
 const USER_COMMON_INCLUDE_DIR: &str = "user/c/include";
 const TLSF_SOURCE: &str = "user/c/third_party/tlsf/tlsf.c";
-const USER_SUPPORT_SOURCES: [&str; 7] = [
+const USER_SUPPORT_SOURCES: [&str; 8] = [
     "user/c/common/start.c",
     "user/c/common/parse.c",
     "user/c/common/unistd.c",
     "user/c/common/time.c",
     "user/c/common/path.c",
+    "user/c/common/directory.c",
     "user/c/common/malloc.c",
     TLSF_SOURCE,
 ];

@@ -14,6 +14,7 @@ int main(void) {
     CHECK(genrt_result(-75) == -1 && errno == EOVERFLOW);
     CHECK(genrt_result(-95) == -1 && errno == ENOTSUP);
     CHECK(genrt_result(-110) == -1 && errno == ETIMEDOUT);
+    CHECK(genrt_open_flags(O_DIRECTORY | O_CLOEXEC) == 02200000);
     CHECK(genrt_open_flags(O_DIRECTORY) == 0200000);
     CHECK(genrt_open_flags(O_CREAT | O_WRONLY | O_APPEND) == 02101);
     CHECK(genrt_open_flags(O_RDWR | O_CREAT | O_TRUNC | O_EXCL) == 01302);

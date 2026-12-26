@@ -3,7 +3,7 @@
 use super::{
     backend::*,
     fd::FdTable,
-    io::{Descriptor, IoTransaction as Transaction},
+    io::{Descriptor, IoTransaction as Transaction, Transfer},
     ramfs::{MountedRamfs, RamFile},
     testfs::TestFs,
     vfs::{Location, Namespace},
@@ -11,7 +11,7 @@ use super::{
 use crate::errno;
 use alloc::{sync::Arc, vec, vec::Vec};
 
-fn root(directories: Vec<Vec<u8>>) -> Arc<dyn Backend> {
+fn root(directories: Vec<Vec<u8>>) -> Arc<MountedRamfs> {
     Arc::new(
         MountedRamfs::new(
             vec![RamFile {
@@ -62,22 +62,9 @@ fn table_vfs(table: &FdTable, fd: usize) -> Arc<super::fd::OpenDescription> {
     description.clone()
 }
 
-fn complete(tx: &mut Transaction) -> Result<Reply, isize> {
-    tx.execute()
-}
 fn read(fd: Arc<super::fd::OpenDescription>, count: usize, commit: bool) -> Vec<u8> {
-    let mut tx = Transaction::file(
-        &fd,
-        Operation::Read {
-            offset: 0,
-            limit: count,
-        },
-        count,
-    )
-    .unwrap();
-    let Reply::Io { count, .. } = complete(&mut tx).unwrap() else {
-        panic!("not IO");
-    };
+    let mut tx = Transaction::file(&fd, Transfer::Read, count).unwrap();
+    let Progress { count, .. } = tx.execute().unwrap();
     let result = tx.buffer()[..count].to_vec();
     if commit {
         tx.commit();
@@ -86,17 +73,9 @@ fn read(fd: Arc<super::fd::OpenDescription>, count: usize, commit: bool) -> Vec<
 }
 
 fn write(fd: Arc<super::fd::OpenDescription>, data: &[u8]) {
-    let mut tx = Transaction::file(
-        &fd,
-        Operation::Write {
-            offset: 0,
-            append: false,
-        },
-        data.len(),
-    )
-    .unwrap();
+    let mut tx = Transaction::file(&fd, Transfer::Write, data.len()).unwrap();
     tx.buffer_mut().copy_from_slice(data);
-    assert!(matches!(complete(&mut tx), Ok(Reply::Io { count, .. }) if count == data.len()));
+    assert!(matches!(tx.execute(), Ok(Progress { count, .. }) if count == data.len()));
     tx.commit();
 }
 
@@ -107,11 +86,15 @@ fn traversal_mount_parent_relative_directory_and_conflicts() {
     assert_eq!(
         resolve(&ns, sub.clone(), b"..//../n/./dynamic")
             .unwrap()
-            .path(),
+            .path()
+            .unwrap(),
         b"/n/dynamic"
     );
     assert_eq!(
-        resolve(&ns, sub, b"/../../m/../hello").unwrap().path(),
+        resolve(&ns, sub, b"/../../m/../hello")
+            .unwrap()
+            .path()
+            .unwrap(),
         b"/hello"
     );
     assert!(matches!(
@@ -146,11 +129,11 @@ fn traversal_mount_parent_relative_directory_and_conflicts() {
     ns.mount(b"/m/sub", Arc::new(TestFs::new("nested")))
         .unwrap();
     let nested = resolve(&ns, ns.root(), b"/m/sub/sub/../..").unwrap();
-    assert_eq!(nested.path(), b"/m");
+    assert_eq!(nested.path().unwrap(), b"/m");
 }
 
 #[test]
-fn location_dispatch_selects_the_mount_and_node_without_a_request_target() {
+fn stat_selects_the_pinned_inode_and_filesystem() {
     let (ns, _, _) = fixture();
     let writable = OpenFlags {
         write: true,
@@ -166,12 +149,9 @@ fn location_dispatch_selects_the_mount_and_node_without_a_request_target() {
     let other = resolve(&ns, ns.root(), b"/m/other").unwrap();
     assert_eq!(a.node(), b.node()); // IDs are local to each backend instance.
     assert_ne!(a.node(), other.node());
-    let mut request = Request::new(Operation::Stat);
     let (_, counts) = crate::test_arch_stubs::allocations(|| {
         for (location, size) in [(&a, 3), (&b, 7), (&other, 9), (&a, 3)] {
-            let Ok(Reply::Stat(stat)) = location.execute(&mut request) else {
-                panic!("stat completion");
-            };
+            let stat = location.stat().unwrap();
             assert_eq!(stat.node, location.node());
             assert_eq!(stat.size, size);
         }
@@ -229,10 +209,13 @@ fn runtime_mount_keeps_old_locations_and_rejects_stale_publication() {
         Err(errno::ENOENT)
     ));
     assert!(resolve(&ns, ns.root(), b"/m/dynamic").is_ok());
-    let mut directory = Transaction::file(&old_dir, Operation::Readdir { offset: 0 }, 512).unwrap();
-    assert!(
-        matches!(complete(&mut directory), Ok(Reply::Entry(Some(entry))) if entry.name == b"old")
-    );
+    let mut directory = Transaction::file(&old_dir, Transfer::Readdir, 512).unwrap();
+    assert!(matches!(
+        directory.execute(),
+        Ok(Progress { count: 48, next: 2 })
+    ));
+    assert_eq!(&directory.buffer()[19..23], b"old\0");
+    assert_eq!(&directory.buffer()[43..47], b"sub\0");
     let count = ns.mount_count();
     let current = resolve(&ns, ns.root(), b"/m").unwrap();
     assert_eq!(ns.attach(current, root(Vec::new())), Err(errno::EBUSY));
@@ -286,45 +269,60 @@ fn traversal_retains_one_topology_snapshot_across_concurrent_mount() {
     struct Paused {
         pause: AtomicBool,
         barrier: std::sync::Barrier,
-        inner: Arc<dyn Backend>,
     }
+    use super::inode::{Dentry, Inode};
     impl Backend for Paused {
-        fn close(&self, node: Node, state: Option<alloc::boxed::Box<dyn core::any::Any + Send>>) {
-            self.inner.close(node, state);
+        type InodeData = ();
+        type Open = Arc<Inode<Self>>;
+        fn root(&self) -> (Node, ()) {
+            (
+                Node {
+                    id: 1,
+                    kind: Kind::Directory,
+                },
+                (),
+            )
         }
-        fn root(&self) -> Node {
-            self.inner.root()
-        }
-
-        fn execute(&self, target: Node, request: &mut Request) -> Result<Reply, isize> {
+        fn lookup(&self, parent: &Inode<Self>, name: &[u8]) -> Result<Child<()>, isize> {
             if self.pause.swap(false, Ordering::AcqRel) {
                 self.barrier.wait();
                 self.barrier.wait();
             }
-            self.inner.execute(target, request)
+            let id = match (parent.node.id, name) {
+                (1, b"gate") => 2,
+                (2, b"m") => 3,
+                (3, b"old") => 4,
+                _ => return Err(errno::ENOENT),
+            };
+            Ok(Child {
+                node: Node {
+                    id,
+                    kind: if id == 4 { Kind::File } else { Kind::Directory },
+                },
+                name: name.to_vec(),
+                data: (),
+            })
+        }
+        fn stat(&self, _: &Inode<Self>) -> Result<Stat, isize> {
+            unreachable!()
+        }
+        fn open(&self, _: Arc<Inode<Self>>, _: &Dentry, _: OpenFlags) -> Result<Self::Open, isize> {
+            unreachable!()
         }
     }
+    impl FileOps for Arc<Inode<Paused>> {}
     let backend = Arc::new(Paused {
-        pause: AtomicBool::new(true),
+        pause: AtomicBool::new(false),
         barrier: std::sync::Barrier::new(2),
-        inner: Arc::new(
-            MountedRamfs::new(
-                vec![RamFile {
-                    attrs: crate::fs::backend::Attributes::synthetic(0o644),
-                    path: b"/gate/m/old".to_vec(),
-                    data: b"old",
-                }],
-                Vec::new(),
-            )
-            .unwrap(),
-        ),
     });
     let ns = Namespace::new(backend.clone()).unwrap();
+    // Resolve before pausing a peer that holds this filesystem's publication lease.
+    let target = resolve(&ns, ns.root(), b"/gate/m").unwrap();
+    backend.pause.store(true, Ordering::Release);
 
     std::thread::scope(|scope| {
         let lookup = scope.spawn(|| resolve(&ns, ns.root(), b"/gate/m/old"));
         backend.barrier.wait();
-        let target = resolve(&ns, ns.root(), b"/gate/m").unwrap();
         assert!(ns.attach(target, root(Vec::new())).unwrap());
         backend.barrier.wait();
         assert!(lookup.join().unwrap().is_ok());
@@ -361,20 +359,10 @@ fn readonly_errors_and_ordinary_reads_preserve_archive_bytes() {
     assert!(matches!(op, Err(errno::EROFS)));
     let fd = open(&ns, b"/hello", flags());
     assert!(matches!(
-        Transaction::file(
-            &fd,
-            Operation::Write {
-                offset: 0,
-                append: false
-            },
-            1
-        ),
+        Transaction::file(&fd, Transfer::Write, 1),
         Err(errno::EBADF)
     ));
-    assert!(matches!(
-        Transaction::file(&fd, Operation::Truncate { size: 0 }, 0),
-        Err(errno::EBADF)
-    ));
+
     assert_eq!(read(open(&ns, b"/hello", flags()), 8, true), b"hello");
     assert!(!read(open(&ns, b"/m/dynamic", flags()), 32, true).is_empty());
 }
@@ -401,18 +389,16 @@ fn fork_tables_share_exact_offsets_but_separate_opens_do_not() {
     );
     let copied = child.clone();
     let dir = table_vfs(&child, 3);
-    let mut tx = Transaction::file(&dir, Operation::Readdir { offset: 0 }, 0).unwrap();
-    let Reply::Entry(Some(first)) = complete(&mut tx).unwrap() else {
-        panic!("entry");
-    };
+    let mut tx = Transaction::file(&dir, Transfer::Readdir, 32).unwrap();
+    assert!(matches!(tx.execute(), Ok(Progress { count: 32, next: 1 })));
+    assert_eq!(&tx.buffer()[19..27], b"dynamic\0");
     tx.commit();
     drop(tx);
     let dir = table_vfs(&copied, 3);
-    let mut tx = Transaction::file(&dir, Operation::Readdir { offset: 0 }, 0).unwrap();
-    let Reply::Entry(Some(second)) = complete(&mut tx).unwrap() else {
-        panic!("entry");
-    };
-    assert_ne!(first.name, second.name);
+    let mut tx = Transaction::file(&dir, Transfer::Readdir, 64).unwrap();
+    assert!(matches!(tx.execute(), Ok(Progress { count: 64, next: 3 })));
+    assert_eq!(&tx.buffer()[19..26], b"errors\0");
+    assert_eq!(&tx.buffer()[51..62], b"open-error\0");
 }
 
 #[test]
@@ -457,16 +443,13 @@ fn unsuccessful_copy_rolls_back_file_and_directory_positions() {
     assert_eq!(read(fd.clone(), 2, false), b"he");
     assert_eq!(read(fd, 2, true), b"he");
     let fd = open(&ns, b"/m", flags());
-    let mut tx = Transaction::file(&fd, Operation::Readdir { offset: 0 }, 0).unwrap();
-    let Reply::Entry(Some(first)) = complete(&mut tx).unwrap() else {
-        panic!("entry");
-    };
-    drop(tx); // EFAULT/too-small output never calls commit.
-    let mut tx = Transaction::file(&fd, Operation::Readdir { offset: 0 }, 0).unwrap();
-    let Reply::Entry(Some(retry)) = complete(&mut tx).unwrap() else {
-        panic!("entry");
-    };
-    assert_eq!(first.name, retry.name);
+    let mut tx = Transaction::file(&fd, Transfer::Readdir, 64).unwrap();
+    assert!(matches!(tx.execute(), Ok(Progress { count: 64, next: 2 })));
+    let first = tx.buffer().to_vec();
+    drop(tx); // Failed copyout never calls commit.
+    let mut tx = Transaction::file(&fd, Transfer::Readdir, 64).unwrap();
+    assert!(matches!(tx.execute(), Ok(Progress { count: 64, next: 2 })));
+    assert_eq!(first, tx.buffer());
 }
 
 #[test]
@@ -513,29 +496,10 @@ fn create_truncate_append_seek_sync_stat_and_instance_isolation() {
         b"dynamic:b\n"
     );
     let fd = open(&ns, b"/m/new", writable);
-    let mut tx = Transaction::file(
-        &fd,
-        Operation::Seek {
-            current: 0,
-            displacement: -2,
-            whence: 2,
-        },
-        0,
-    )
-    .unwrap();
-    assert!(matches!(complete(&mut tx), Ok(Reply::Position(6))));
-    tx.commit();
-    drop(tx);
+    assert_eq!(fd.seek(-2, 2), Ok(6));
     assert_eq!(read(fd.clone(), 99, true), b"12");
-    let mut tx = Transaction::file(&fd, Operation::Stat, 0).unwrap();
-    assert!(matches!(
-        complete(&mut tx),
-        Ok(Reply::Stat(Stat { size: 8, .. }))
-    ));
-    drop(tx);
-    let mut tx = Transaction::file(&fd, Operation::Sync, 0).unwrap();
-    assert!(matches!(complete(&mut tx), Ok(Reply::Done)));
-    drop(tx);
+    assert_eq!(fd.location().stat().unwrap().size, 8);
+    fd.sync().unwrap();
     drop(open(
         &ns,
         b"/m/new",
@@ -607,23 +571,55 @@ fn bounded_names_reject_before_creation_and_remain_enumerable() {
     assert_eq!(read(open(&ns, &path, flags()), 32, true), b"boundary");
     assert_eq!(a.creates(), 1);
     let directory = open(&ns, b"/m", flags());
-    let mut found = false;
-    for _ in 0..16 {
-        let mut tx = Transaction::file(&directory, Operation::Readdir { offset: 0 }, 0).unwrap();
-        let Reply::Entry(entry) = complete(&mut tx).unwrap() else {
-            panic!("not a directory entry");
-        };
-        let Some(entry) = entry else { break };
-        assert!(entry.name.len() <= NAME_MAX);
-        let mut encoded = [0; IO_CAPACITY];
-        assert!(
-            crate::syscall::encode_dirent64(&mut encoded, entry.node.id, 1, 8, &entry.name)
-                .is_some()
-        );
-        found |= entry.name == path[3..];
-        tx.commit();
-    }
-    assert!(found);
+    let mut tx = Transaction::file(&directory, Transfer::Readdir, IO_CAPACITY).unwrap();
+    let Progress { count, .. } = tx.execute().unwrap();
+    assert!(
+        tx.buffer()[..count]
+            .windows(NAME_MAX)
+            .any(|name| name == &path[3..])
+    );
+}
+
+#[test]
+fn large_directory_batch_reuses_grown_staging_after_copyout_failure() {
+    let dirs = (0..200)
+        .map(|i| alloc::format!("/d{i:03}").into_bytes())
+        .collect();
+    let ns = Namespace::new(root(dirs)).unwrap();
+    let fd = open(&ns, b"/", flags());
+    let read = || Transaction::file(&fd, Transfer::Readdir, 8192).unwrap();
+    let mut first = read();
+    // 200 four-byte directory names plus the five-byte file name "hello".
+    assert!(matches!(
+        first.execute(),
+        Ok(Progress {
+            count: 4832,
+            next: 201
+        })
+    ));
+    let storage = first.staging_identity();
+    drop(first);
+    let (_, counts) = crate::test_arch_stubs::allocations(|| {
+        let mut retry = read();
+        assert_eq!(retry.staging_identity(), storage);
+        assert!(matches!(
+            retry.execute(),
+            Ok(Progress {
+                count: 4832,
+                next: 201
+            })
+        ));
+        retry.commit();
+        drop(retry);
+        assert!(matches!(
+            read().execute(),
+            Ok(Progress {
+                count: 0,
+                next: 201
+            })
+        ));
+    });
+    assert_eq!(counts, (0, 0, 0));
 }
 
 #[test]
@@ -652,12 +648,10 @@ fn ramfs_validates_components_and_preserves_nonzero_inode_identity() {
     let file = resolve(&ns, ns.root(), b"/hello").unwrap();
     assert_eq!(file.node().id, 1);
     let root_dir = open(&ns, b"/", flags());
-    let mut tx = Transaction::file(&root_dir, Operation::Readdir { offset: 0 }, 0).unwrap();
-    let Reply::Entry(Some(entry)) = complete(&mut tx).unwrap() else {
-        panic!("missing archive entry");
-    };
-    assert_eq!(entry.name, b"hello");
-    assert_eq!(entry.node, file.node());
+    let mut tx = Transaction::file(&root_dir, Transfer::Readdir, 32).unwrap();
+    assert!(matches!(tx.execute(), Ok(Progress { count: 32, next: 1 })));
+    assert_eq!(&tx.buffer()[19..25], b"hello\0");
+    assert_eq!(&tx.buffer()[..8], &file.node().id.to_ne_bytes());
 }
 
 #[test]
@@ -673,7 +667,7 @@ fn shared_description_serializes_offset_across_host_threads() {
     });
     assert_eq!(bytes, b"hello");
     let mut empty = read_transaction(&fd, 0);
-    assert!(matches!(empty.execute(), Ok(Reply::Io { count: 0, .. })));
+    assert!(matches!(empty.execute(), Ok(Progress { count: 0, .. })));
     assert!(empty.staging_identity().is_none());
 }
 #[test]
@@ -721,16 +715,8 @@ fn final_reference_and_partial_open_failure_release_private_state_exactly_once()
             ..flags()
         },
     );
-    let mut tx = Transaction::file(
-        &errors,
-        Operation::Read {
-            offset: 0,
-            limit: 1,
-        },
-        1,
-    )
-    .unwrap();
-    assert!(matches!(complete(&mut tx), Err(errno::EIO)));
+    let mut tx = Transaction::file(&errors, Transfer::Read, 1).unwrap();
+    assert!(matches!(tx.execute(), Err(errno::EIO)));
     drop(tx);
     drop(errors);
     assert_eq!(a.counts(), (3, 3, 0));
@@ -793,35 +779,30 @@ fn deferred_operations_execute_once() {
         },
     );
     write(fd, b"record");
-    assert_eq!(a.deferred_counts(), ([1; 4], [1; 4]));
+    assert_eq!(a.deferred_counts(), ([1, 1, 0, 1], [1, 1, 0, 1]));
+    let reopened = open(
+        &ns,
+        b"/m/deferred-record",
+        OpenFlags {
+            truncate: true,
+            write: true,
+            ..flags()
+        },
+    );
+    assert!(read(reopened, 6, true).is_empty());
+    assert_eq!(a.deferred_counts(), ([1, 2, 1, 1], [1, 2, 1, 1]));
 }
 
 fn read_transaction(fd: &Arc<super::fd::OpenDescription>, length: usize) -> Transaction<'_> {
-    Transaction::file(
-        &fd,
-        Operation::Read {
-            offset: 0,
-            limit: length,
-        },
-        length,
-    )
-    .unwrap()
+    Transaction::file(fd, Transfer::Read, length).unwrap()
 }
 
 fn write_transaction(fd: &Arc<super::fd::OpenDescription>, length: usize) -> Transaction<'_> {
-    Transaction::file(
-        &fd,
-        Operation::Write {
-            offset: 0,
-            append: false,
-        },
-        length,
-    )
-    .unwrap()
+    Transaction::file(fd, Transfer::Write, length).unwrap()
 }
 
 #[test]
-fn first_and_repeated_small_io_reuse_request_without_any_heap_operations() {
+fn first_and_repeated_small_io_reuse_staging_without_any_heap_operations() {
     let (ns, _, _) = fixture();
     let fd = open(
         &ns,
@@ -851,10 +832,10 @@ fn first_and_repeated_small_io_reuse_request_without_any_heap_operations() {
             let current = write.staging_identity().unwrap();
             assert!(current.2 >= IO_CAPACITY);
             assert_eq!(*identity.get_or_insert(current), current);
-            assert!(matches!(complete(&mut write), Ok(Reply::Io { count, .. }) if count == length));
+            assert!(matches!(write.execute(), Ok(Progress { count, .. }) if count == length));
             drop(write); // No offset commit: overwrite instead of growing backing.
             let mut read = read_transaction(&fd, length);
-            assert!(matches!(complete(&mut read), Ok(Reply::Io { count, .. }) if count == length));
+            assert!(matches!(read.execute(), Ok(Progress { count, .. }) if count == length));
             assert_eq!(read.staging_identity(), identity);
             assert!(read.buffer().iter().all(|b| *b == 0x5a));
         }
@@ -865,28 +846,21 @@ fn first_and_repeated_small_io_reuse_request_without_any_heap_operations() {
             ] {
                 let mut tx = read_transaction(description, IO_CAPACITY);
                 assert!(
-                    matches!(complete(&mut tx), Ok(Reply::Io { count, .. }) if count == expected.len())
+                    matches!(tx.execute(), Ok(Progress { count, .. }) if count == expected.len())
                 );
                 assert_eq!(&tx.buffer()[..expected.len()], expected);
             }
             let mut tx = read_transaction(&stats, IO_CAPACITY);
-            assert!(matches!(complete(&mut tx), Ok(Reply::Io { count, .. }) if count > 0));
+            assert!(matches!(tx.execute(), Ok(Progress { count, .. }) if count > 0));
             drop(tx);
             let mut tx = read_transaction(&errors, 1);
-            assert!(matches!(complete(&mut tx), Err(errno::EIO)));
+            assert!(matches!(tx.execute(), Err(errno::EIO)));
             drop(tx);
             let mut tx = write_transaction(&errors, 1);
             tx.buffer_mut()[0] = 1;
-            assert!(matches!(complete(&mut tx), Err(errno::EIO)));
+            assert!(matches!(tx.execute(), Err(errno::EIO)));
             assert!(matches!(
-                Transaction::file(
-                    &archive,
-                    Operation::Write {
-                        offset: 0,
-                        append: false
-                    },
-                    0
-                ),
+                Transaction::file(&archive, Transfer::Write, 0),
                 Err(errno::EBADF)
             ));
         }
@@ -911,24 +885,18 @@ fn write_fault_submits_nothing_and_short_reads_do_not_expose_old_staging() {
         tx.buffer_mut().fill(0xa5);
         drop(tx); // Failed syscall never submits a backend operation.
         let mut tx = read_transaction(&fd, IO_CAPACITY);
-        assert!(matches!(
-            complete(&mut tx),
-            Ok(Reply::Io { count: 0, next: 0 })
-        ));
+        assert!(matches!(tx.execute(), Ok(Progress { count: 0, next: 0 })));
         // Same-size reuse retains initialization instead of clearing 4 KiB.
         // EOF exposes none of those old staging bytes to the output copy.
         assert!(tx.buffer().iter().all(|b| *b == 0xa5));
         drop(tx);
         let mut tx = write_transaction(&fd, 3);
         tx.buffer_mut().copy_from_slice(b"abc");
-        assert!(matches!(
-            complete(&mut tx),
-            Ok(Reply::Io { count: 3, next: 3 })
-        ));
+        assert!(matches!(tx.execute(), Ok(Progress { count: 3, next: 3 })));
         drop(tx);
         for _ in 0..2 {
             let mut tx = read_transaction(&fd, IO_CAPACITY);
-            let Reply::Io { count, next: 3 } = complete(&mut tx).unwrap() else {
+            let Progress { count, next: 3 } = tx.execute().unwrap() else {
                 panic!("short read")
             };
             assert_eq!(count, 3);
@@ -940,17 +908,11 @@ fn write_fault_submits_nothing_and_short_reads_do_not_expose_old_staging() {
             // Simulated failed read copy: drop without committing original offset.
         }
         let mut tx = read_transaction(&fd, 2);
-        assert!(matches!(
-            complete(&mut tx),
-            Ok(Reply::Io { count: 2, next: 2 })
-        ));
+        assert!(matches!(tx.execute(), Ok(Progress { count: 2, next: 2 })));
         tx.commit();
         drop(tx);
         let mut tx = read_transaction(&fd, IO_CAPACITY);
-        assert!(matches!(
-            complete(&mut tx),
-            Ok(Reply::Io { count: 1, next: 3 })
-        ));
+        assert!(matches!(tx.execute(), Ok(Progress { count: 1, next: 3 })));
         assert_eq!(tx.buffer()[0], b'c');
     });
     assert_eq!(counts, (0, 0, 0));
@@ -970,7 +932,7 @@ fn large_io_grows_once_then_reuses_both_staging_and_backing_capacity() {
     );
     let (before, counts) = crate::test_arch_stubs::allocations(|| {
         let mut tx = read_transaction(&fd, 1);
-        complete(&mut tx).unwrap();
+        tx.execute().unwrap();
         tx.staging_identity().unwrap()
     });
     assert_eq!(counts, (0, 0, 0));
@@ -979,7 +941,7 @@ fn large_io_grows_once_then_reuses_both_staging_and_backing_capacity() {
     let (grown, counts) = crate::test_arch_stubs::allocations(|| {
         let mut tx = write_transaction(&fd, length);
         tx.buffer_mut().fill(0x37);
-        assert!(matches!(complete(&mut tx), Ok(Reply::Io { count, .. }) if count == length));
+        assert!(matches!(tx.execute(), Ok(Progress { count, .. }) if count == length));
         tx.staging_identity().unwrap()
     });
     assert_eq!(counts, (0, 2, 0)); // One retained staging and one backing growth.
@@ -988,74 +950,66 @@ fn large_io_grows_once_then_reuses_both_staging_and_backing_capacity() {
     let (_, counts) = crate::test_arch_stubs::allocations(|| {
         for size in [length, 1, IO_CAPACITY, length, 17] {
             let mut tx = read_transaction(&fd, size);
-            assert!(matches!(complete(&mut tx), Ok(Reply::Io { count, .. }) if count == size));
+            assert!(matches!(tx.execute(), Ok(Progress { count, .. }) if count == size));
             assert_eq!(tx.staging_identity(), Some(grown));
             assert!(tx.buffer().iter().all(|b| *b == 0x37));
             drop(tx);
             let mut tx = write_transaction(&fd, size);
             tx.buffer_mut().fill(0x37);
-            complete(&mut tx).unwrap();
+            tx.execute().unwrap();
             assert_eq!(tx.staging_identity(), Some(grown));
         }
         // Deterministic capacity overflow must return the acquired lease on drop.
         assert!(matches!(
-            Transaction::file(
-                &fd,
-                Operation::Read {
-                    offset: 0,
-                    limit: usize::MAX
-                },
-                usize::MAX
-            ),
+            Transaction::file(&fd, Transfer::Read, usize::MAX),
             Err(errno::ENOMEM)
         ));
         let mut tx = read_transaction(&fd, 1);
-        complete(&mut tx).unwrap();
+        tx.execute().unwrap();
         assert_eq!(tx.staging_identity(), Some(grown));
     });
     assert_eq!(counts, (0, 0, 0));
 }
 
 #[test]
-fn allocation_failure_on_open_closes_once_and_growth_failure_returns_the_lease() {
+fn allocation_failure_precedes_create_and_growth_failure_returns_the_lease() {
     let (ns, backend, _) = fixture();
 
     crate::test_arch_stubs::failing_allocation(IO_CAPACITY, || {
         assert!(matches!(
-            super::fd::open(&ns, ns.root(), b"/m/dynamic", flags()),
+            super::fd::open(
+                &ns,
+                ns.root(),
+                b"/m/untouched",
+                OpenFlags {
+                    create: true,
+                    ..flags()
+                }
+            ),
             Err(errno::ENOMEM)
         ));
     });
 
-    assert_eq!(backend.counts(), (1, 1, 0));
+    assert_eq!(backend.creates(), 0);
+    assert_eq!(backend.counts(), (0, 0, 0));
     let fd = open(&ns, b"/m/dynamic", flags());
     let mut tx = read_transaction(&fd, 1);
-    complete(&mut tx).unwrap();
+    tx.execute().unwrap();
     let identity = tx.staging_identity();
     drop(tx);
     let (_, counts) = crate::test_arch_stubs::allocations(|| {
         crate::test_arch_stubs::failing_allocation(IO_CAPACITY + 1, || {
             assert!(matches!(
-                Transaction::file(
-                    &fd,
-                    Operation::Read {
-                        offset: 0,
-                        limit: IO_CAPACITY + 1
-                    },
-                    IO_CAPACITY + 1
-                ),
+                Transaction::file(&fd, Transfer::Read, IO_CAPACITY + 1),
                 Err(errno::ENOMEM)
             ));
         });
         let mut tx = read_transaction(&fd, 1);
-        assert!(matches!(
-            complete(&mut tx),
-            Ok(Reply::Io { count: 1, next: 1 })
-        ));
+        assert!(matches!(tx.execute(), Ok(Progress { count: 1, next: 1 })));
         assert_eq!(tx.staging_identity(), identity);
         assert_eq!(tx.buffer(), b"d");
     });
     assert_eq!(counts, (0, 1, 0));
     drop(fd);
-    assert_eq!(backend.counts(), (2, 2, 0));
+    assert_eq!(backend.counts(), (1, 1, 0));
 }

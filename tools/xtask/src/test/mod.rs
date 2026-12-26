@@ -423,6 +423,12 @@ fn prepare_test_initramfs(
             )?;
             let test_dir = test_namespace.join("bin");
             fs::create_dir_all(&test_dir)?;
+            // Same ordered fixture as storage-contract's writable FAT directory.
+            let batch = test_namespace.join("batch");
+            fs::create_dir_all(&batch)?;
+            for name in ["A", "B", &"X".repeat(255)] {
+                fs::write(batch.join(name), [])?;
+            }
             let api_case = workflow::build_user_program(profile, "test_api_case", true)?;
             fs::copy(api_case, test_dir.join("api-case"))?;
             provenance.mark_prefix("init", crate::initramfs::Origin::TestSupervisor)?;

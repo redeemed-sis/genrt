@@ -198,6 +198,7 @@ int main(void) {
     run_case("descriptors");
     run_case("raw-descriptors");
     run_case("directory-io");
+    run_case("directory-streams");
     run_case("syscall-boundaries");
     run_case("cwd-paths");
     run_case("process-control");

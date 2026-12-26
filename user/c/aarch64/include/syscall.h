@@ -10,9 +10,9 @@
 
 extern char **environ;
 
-#define DT_UNKNOWN 0
-#define DT_DIR 4
-#define DT_REG 8
+#define GENRT_DT_UNKNOWN 0
+#define GENRT_DT_DIR 4
+#define GENRT_DT_REG 8
 
 struct genrt_dirent64 {
     unsigned long long d_ino;

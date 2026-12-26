@@ -1,8 +1,8 @@
 //! Private executable capture through the same offset and staging contract as read.
 use super::{
-    backend::{IO_CAPACITY, Kind, Operation, Reply},
+    backend::{IO_CAPACITY, Kind, Progress},
     fd::OpenDescription,
-    io::IoTransaction,
+    io::{IoTransaction, Transfer},
 };
 use crate::errno::{self, Errno};
 use alloc::vec::Vec;
@@ -13,13 +13,7 @@ pub(super) fn read_file(description: &OpenDescription) -> Result<Vec<u8>, Errno>
     if description.location().node().kind != Kind::File {
         return Err(errno::EISDIR);
     }
-    let stat = IoTransaction::file(description, Operation::Stat, 0)?.execute()?;
-    let Reply::Stat(stat) = stat else {
-        return Err(errno::EIO);
-    };
-    if stat.node != description.location().node() {
-        return Err(errno::EIO);
-    }
+    let stat = description.location().stat()?;
     let length = usize::try_from(stat.size)
         .ok()
         .filter(|n| *n <= isize::MAX as usize)
@@ -28,17 +22,8 @@ pub(super) fn read_file(description: &OpenDescription) -> Result<Vec<u8>, Errno>
     image.try_reserve_exact(length).map_err(|_| errno::ENOMEM)?;
     while image.len() < length {
         let chunk = (length - image.len()).min(IO_CAPACITY);
-        let mut tx = IoTransaction::file(
-            description,
-            Operation::Read {
-                offset: 0,
-                limit: chunk,
-            },
-            chunk,
-        )?;
-        let Reply::Io { count, next } = tx.execute()? else {
-            return Err(errno::EIO);
-        };
+        let mut tx = IoTransaction::file(description, Transfer::Read, chunk)?;
+        let Progress { count, next } = tx.execute()?;
         if count == 0 || count > chunk || next != (image.len() + count) as u64 {
             return Err(errno::EIO);
         }

@@ -1,8 +1,10 @@
 pub mod backend;
 pub(crate) mod call;
+mod dirent;
 mod fat;
 pub mod fd;
 pub mod initramfs;
+mod inode;
 pub(crate) mod io;
 mod mounts;
 pub mod ramfs;

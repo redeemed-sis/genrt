@@ -1,3 +1,4 @@
+#include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/stat.h>
@@ -66,11 +67,41 @@ int access(const char *path, int mode) {
     return faccessat(AT_FDCWD, path, mode, 0);
 }
 
-int open(const char *path, int flags, ...) {
+int openat(int fd, const char *path, int flags, ...) {
     int raw = genrt_open_flags(flags);
     if (raw < 0) return genrt_result(raw);
-    /* SYS_OPEN reserves mode; permissions are not mutable. */
-    return genrt_result(genrt_syscall3(SYS_OPEN, (long)path, raw, 0));
+    mode_t mode = 0;
+    if (flags & O_CREAT) {
+        va_list args;
+        va_start(args, flags);
+        mode = va_arg(args, mode_t);
+        va_end(args);
+    }
+    return genrt_result(genrt_syscall4(SYS_OPENAT, raw_dirfd(fd), (long)path, raw, mode));
+}
+
+int open(const char *path, int flags, ...) {
+    if (!(flags & O_CREAT)) return openat(AT_FDCWD, path, flags);
+    va_list args;
+    va_start(args, flags);
+    mode_t mode = va_arg(args, mode_t);
+    va_end(args);
+    return openat(AT_FDCWD, path, flags, mode);
+}
+
+int fcntl(int fd, int cmd, ...) {
+    if (cmd == F_GETFD) {
+        long flags = genrt_result(genrt_syscall2(SYS_FCNTL, fd, GENRT_F_GETFD));
+        return flags > 0 ? FD_CLOEXEC : (int)flags;
+    }
+    if (cmd != F_SETFD) return genrt_result(-GENRT_EINVAL);
+    va_list args;
+    va_start(args, cmd);
+    int flags = va_arg(args, int);
+    va_end(args);
+    if (flags & ~FD_CLOEXEC) return genrt_result(-GENRT_EINVAL);
+    return genrt_result(genrt_syscall3(SYS_FCNTL, fd, GENRT_F_SETFD,
+                                      flags ? GENRT_FD_CLOEXEC : 0));
 }
 
 ssize_t read(int fd, void *buf, size_t count) {
@@ -113,14 +144,24 @@ char *getcwd(char *buf, size_t size) {
     return genrt_result(genrt_syscall2(SYS_GETCWD, (long)buf, size)) < 0 ? NULL : buf;
 }
 
+int mkdirat(int fd, const char *path, mode_t mode) {
+    return genrt_result(genrt_syscall3(SYS_MKDIRAT, raw_dirfd(fd), (long)path, mode));
+}
+
 int mkdir(const char *path, mode_t mode) {
-    return genrt_result(genrt_syscall2(SYS_MKDIR, (long)path, mode));
+    return mkdirat(AT_FDCWD, path, mode);
+}
+
+int unlinkat(int fd, const char *path, int flags) {
+    if (flags & ~AT_REMOVEDIR) return genrt_result(-GENRT_EINVAL);
+    return genrt_result(genrt_syscall3(SYS_UNLINKAT, raw_dirfd(fd), (long)path,
+                                      flags ? GENRT_AT_REMOVEDIR : 0));
 }
 
 int unlink(const char *path) {
-    return genrt_result(genrt_syscall1(SYS_UNLINK, (long)path));
+    return unlinkat(AT_FDCWD, path, 0);
 }
 
 int rmdir(const char *path) {
-    return genrt_result(genrt_syscall1(SYS_RMDIR, (long)path));
+    return unlinkat(AT_FDCWD, path, AT_REMOVEDIR);
 }

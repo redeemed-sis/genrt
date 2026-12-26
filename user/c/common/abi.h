@@ -25,7 +25,7 @@ static inline long genrt_result(long value) {
 }
 
 static inline int genrt_open_flags(int flags) {
-    const int supported = O_ACCMODE | O_CREAT | O_EXCL | O_TRUNC | O_APPEND | O_DIRECTORY;
+    const int supported = O_ACCMODE | O_CREAT | O_EXCL | O_TRUNC | O_APPEND | O_DIRECTORY | O_CLOEXEC;
     if ((flags & ~supported) || (flags & O_ACCMODE) == O_ACCMODE)
         return -GENRT_EINVAL;
     int raw = (flags & O_ACCMODE) == O_RDONLY ? 0 : (flags & O_ACCMODE) == O_WRONLY ? 1 : 2;
@@ -34,6 +34,7 @@ static inline int genrt_open_flags(int flags) {
     if (flags & O_TRUNC) raw |= 01000;
     if (flags & O_APPEND) raw |= 02000;
     if (flags & O_DIRECTORY) raw |= 0200000;
+    if (flags & O_CLOEXEC) raw |= 02000000;
     return raw;
 }
 

@@ -1,6 +1,7 @@
 #include "artifact_marker.h"
 #include "syscall.h"
 #include <stdio.h>
+#include <stddef.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -25,14 +26,11 @@ struct stats {
     unsigned long dc, dop, dt, dw, rc, ro, rt, rw;
 };
 
-static int stats(struct stats *s) {
+static int read_stats(int fd, struct stats *s) {
     char text[192];
-    int fd = open(A "/stats", O_RDONLY);
-    CHECK(fd >= 3);
     long n = read(fd, text, sizeof(text) - 1);
     CHECK(n > 0);
     text[n] = 0;
-    CHECK(close(fd) == 0);
     const char *keys[] = {"opens=", " closes=", " live=", " pending=", " completed=",
         " dc=", " do=", " dt=", " dw=", " rc=", " ro=", " rt=", " rw="};
     unsigned long *values[] = {&s->opens, &s->closes, &s->live, &s->pending, &s->completed,
@@ -47,6 +45,12 @@ static int stats(struct stats *s) {
         while (*p >= '0' && *p <= '9') *values[i] = *values[i] * 10 + (unsigned)(*p++ - '0');
     }
     CHECK(strcmp(p, "\n") == 0);
+    return 0;
+}
+
+static int stats(struct stats *s) {
+    int fd = open(A "/stats", O_RDONLY);
+    CHECK(fd >= 3 && read_stats(fd, s) == 0 && close(fd) == 0);
     return 0;
 }
 
@@ -73,7 +77,7 @@ static int contents(const char *path, const char *expected) {
 }
 
 static int put(const char *path, const char *data) {
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC);
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     CHECK(fd >= 3 && write(fd, data, strlen(data)) == (long)strlen(data));
     CHECK(close(fd) == 0);
     return 0;
@@ -82,7 +86,9 @@ static int put(const char *path, const char *data) {
 static int entry(int fd, const char *name, long cookie, int type) {
     unsigned char bytes[256] __attribute__((aligned(8)));
     memset(bytes, 0xa5, sizeof(bytes));
-    long n = getdents64(fd, bytes, sizeof(bytes) - 8);
+    size_t exact = (offsetof(struct genrt_dirent64, d_name) + strlen(name) + 8) & ~(size_t)7;
+    CHECK(exact <= sizeof(bytes) - 8);
+    long n = getdents64(fd, bytes, exact);
     CHECK(n >= 24 && n <= (long)sizeof(bytes) - 8 && n % 8 == 0);
     struct genrt_dirent64 *e = (struct genrt_dirent64 *)bytes;
     CHECK(e->d_reclen == n && e->d_off == cookie && e->d_type == type);
@@ -114,25 +120,25 @@ static int paths(void) {
     CHECK(tiny[0] == 'x' && tiny[1] == 'y');
     CHECK(genrt_syscall2(SYS_GETCWD, (long)BAD, sizeof(cwd)) == -EFAULT);
     CHECK(FAILS(open("", O_RDONLY), ENOENT) && FAILS(open(BAD, O_RDONLY), EFAULT));
-    CHECK(FAILS(open("must-not-create", O_CREAT | O_DIRECTORY), EINVAL));
+    CHECK(FAILS(open("must-not-create", O_CREAT | O_DIRECTORY, 0644), EINVAL));
     CHECK(FAILS(open("must-not-create", O_RDONLY), ENOENT));
     static char longname[4097];
     memset(longname, 'q', 4096); longname[4096] = 0;
-    CHECK(FAILS(open(longname, O_CREAT | O_WRONLY), ENAMETOOLONG));
+    CHECK(FAILS(open(longname, O_CREAT | O_WRONLY, 0644), ENAMETOOLONG));
     CHECK(FAILS(open(longname, O_RDONLY), ENAMETOOLONG));
     CHECK(chdir("/../../") == 0 && getcwd(cwd, sizeof(cwd)) && strcmp(cwd, "/") == 0);
     int fd = open(A "/sub", O_DIRECTORY);
     CHECK(fd >= 3 && FAILS(getdents64(fd, cwd, 1), EINVAL));
     CHECK(FAILS(read(fd, cwd, sizeof(cwd)), EISDIR));
     CHECK(FAILS(getdents64(fd, BAD, 128), EFAULT));
-    CHECK(entry(fd, "seed", 1, DT_REG) == 0);
+    CHECK(entry(fd, "seed", 1, GENRT_DT_REG) == 0);
     CHECK(getdents64(fd, cwd, sizeof(cwd)) == 0 && close(fd) == 0);
     fd = open(A "/dynamic", O_RDONLY);
     CHECK(fd >= 3 && FAILS(getdents64(fd, cwd, sizeof(cwd)), ENOTDIR) && close(fd) == 0);
     fd = open(A, O_DIRECTORY);
     CHECK(fd >= 3);
     const char *names[] = {"dynamic", "errors", "open-error", "pending", "pending-control", "stats", "sub"};
-    for (unsigned i = 0; i < 7; i++) CHECK(entry(fd, names[i], i + 1, i == 6 ? DT_DIR : DT_REG) == 0);
+    for (unsigned i = 0; i < 7; i++) CHECK(entry(fd, names[i], i + 1, i == 6 ? GENRT_DT_DIR : GENRT_DT_REG) == 0);
     CHECK(getdents64(fd, cwd, sizeof(cwd)) == 0 && close(fd) == 0);
     return 0;
 }
@@ -147,7 +153,7 @@ static int generated(void) {
 
 static int writable(void) {
     char data[32];
-    int fd = open(A "/write", O_CREAT | O_RDWR);
+    int fd = open(A "/write", O_CREAT | O_RDWR, 0644);
     CHECK(fd >= 3 && write(fd, "ab", 2) == 2 && write(fd, "cd", 2) == 2);
     CHECK(read(fd, data, sizeof(data)) == 0 && close(fd) == 0);
     CHECK(contents(A "/write", "abcd") == 0);
@@ -166,7 +172,7 @@ static int writable(void) {
     const int flags[] = {O_WRONLY, O_RDWR, O_WRONLY | O_APPEND, O_WRONLY | O_TRUNC};
     for (unsigned i = 0; i < sizeof(flags) / sizeof(flags[0]); i++)
         CHECK(FAILS(open("/.__genrt_test__/fixtures/known-content", flags[i]), EROFS));
-    CHECK(FAILS(open("/.__genrt_test__/fixtures/new", O_CREAT | O_WRONLY), EROFS));
+    CHECK(FAILS(open("/.__genrt_test__/fixtures/new", O_CREAT | O_WRONLY, 0644), EROFS));
     fd = open(A "/errors", O_RDWR);
     CHECK(fd >= 3 && FAILS(read(fd, data, 1), EIO) && FAILS(write(fd, "x", 1), EIO) && close(fd) == 0);
     CHECK(FAILS(open(A "/open-error", O_RDONLY), EIO));
@@ -176,7 +182,7 @@ static int writable(void) {
 static int large_io(void) {
     static unsigned char source[65573], dest[65575];
     for (size_t i = 0; i < sizeof(source); i++) source[i] = (unsigned char)(i * 37u + 11u);
-    int fd = open(A "/large", O_CREAT | O_RDWR | O_TRUNC);
+    int fd = open(A "/large", O_CREAT | O_RDWR | O_TRUNC, 0644);
     CHECK(fd >= 3 && FAILS(write(fd, BAD, 8), EFAULT));
     CHECK(FAILS(write(fd, BAD, sizeof(source)), EFAULT));
     CHECK((write(fd, source, (size_t)-1) == -1 && errno == EINVAL));
@@ -216,7 +222,7 @@ static int large_io(void) {
     memcpy(path, A "/", sizeof(A));
     memset(path + sizeof(A), 'q', 256);
     path[sizeof(A) + 256] = 0;
-    CHECK(FAILS(open(path, O_CREAT | O_WRONLY), ENAMETOOLONG));
+    CHECK(FAILS(open(path, O_CREAT | O_WRONLY, 0644), ENAMETOOLONG));
     path[sizeof(A) + 255] = 0;
     CHECK(put(path, "boundary") == 0 && contents(path, "boundary") == 0);
     fd = open(A, O_DIRECTORY); CHECK(fd >= 3);
@@ -225,9 +231,16 @@ static int large_io(void) {
     for (;;) {
         long n = getdents64(fd, directory, sizeof(directory)); CHECK(n >= 0);
         if (n == 0) break;
-        struct genrt_dirent64 *e = (struct genrt_dirent64 *)directory;
-        CHECK(e->d_ino != 0 && e->d_reclen == n && strlen(e->d_name) <= 255);
-        if (!strcmp(e->d_name, path + sizeof(A))) found++;
+        for (size_t offset = 0; offset < (size_t)n;) {
+            CHECK((size_t)n - offset >= 24);
+            struct genrt_dirent64 *e = (void *)(directory + offset);
+            CHECK(e->d_ino && e->d_reclen >= 24 && e->d_reclen % 8 == 0
+                  && e->d_reclen <= (size_t)n - offset);
+            size_t len = strnlen(e->d_name, e->d_reclen - 19u);
+            CHECK(len && len < e->d_reclen - 19u && len <= GENRT_NAME_MAX);
+            if (!strcmp(e->d_name, path + sizeof(A))) found++;
+            offset += e->d_reclen;
+        }
     }
     CHECK(found == 1 && close(fd) == 0);
     return 0;
@@ -236,7 +249,7 @@ static int large_io(void) {
 static int copy_program(const char *source, const char *target) {
     unsigned char bytes[4096];
     int input = open(source, O_RDONLY);
-    int output = open(target, O_CREAT | O_TRUNC | O_WRONLY);
+    int output = open(target, O_CREAT | O_TRUNC | O_WRONLY, 0644);
     CHECK(input >= 3 && output >= 3);
     ssize_t count;
     while ((count = read(input, bytes, sizeof(bytes))) > 0) {
@@ -271,24 +284,24 @@ static int inheritance(void) {
     CHECK(read(independent, bytes, 2) == 2 && memcmp(bytes, "ab", 2) == 0);
     CHECK(close(fd) == 0 && close(independent) == 0);
     fd = open("/.__genrt_test__/fixtures/directory", O_DIRECTORY);
-    CHECK(fd >= 3 && entry(fd, "a", 1, DT_REG) == 0);
+    CHECK(fd >= 3 && entry(fd, "a", 1, GENRT_DT_REG) == 0);
     child = fork(); CHECK(child >= 0);
     if (child == 0) {
         int alias = dup(fd);
         CHECK(alias >= 0 && fstat(alias, &before) == 0 && S_ISDIR(before.st_mode));
         CHECK(fstatat(fd, ".", &after, 0) == 0 && before.st_dev == after.st_dev
               && before.st_ino == after.st_ino && fstatat(alias, "a", &after, 0) == 0);
-        CHECK(entry(fd, "b", 2, DT_REG) == 0);
+        CHECK(entry(alias, "b", 2, GENRT_DT_REG) == 0);
         return 0;
     }
     CHECK(wait_ok(child) == 0 && getdents64(fd, bytes, sizeof(bytes)) == 0 && close(fd) == 0);
     CHECK(chdir(A "/sub") == 0);
     fd = open("seed", O_RDONLY); CHECK(fd == 3 && read(fd, bytes, 2) == 2);
     int dir = open(".", O_DIRECTORY); CHECK(dir == 4);
-    int writable = open(A "/exec-write", O_CREAT | O_RDWR | O_TRUNC);
+    int writable = open(A "/exec-write", O_CREAT | O_RDWR | O_TRUNC, 0644);
     CHECK(writable == 5 && write(writable, "ab", 2) == 2);
     CHECK(FAILS(execve("missing", NULL, NULL), ENOENT));
-    CHECK(entry(dir, "seed", 1, DT_REG) == 0);
+    CHECK(entry(dir, "seed", 1, GENRT_DT_REG) == 0);
     char *args[] = {"vfs-case", "exec-probe", NULL};
     execve(A "/deferred-exec", args, NULL);
     return failure(__LINE__);
@@ -318,7 +331,7 @@ static int capacity(void) {
         return failure(__LINE__);
     }
     CHECK(wait_ok(child) == 0);
-    CHECK(FAILS(open(A "/capacity-no-create", O_CREAT | O_WRONLY), EMFILE));
+    CHECK(FAILS(open(A "/capacity-no-create", O_CREAT | O_WRONLY, 0644), EMFILE));
     CHECK(FAILS(open(A "/write", O_WRONLY | O_TRUNC), EMFILE));
     CHECK(close(fds[7]) == 0 && open(A "/dynamic", O_RDONLY) == fds[7]);
     for (int i = 0; i < 29; i++) CHECK(close(fds[i]) == 0);
@@ -416,7 +429,7 @@ static int reset_gate(void) {
 static int concurrent(void) {
     unsigned char records[64];
     for (unsigned i = 0; i < sizeof(records); i++) records[i] = (unsigned char)i;
-    int fd = open(A "/records", O_CREAT | O_WRONLY | O_TRUNC);
+    int fd = open(A "/records", O_CREAT | O_WRONLY | O_TRUNC, 0644);
     CHECK(fd >= 3 && write(fd, records, sizeof(records)) == sizeof(records) && close(fd) == 0);
     fd = open(A "/records", O_RDONLY); CHECK(fd >= 3);
     CHECK(reset_gate() == 0);
@@ -429,7 +442,7 @@ static int concurrent(void) {
             unsigned char seen[64]; size_t count = 0;
             for (;;) { long n = read(fd, seen + count, 1); CHECK(n == 0 || n == 1); if (!n) break; count++; CHECK(count <= 64); }
             const char *out = worker ? A "/seen-b" : A "/seen-a";
-            int result = open(out, O_CREAT | O_WRONLY | O_TRUNC); CHECK(result >= 3);
+            int result = open(out, O_CREAT | O_WRONLY | O_TRUNC, 0644); CHECK(result >= 3);
             CHECK(write(result, seen, count) == (long)count && close(result) == 0);
             return 0;
         }
@@ -481,20 +494,26 @@ static int mutation_progress(unsigned long expected) {
 
 static int deferred_mutations(void) {
     struct stats before, now, after;
-    CHECK(put(A "/mutation-progress", "0") == 0 && stats(&before) == 0);
+    /* A suspended create owns the namespace. Observe it via existing OFDs,
+       without performing another lookup in the same filesystem. */
+    int monitor = open(A "/stats", O_RDONLY);
+    int progress = open(A "/mutation-progress", O_CREAT | O_TRUNC | O_WRONLY, 0644);
+    CHECK(monitor >= 3 && progress >= 3 && write(progress, "0", 1) == 1);
+    CHECK(read_stats(monitor, &before) == 0);
     CHECK(sched_setforkaffinity(1) == 0);
     pid_t child = fork(); CHECK(child >= 0);
     if (child == 0) {
-        int fd = open(A "/deferred-record", O_CREAT | O_EXCL | O_RDWR | O_TRUNC);
-        CHECK(fd >= 3 && mutation_progress(3) == 0);
-        CHECK(write(fd, "old", 3) == 3 && mutation_progress(4) == 0 && close(fd) == 0);
+        /* A new empty file needs no second truncate after publication. */
+        int fd = open(A "/deferred-record", O_CREAT | O_EXCL | O_RDWR | O_TRUNC, 0644);
+        CHECK(fd >= 3 && mutation_progress(2) == 0);
+        CHECK(write(fd, "old", 3) == 3 && mutation_progress(3) == 0 && close(fd) == 0);
         fd = open(A "/deferred-record", O_WRONLY | O_TRUNC);
-        CHECK(fd >= 3 && mutation_progress(6) == 0);
-        CHECK(write(fd, "A", 1) == 1 && mutation_progress(7) == 0 && close(fd) == 0);
+        CHECK(fd >= 3 && mutation_progress(5) == 0);
+        CHECK(write(fd, "A", 1) == 1 && mutation_progress(6) == 0 && close(fd) == 0);
         fd = open(A "/deferred-record", O_WRONLY | O_APPEND);
-        CHECK(fd >= 3 && mutation_progress(8) == 0);
-        CHECK(write(fd, "BC", 2) == 2 && mutation_progress(9) == 0);
-        CHECK(write(fd, "DE", 2) == 2 && mutation_progress(10) == 0);
+        CHECK(fd >= 3 && mutation_progress(7) == 0);
+        CHECK(write(fd, "BC", 2) == 2 && mutation_progress(8) == 0);
+        CHECK(write(fd, "DE", 2) == 2 && mutation_progress(9) == 0);
         /* The backend sleeps after each seek, before returning its result. */
         int alias = dup(fd);
         CHECK(alias >= 3 && lseek(fd, -2, SEEK_END) == 3);
@@ -505,27 +524,29 @@ static int deferred_mutations(void) {
     unsigned long published = 0;
     unsigned observed_stages = 0;
     for (unsigned i = 0; i < 3000; i++) {
-        CHECK(stats(&now) == 0);
+        CHECK(lseek(monitor, 0, SEEK_SET) == 0 && read_stats(monitor, &now) == 0);
         unsigned long submitted = now.dc + now.dop + now.dt + now.dw
             - before.dc - before.dop - before.dt - before.dw;
         unsigned long resumed = now.rc + now.ro + now.rt + now.rw
             - before.rc - before.ro - before.rt - before.rw;
-        CHECK(submitted <= 10 && resumed <= submitted);
+        CHECK(submitted <= 9 && resumed <= submitted);
         if (submitted > published && submitted > resumed) {
             char text[32];
             int n = snprintf(text, sizeof(text), "%lu", submitted);
-            CHECK(n > 0 && (size_t)n < sizeof(text) && put(A "/mutation-progress", text) == 0);
+            CHECK(n > 0 && (size_t)n < sizeof(text) && lseek(progress, 0, SEEK_SET) == 0);
+            CHECK(write(progress, text, (size_t)n) == n);
             published = submitted;
             observed_stages++;
         }
-        if (resumed == 10) break;
+        if (resumed == 9) break;
         CHECK(usleep(100) == 0);
     }
-    CHECK(published == 10 && observed_stages == 10 && wait_ok(child) == 0);
-    CHECK(stats(&after) == 0 && after.live == before.live);
+    CHECK(published == 9 && observed_stages == 9 && wait_ok(child) == 0);
+    CHECK(lseek(monitor, 0, SEEK_SET) == 0 && read_stats(monitor, &after) == 0);
+    CHECK(after.live == before.live && close(progress) == 0 && close(monitor) == 0);
     CHECK(after.dc == before.dc + 1 && after.rc == before.rc + 1);
     CHECK(after.dop == before.dop + 3 && after.ro == before.ro + 3);
-    CHECK(after.dt == before.dt + 2 && after.rt == before.rt + 2);
+    CHECK(after.dt == before.dt + 1 && after.rt == before.rt + 1);
     CHECK(after.dw == before.dw + 4 && after.rw == before.rw + 4);
     CHECK(contents(A "/deferred-record", "ABCDE") == 0);
     int checkpoint = open(A "/pending-control", O_WRONLY);
