@@ -603,10 +603,21 @@ This smoke check is separate from the matched scalar comparisons.
 
 ## FAT32 mutation validation
 
-The independent `storage-contract` tests writable FAT directory mutations,
-including two CPUs racing to create one directory, active references and
-mountpoint aliases, and persisted namespace state after fsync and reboot.
-The host runs `fsck.fat -n` on both partition copies.
+Host FAT tests exercise detached handles, short aliases, inode reuse
+protection, long paths after directory moves, failed mutations, storage
+reclamation, zero extension and sync errors across mounted instances.
+
+The four-CPU `storage-contract` checks directory creation races, mountpoint
+protection and persisted namespace changes. Its `file-lifecycle` case uses
+production libc calls to unlink open files, reuse names, move cwd, replace
+a destination during cross-CPU opens, truncate, check zero fill and sync.
+A second QEMU boot checks the resulting names and bytes. The host extracts
+`LIFE.BIN` with mcopy and checks both partitions with `fsck.fat -n`.
+
+Physical Pi verification of [these lifecycle changes](storage.md#file-lifetime-and-recovery)
+is pending. Repeat with temporary files on writable DATA, sync, reboot,
+check persisted contents and inspect the unmounted partition with fsck.
+Earlier board runs below are not evidence for these operations.
 
 ## Binary UART transfer
 

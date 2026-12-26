@@ -79,7 +79,11 @@ remain uninstrumented and reject diagnostic kernel markers.
   Metadata checks distinguish the pinned lower directory and separate FAT
   devices. `directory-relative` checks the same batch and stream fixture as
   ramfs, nested openat/mkdirat/unlinkat, mount crossings, read-only errors,
-  busy removal and unpinned buffered names without changing cwd.
+  busy directory removal and unpinned buffered names without changing cwd.
+  `file-lifecycle` exercises unlink with duplicate and inherited descriptors,
+  immediate name reuse, moved cwd and directory descriptors, open destination
+  replacement during cross-CPU lookup, zero extension and global sync.
+  Both boots and the host verify the final eight bytes of LIFE.BIN.
   The long-listings case runs production /bin/ls on /, /bin, FAT,
   regular files and mixed operands. It checks bounded stdout/stderr captures,
   UTC formatting and exit status, without interpreting serial output.

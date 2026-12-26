@@ -18,11 +18,11 @@ rm /mnt/disk/DATA/logs/test.txt
 rmdir /mnt/disk/DATA/logs
 ```
 
-The commands accept one absolute or relative path. Directories must be empty
-for removal; an open file, current directory or mountpoint cannot be removed.
-There is no recursive removal, and close is not a durability guarantee.
-Programs needing durable namespace changes can open and fsync the parent
-directory before reboot.
+The commands accept one absolute or relative path. Removing an open regular
+file frees its name immediately. Its descriptors still work, even if a new
+file takes that name. Directories must be empty and not in use; cwd and
+mountpoints are protected. There is no recursive removal. Close is not a
+durability guarantee: call fsync on the parent directory or sync before reboot.
 
 ## Boot mount configuration
 
@@ -319,6 +319,8 @@ explicitly fsyncs these files before poweroff. The second boot reads them
 without rerunning the script, but still exercises other writable operations.
 The guest checks the start and end of `PRINTF.TXT`; the host compares the
 complete contents of four other redirected files after each boot.
+The [lifecycle case](testing.md#fat32-mutation-validation) also verifies
+the replaced and extended LIFE.BIN across both boots.
 
 The first QEMU process uses an explicit initramfs `/etc/fstab`, writes
 131109 deterministic bytes (two 64 KiB batches and a 37-byte tail) to
@@ -497,20 +499,36 @@ observations do not establish a timing bound or isolate CPU execution time.
 ## FAT object identity
 
 [ADR-0101](../memory/decisions/ADR-0101-typed-vfs-objects.md) keeps the identity domain
-local to a mounted volume. IDs are stable across closing, reopening, growth
-and truncation, not guaranteed across a reboot.
+local to a mounted volume. IDs survive closing, reopening, growth,
+truncation and rename, but are not guaranteed across a reboot.
 
 - The root is 1. For entries already on disk, the ID combines the parent
   directory cluster and the physical 32-byte slot of the short entry.
   It is not the enumeration cursor or the file's first data cluster.
 - New objects receive a fresh number with bit 62 set. The adapter indexes
   additions by parent and short name for files, or parent and allocated
-  directory cluster for directories. These are the keys returned by
-  resident-fat 0.3.1, so publication needs no second disk read. Successful
-  removal discards the mapping. A reused slot cannot revive an earlier ID.
+  directory cluster for directories. A move records the new placement
+  against the original ID, including for files present at mount. Removal
+  retires the mapping. A reused slot cannot revive an earlier ID.
 - Case variants and short aliases share the stored canonical binding. A
   spelling that would reopen another slot is rejected. Payload reads and
   writes use the inode's one shared handle, with separate open positions.
+
+## File lifetime and recovery
+
+The [local resident-fat extension](../crates/resident-fat/GENRT.md) lets
+a removed or replaced file keep its clusters without retaining a directory
+slot or copying file contents. Reads, writes and truncation use the same
+detached handle. New opens see the replacement. The last close does no I/O:
+the next volume operation, including fsync or sync, reclaims any chains
+whose handles are no longer in use. A live detached file keeps the FAT
+dirty flag set even after sync.
+
+Rename is atomic for namespace lookups on a running system. It cannot
+provide crash atomicity on FAT32. Power loss during a move or while files
+are detached can leave lost chains, incomplete names or duplicate entries.
+After an unclean shutdown inspect the unmounted partition with a FAT checker.
+See [ADR-0102](../memory/decisions/ADR-0102-file-lifecycle.md).
 
 ## Ownership and limits
 
@@ -543,7 +561,7 @@ and truncation, not guaranteed across a reboot.
   Mount returns the disk before walking the target path, which may need it too.
 - `resident-fat` 0.3.1 retains the FAT and parsed directories. Directory batches
   create no child inodes or file handles. Lookup does not open existing
-  files. The handle is released when its last live inode reference goes.
+  files. Linked file handles live with their inodes.
   All OFDs for one file share one canonical handle and fresh metadata, but
   retain independent positions across distinct opens. Payload I/O does
   not remount or reopen by path. Append holds the logical lease across all
@@ -560,7 +578,7 @@ and truncation, not guaranteed across a reboot.
   active-FAT selection or FAT32 revision. FSInfo `0`/`0xffff` means absent;
   the unused backup-boot-sector field does not restrict mounting. No duplicate
   cluster-count threshold or FAT-bit-size ceiling is imposed by the adapter.
-- `fsync` publishes FAT/FSInfo and library dirty-state metadata, then performs
+- `fsync` and per-volume work in `sync` publish FAT/FSInfo, then perform
   transport FLUSH without unmounting. Close/drop perform no disk I/O. Ordinary
   writes do not imply durability; explicitly sync before powering off.
 - The adapter passes partial sector edges and aligned runs of up to 128
@@ -577,8 +595,11 @@ and truncation, not guaranteed across a reboot.
   merely by taking more steps or time. CPU-only chain scans and directory
   parsing have no hard wall-time bound; corruption checks belong to the FAT
   library. Real device timeouts still latch and prevent further submissions.
-- No fixed visited-object count applies. FAT still limits local paths to
-  1024 bytes and 32 components, with at most 255 bytes per VFS component. Mirroring-disabled/active-FAT volumes
+- No fixed visited-object count applies. VFS limits input paths and new
+  destination paths to 4096 bytes, components to 255 bytes. Moving an
+  ancestor can lengthen existing descendant paths beyond that input bound;
+  relative lookup via a pinned directory still works.
+  Mirroring-disabled/active-FAT volumes
   are rejected with `ENOTSUP`: the pinned library always reads the first FAT
   and updates every copy. Legacy non-ASCII OEM short names without
   an LFN are unsupported; UTF-8 long names use the library's Unicode handling.

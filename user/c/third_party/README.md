@@ -14,7 +14,8 @@ the stream registry for both library and consumers. It flushes output after
 finalizers, preserves the registry on repeated flushes, propagates I/O
 errors, updates getline ownership after realloc, handles exclusive creation,
 validates fdopen, honors inherited positions and append, and distinguishes
-genrt's terminal fault status from a stopped child. Re-evaluate these changes
+genrt's terminal fault status from a stopped child. It also declares
+renameat in stdio.h for the genrt port. Re-evaluate these changes
 against upstream before updating the archive, digest and notice together.
 
 [Build recipe](../../../tools/xtask/src/picolibc.rs) and

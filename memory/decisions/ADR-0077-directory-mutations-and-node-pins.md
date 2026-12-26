@@ -17,6 +17,9 @@ for raw mutation syscalls.
 Partially superseded by [ADR-0101](ADR-0101-typed-vfs-objects.md)
 for FAT registry retirement.
 
+Partially superseded by [ADR-0102](ADR-0102-file-lifecycle.md)
+for regular-file removal and reclamation.
+
 ## Context
 
 A FAT slot or cluster can belong to a different object immediately after

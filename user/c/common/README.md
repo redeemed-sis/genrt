@@ -32,7 +32,9 @@ the matching kernel after the [directory ABI change](../../../memory/decisions/A
 Raw results use negative errno. Public failures return -1 and set errno,
 except for pointer results (NULL or `(void *)-1` for sbrk),
 `clock_nanosleep` and `posix_memalign` (positive error number), and
-`sleep` (unslept seconds). An unsupported open flag fails with EINVAL.
+`sleep` (unslept seconds). The void sync wrapper sets errno only on
+failure; see [file lifecycle](../aarch64/README.md#file-lifecycle) for
+rename, truncate and sync. An unsupported open flag fails with EINVAL.
 Only F_GETFD and F_SETFD are supported by fcntl. There is no permission
 enforcement or signal delivery. A reaped fault retains terminal status
 0x7f; it is neither a stop nor a normal exit.

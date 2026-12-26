@@ -4,6 +4,9 @@
 
 Accepted. Partially supersedes the decisions listed below.
 
+Partially superseded by [ADR-0102](ADR-0102-file-lifecycle.md)
+for movable bindings and the FAT library extension.
+
 ## Context
 
 A pathname, a live object and an open description have different lifetimes.

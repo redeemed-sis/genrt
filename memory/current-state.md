@@ -409,6 +409,7 @@ accepted ADRs remain authoritative when details differ.
   current-EL kernel faults stay fatal.
 - The syscall ABI supports `openat`, `read`, `write`, `close`, `dup`, `dup2`,
   `fsync`, `lseek`, `genrt_uart_open`, `getdents64`, `mount`, `mkdirat`, `unlinkat`, `fcntl`,
+  `renameat`, `truncate`, `ftruncate`, `sync`,
   `fstat`, `fstatat`, `faccessat`, `chdir`, `getcwd`, `brk`, `fork`, `execve`, `waitpid`, `sched_setforkaffinity`,
   `sched_getaffinity`, `clock_gettime`, `clock_getres`, `clock_nanosleep`,
   Linux-shaped `reboot`, and `exit` with negative errno returns. Restart and
@@ -510,14 +511,15 @@ accepted ADRs remain authoritative when details differ.
   Only `--dma-test` runs the Pi diagnostics. The [board checks](../docs/testing.md#raspberry-pi-dma-verification)
   cover memory copies, not peripheral transfers. See
   [ADR-0094](decisions/ADR-0094-dma-ownership.md).
-- Writable FAT32 supports single-component mkdir, unlink and rmdir operations
-  under mount-aware traversal. Busy objects cannot be removed; reclaimed slots
-  receive fresh identities. A sleepable filesystem namespace lease covers
-  lookup to pin and removal to commit. Ordinary payload I/O bypasses it.
-- FAT uses pinned resident-fat 0.3.1 with one persistent filesystem and one
+- [File lifetime](decisions/ADR-0102-file-lifecycle.md) separates unlink
+  and replacement from last close. Open regular files survive with zero
+  links. Live directories and mountpoints still reject removal. Rename
+  moves the canonical binding across directories within one mount.
+  FAT defers detached chain release to subsequent volume work or sync.
+- FAT uses a local extension of resident-fat 0.3.1 with one persistent filesystem and one
   canonical file handle per live opened inode under a volume lease. IDs
   for existing objects use parent cluster and entry slot. An index tracks
-  only live additions since mount. Enumeration creates no child inodes and
+  only additions and moves since mount. Enumeration creates no child inodes and
   there is no visited-object cap. OFDs
   share current file metadata but keep independent positions. Small library
   metadata allocations are permitted; generic reusable staging is unchanged.

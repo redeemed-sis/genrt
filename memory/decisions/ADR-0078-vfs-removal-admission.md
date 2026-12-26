@@ -11,6 +11,9 @@ for pending removal state storage only.
 Partially superseded by [ADR-0101](ADR-0101-typed-vfs-objects.md)
 for pin upgrade mechanism.
 
+Partially superseded by [ADR-0102](ADR-0102-file-lifecycle.md)
+for open regular-file admission.
+
 ## Context
 
 Whether a file is busy is a VFS policy, not a FAT metadata operation.

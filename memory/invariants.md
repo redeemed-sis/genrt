@@ -351,9 +351,12 @@ Changes that invalidate one require architecture review and an ADR.
   changes, even when only metadata publication failed. Library sync
   precedes explicit device flush; close/drop never implicitly performs I/O.
 - A sleepable filesystem lease covers lookup through binding publication
-  and removal through backend completion. Live bindings pin their inode;
-  aliases, open files, cwd and protected mountpoints cannot bypass EBUSY.
-  Failed removal preserves the ID; slot reuse cannot revive it. Payload
+  and both sides of replacement through backend completion. Serialize
+  topology changes before taking that lease. Directory pins and covered
+  mountpoints exclude removal. Unlink and replacement detach regular files
+  without invalidating descriptions. Never reclaim a live chain or update
+  its former slot. [Deferred release](decisions/ADR-0102-file-lifecycle.md)
+  runs in task context, never on final drop. Payload
   transfers lease the OFD instead. Either path may acquire the volume and
   then physical disk; never acquire them in reverse.
 - DMA uses page-exclusive backing and checked full-range bus translations,

@@ -192,6 +192,34 @@ Raw F_GETFD=1 and F_SETFD=2 operate on FD_CLOEXEC=1 in one slot.
 Use [directory streams](../common/README.md#directory-streams) instead of
 parsing raw records in applications. See [ADR-0100](../../../memory/decisions/ADR-0100-directory-streams.md).
 
+## File lifecycle
+
+[ADR-0102](../../../memory/decisions/ADR-0102-file-lifecycle.md) adds four
+calls. Arguments are consecutive from x0; the raw result is zero or a
+negative errno. Lengths are signed 64-bit byte counts.
+
+| Number | Raw call | Arguments |
+| ---: | --- | --- |
+| 37 | RENAMEAT | olddirfd, oldpath, newdirfd, newpath |
+| 38 | TRUNCATE | path, length |
+| 39 | FTRUNCATE | fd, length |
+| 40 | SYNC | none |
+
+- `<stdio.h>` exposes renameat and rename. The latter uses AT_FDCWD
+  twice. Each absolute path ignores its own dirfd. Replacement preserves
+  open descriptions of both files. Moves between mounts fail with EXDEV.
+  An open regular file removed by unlink or replacement reports zero
+  links through fstat. Its former name can immediately name a new file.
+- `<unistd.h>` exposes truncate and ftruncate. New bytes read as zero;
+  neither call moves an open position. Negative lengths give EINVAL,
+  lengths beyond FAT32's file size give EOVERFLOW, insufficient space
+  gives ENOSPC. A non-writable regular fd gives EBADF. Path truncation
+  on a read-only mount gives EROFS.
+- `void sync(void)` in `<unistd.h>` visits each writable mounted
+  instance once. The raw call reports the first error after attempting
+  the rest. Libc sets errno on failure and leaves it alone on success.
+  Flush stdio first; sync cannot see buffered userspace bytes.
+
 ## File synchronization and transfer lengths
 
 `mount(source, target, type, flags, data)` uses `SYS_MOUNT=23` and x0 through

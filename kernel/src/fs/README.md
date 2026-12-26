@@ -53,8 +53,10 @@ Path traversal is component-based, absolute or relative to mount-aware cwd.
 `.` remains in the current directory. At a mounted root, `..` crosses to the
 mountpoint's namespace parent; at namespace root it stays at `/`. A missing
 component or a regular file used as a directory fails before any subsequent
-`..` can erase the error. Trailing directory syntax and `GENRT_PATH_MAX` remain
-enforced. Components are limited to 255 bytes before lookup or creation so every
+`..` can erase the error. VFS enforces trailing directory syntax and limits
+input and newly published paths to `GENRT_PATH_MAX`. Relative lookup still
+works if a move lengthens a descendant path beyond that limit.
+Components are limited to 255 bytes before lookup or creation so every
 accepted name fits a bounded directory record. Backends and archive indexing
 enforce the same limit. Cwd reports a namespace path, not a backend-local path.
 
@@ -83,9 +85,10 @@ policy, separate from runtime exec. See
 - `FileSystem<B>` owns an instance of `B` and its two weak caches. `Mount`
   attaches its root at a covered location. There is one attachment per
   instance; its published device number identifies the instance to userspace.
-- `Inode<B>` owns the instance-local identity, binding count and typed
-  `B::InodeData`. `Node` is only a copyable number and kind, not a reference.
-- `Dentry` binds a canonical component to an inode and holds its parent.
+- `Inode<B>` owns the instance-local identity, namespace link count,
+  runtime pin count and typed `B::InodeData`. `Node` is only a copyable
+  number and kind, not a reference.
+- `Dentry` holds an inode and a replaceable (parent, canonical name) link.
   `Location` pins the mount and dentry. Neither stores an absolute path.
   Build paths from components only when requested, crossing mount roots
   via their covered locations. Drop drains unique ancestors iteratively.
@@ -140,7 +143,8 @@ EACCES. These are advisory checks, not authorization for later I/O or exec.
   The generated archive still has fixed ownership and zero mtime. All is
   read-only regardless of mode. File size is payload length. Preferred I/O
   is 4096 bytes; per-object allocation is unavailable (zero blocks).
-- FAT32 synthesizes uid/gid 0, one link, 0755 directories and 0644 files.
+- FAT32 synthesizes uid/gid 0, 0755 directories and 0644 files. A linked
+  object has one link; a detached file has zero regardless of open count.
   Read-only mounts/media clear write bits, as does a regular file's FAT
   read-only attribute. Directory attributes, hidden, system and archive
   bits do not otherwise change permissions. A regular file has no execute
@@ -261,6 +265,8 @@ base selection: absolute paths ignore dirfd; relative paths start at the
 actual pinned directory or cwd. No path-string reconstruction or change of
 cwd is involved. OPENAT preflights table capacity before creation or truncation
 and installs O_CLOEXEC atomically. FCNTL (36) supports F_GETFD and F_SETFD only.
+[File lifecycle calls](../../../user/c/aarch64/README.md#file-lifecycle)
+add RENAMEAT (37), TRUNCATE (38), FTRUNCATE (39) and SYNC (40).
 
 `lseek` (27) acts on the shared regular-file description. Directories support
 only a reset to cookie zero via `lseek(fd, 0, SEEK_SET)`. `O_CREAT | O_EXCL`
@@ -270,7 +276,8 @@ so a concurrent writer cannot lose data to a second initialization.
 See [ADR-0079](../../../memory/decisions/ADR-0079-exclusive-uart-file-transfer.md).
 Seeking beyond EOF does not allocate or extend the file. FAT writes that
 would need to zero-fill a gap larger than 4 KiB return `ENOTSUP` without
-changing the file or offset; extend explicitly by writing sequential data.
+changing the file or offset; extend explicitly with truncate or ftruncate.
+Both preserve the OFD position and zero-fill newly exposed bytes.
 
 `read` and `write` dispatch through the resolved FD entry; filesystem operations
 continue through VFS. `SYS_DUP=21` and `SYS_DUP2=22` provide descriptor
@@ -290,16 +297,25 @@ leaves the failing entry for the next call. The lease spans usercopy: a fault
 commits nothing. Inserts and removals can shift indexes between batches,
 so enumeration is exact only for an unchanged directory, not a snapshot.
 
-Removal uses the same namespace lease as lookup. Each binding pins its
-inode until its final reference is dropped, including references from
-cwd, descendants, OFDs and covered mountpoints. VFS returns `EBUSY` if
-any such pin exists. Otherwise it holds logical ownership until the
-backend returns; competing lookups sleep and recheck the directory.
-No spinlock covers disk I/O. Failed removal does not retire the ID.
+## File lifetime and moves
+
+[ADR-0102](../../../memory/decisions/ADR-0102-file-lifecycle.md) separates
+the name from the live object. Unlink and replacement detach the binding
+and set the regular inode's link count to zero. A lookup can reuse the
+name immediately. Existing OFDs, inherited or duplicated descriptors and
+active transfers still pin the original inode. Removing or replacing a
+directory still requires it to be empty and unpinned; mountpoints stay busy.
+
+Rename holds the sleepable topology lease across both parent walks and
+publication. This excludes mount attachment, other moves and getcwd snapshots.
+The filesystem lease serializes lookup of either leaf with the mutation.
+Moving a directory updates one binding, so cwd, open directory descriptors,
+descendants and mount crossings follow it. No spinlock covers disk I/O.
 
 FAT uses one resident volume. Pre-existing IDs combine parent cluster
 and entry slot. Objects created since mount get fresh numbers in a
-separate domain until deletion. See [FAT identity](../../../docs/storage.md#fat-object-identity).
+separate domain. Moves retain the source ID across placement changes;
+see [FAT identity](../../../docs/storage.md#fat-object-identity).
 Existing files get their canonical handle on first open, new files at
 creation. The live inode owns the handle. Independent OFDs share current
 file metadata, not positions; append selects EOF in that same lease. Payload
@@ -308,10 +324,12 @@ OFD buffer slices directly to the library: partial sectors at the edges and
 up to 128 full sectors per call in between. Only successful calls contribute
 to the returned prefix and shared position. A failed batch is never replayed;
 see [ADR-0096](../../../memory/decisions/ADR-0096-batched-fat-io.md).
-Explicit fsync
-publishes FAT/FSInfo then flushes the block device; it does not unmount. No disk
-operation occurs on final OFD close. Partitions sharing a physical disk acquire
-its exclusive owner before library work; contention sleeps without
+Detached handles retain the current chain, not a reference to a reusable
+directory slot. Normal volume operations, including fsync and sync, reclaim
+eligible chains in task context. Both sync paths publish FAT/FSInfo before
+device flush. No disk operation occurs on final OFD close. Partitions
+sharing a physical disk acquire its exclusive owner before library work;
+contention sleeps without
 holding a disk spinlock. Readonly mounts reject mutations and do not publish
 FAT metadata on sync. Timeouts belong to the block driver; FAT has no global
 operation budget or hard latency guarantee. See
