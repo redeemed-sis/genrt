@@ -117,7 +117,6 @@ pub struct Fat {
     /// change what.
     changes: u64,
     entries_per_sector: u32,
-    bytes_per_sector: u32,
     sectors_per_fat: u32,
     fat_count: u8,
     fat_start: u32,
@@ -202,7 +201,6 @@ impl Fat {
             free_count,
             changes: 0,
             entries_per_sector: u32::from(boot.bytes_per_sector) / 4,
-            bytes_per_sector: u32::from(boot.bytes_per_sector),
             sectors_per_fat: boot.sectors_per_fat,
             fat_count: boot.fat_count,
             fat_start: boot.fat_start,
@@ -295,11 +293,14 @@ impl Fat {
 
             match runs.last_mut() {
                 Some(run) if run.start_cluster + run.clusters == cluster => run.clusters += 1,
-                _ => runs.push(Run {
-                    file_cluster: index,
-                    start_cluster: cluster,
-                    clusters: 1,
-                }),
+                _ => {
+                    runs.try_reserve(1).map_err(|_| FatError::RunAllocation)?;
+                    runs.push(Run {
+                        file_cluster: index,
+                        start_cluster: cluster,
+                        clusters: 1,
+                    });
+                }
             }
             index += 1;
 
@@ -366,11 +367,17 @@ impl Fat {
         }
 
         let runs = match self.find_contiguous(count) {
-            Some(start) => vec![Run {
-                file_cluster: 0,
-                start_cluster: start,
-                clusters: count,
-            }],
+            Some(start) => {
+                let mut runs = Vec::new();
+                runs.try_reserve_exact(1)
+                    .map_err(|_| FatError::RunAllocation)?;
+                runs.push(Run {
+                    file_cluster: 0,
+                    start_cluster: start,
+                    clusters: count,
+                });
+                runs
+            }
             None => self.find_scattered(count)?,
         };
 
@@ -540,11 +547,14 @@ impl Fat {
                 }
                 match runs.last_mut() {
                     Some(run) if run.start_cluster + run.clusters == cluster => run.clusters += 1,
-                    _ => runs.push(Run {
-                        file_cluster: taken,
-                        start_cluster: cluster,
-                        clusters: 1,
-                    }),
+                    _ => {
+                        runs.try_reserve(1).map_err(|_| FatError::RunAllocation)?;
+                        runs.push(Run {
+                            file_cluster: taken,
+                            start_cluster: cluster,
+                            clusters: 1,
+                        });
+                    }
                 }
                 taken += 1;
                 if taken == count {
@@ -582,41 +592,34 @@ impl Fat {
         self.dirty.iter().any(|&flag| flag)
     }
 
-    /// Dirty sectors, coalesced into `(first sector, count)` stretches.
-    ///
-    /// Coalescing is what turns a scattered set of changes into a few large
-    /// writes. Linking a chain touches the same sector repeatedly and
-    /// neighbouring sectors in order, so in practice a large allocation
-    /// comes out as one stretch.
-    pub(crate) fn dirty_runs(&self) -> Vec<(u32, u32)> {
-        let mut runs: Vec<(u32, u32)> = Vec::new();
-        for (sector, &flag) in self.dirty.iter().enumerate() {
-            if !flag {
-                continue;
-            }
-            let sector = sector as u32;
-            match runs.last_mut() {
-                Some((start, count)) if *start + *count == sector => *count += 1,
-                _ => runs.push((sector, 1)),
-            }
-        }
-        runs
+    /// Find a contiguous dirty range fitting the caller's fixed scratch space.
+    /// # Arguments
+    /// * `first` - First sector to inspect in the resident table.
+    /// * `limit` - Positive maximum number of sectors in a batch.
+    /// # Returns
+    /// First dirty sector and contiguous count, or None at end. No I/O or allocation.
+    pub(crate) fn next_dirty(&self, first: usize, limit: usize) -> Option<(usize, usize)> {
+        let start = first + self.dirty.get(first..)?.iter().position(|&bit| bit)?;
+        let count = self.dirty[start..]
+            .iter()
+            .take(limit)
+            .take_while(|&&bit| bit)
+            .count();
+        Some((start, count))
     }
 
-    /// Serialises `count` sectors of the table, starting at `sector`.
-    pub(crate) fn sector_bytes(&self, sector: u32, count: u32) -> Vec<u8> {
-        let mut out = vec![0u8; (count * self.bytes_per_sector) as usize];
-        let first = sector * self.entries_per_sector;
-        for n in 0..count * self.entries_per_sector {
-            let entry = self
-                .entries
-                .get((first + n) as usize)
-                .copied()
-                .unwrap_or(FREE);
-            let at = (n * 4) as usize;
-            out[at..at + 4].copy_from_slice(&entry.to_le_bytes());
+    /// Serialize whole sectors directly into the caller's scratch buffer.
+    /// # Arguments
+    /// * `sector` - First table-relative sector to encode.
+    /// * `out` - Writable storage for a whole number of sectors.
+    /// # Returns
+    /// Fills the slice in little-endian order without allocation or I/O.
+    pub(crate) fn sector_bytes(&self, sector: usize, out: &mut [u8]) {
+        let first = sector * self.entries_per_sector as usize;
+        for (n, bytes) in out.chunks_exact_mut(4).enumerate() {
+            let entry = self.entries.get(first + n).copied().unwrap_or(FREE);
+            bytes.copy_from_slice(&entry.to_le_bytes());
         }
-        out
     }
 
     /// Forgets which sectors were dirty, after they have been written.
@@ -625,8 +628,11 @@ impl Fat {
     }
 
     /// Where each copy of the table starts, in volume-relative sectors.
-    pub(crate) fn copy_starts(&self) -> impl Iterator<Item = u32> + '_ {
-        (0..u32::from(self.fat_count)).map(move |copy| self.fat_start + copy * self.sectors_per_fat)
+    /// # Returns
+    /// Independent iterator over the configured copies; no allocation or I/O.
+    pub(crate) fn copy_starts(&self) -> impl Iterator<Item = u32> + use<> {
+        let (start, stride) = (self.fat_start, self.sectors_per_fat);
+        (0..u32::from(self.fat_count)).map(move |copy| start + copy * stride)
     }
 
     /// Where to resume looking for free space, for the volume's hints.

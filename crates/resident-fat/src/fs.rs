@@ -92,6 +92,7 @@ pub struct FileSystem<D: BlockDevice> {
     /// Also the record of whether anything has been written at all, which is
     /// what lets a sync with nothing to do cost nothing.
     marked_dirty: bool,
+    pub(crate) detached: usize,
     /// The runs of chains recently read through
     /// [`read_at`](Self::read_at), by first cluster.
     ///
@@ -259,6 +260,7 @@ impl<D: BlockDevice> FileSystem<D> {
             codepage,
             clock: alloc::boxed::Box::new(crate::time::EpochClock),
             marked_dirty: false,
+            detached: 0,
             run_cache: RunCache::default(),
         })
     }
@@ -719,9 +721,8 @@ impl<D: BlockDevice> FileSystem<D> {
 
     /// Writes every change made since the last sync to the device.
     ///
-    /// Each dirty stretch of the allocation table is written once per copy
-    /// the volume carries, and the free-space hints are refreshed. Until
-    /// this is called, allocations and truncations exist only in memory.
+    /// Flush any remaining dirty table sectors and refresh free-space hints.
+    /// Earlier operations can already have published table updates.
     ///
     /// Directory entries are *not* deferred — see the ordering notes on
     /// [`create_with_size`](FileSystem::create_with_size) and
@@ -731,10 +732,8 @@ impl<D: BlockDevice> FileSystem<D> {
     ///
     /// # The dirty flag
     ///
-    /// Finishing clears the volume's dirty flag, so a volume synced before
-    /// being put away mounts clean and one dropped without a sync does not.
-    /// That flag is the only way an unclean shutdown is detectable at all;
-    /// nothing else on the volume records that a writer was interrupted.
+    /// Keep the flag while detached chains remain. Otherwise a power cut
+    /// could leave unreferenced clusters on a volume marked clean.
     ///
     /// Only the flag *this* mount set is cleared. A volume that arrived
     /// dirty and was never written to keeps its warning: this crate has not
@@ -743,12 +742,22 @@ impl<D: BlockDevice> FileSystem<D> {
     ///
     /// A sync with nothing to write does nothing at all, so calling it more
     /// often than necessary costs nothing.
+    /// # Returns
+    /// Success after metadata publication. May block on device I/O; flushing
+    /// a transport cache is still the caller's responsibility.
+    /// # Errors
+    /// Propagates device failures during table, FSInfo or dirty-flag I/O.
     pub fn sync(&mut self) -> Result<(), D::Error> {
         if !self.marked_dirty {
             return Ok(());
         }
         self.flush_fat()?;
         self.write_fs_info()?;
+        // A crash would strand any detached chains. Keep the warning until
+        // their final reclaim, even after explicitly flushing metadata.
+        if self.detached != 0 {
+            return Ok(());
+        }
         // Last, and only once everything it was warning about has landed.
         self.marked_dirty = false;
         self.set_dirty_flag(false)
@@ -779,23 +788,28 @@ impl<D: BlockDevice> FileSystem<D> {
     /// crate's ordering rules exist to prevent: the next allocation would
     /// hand those clusters to another file.
     ///
-    /// Batching still does its job, because this collapses everything one
-    /// operation touched into one write per stretch per copy. Linking a
-    /// thousand-cluster chain is a handful of sectors, not a thousand
-    /// writes.
+    /// Coalesce adjacent sectors in bounded batches. Neither a large extension
+    /// nor a fragmented chain requires a temporary copy of the dirty table.
+    /// # Returns
+    /// Success after writing all dirty sectors to every copy. Blocks on
+    /// device writes, with fixed-size scratch space.
+    /// # Errors
+    /// On a failed write, propagate the error without clearing dirty bits.
     pub(crate) fn flush_fat(&mut self) -> Result<(), D::Error> {
-        let runs = self.fat.dirty_runs();
-        if runs.is_empty() {
-            return Ok(());
-        }
-        let starts: Vec<u32> = self.fat.copy_starts().collect();
-        for (sector, count) in runs {
-            let bytes = self.fat.sector_bytes(sector, count);
-            for start in &starts {
-                self.write_blocks(u64::from(start + sector), &bytes)?;
+        const BATCH: usize = 4;
+        let mut scratch = [0; BATCH * BLOCK_SIZE];
+        let mut cursor = 0;
+        while let Some((sector, count)) = self.fat.next_dirty(cursor, BATCH) {
+            let bytes = &mut scratch[..count * BLOCK_SIZE];
+            self.fat.sector_bytes(sector, bytes);
+            for start in self.fat.copy_starts() {
+                self.write_blocks(u64::from(start) + sector as u64, bytes)?;
             }
+            cursor = sector + count;
         }
-        self.fat.clear_dirty();
+        if cursor != 0 {
+            self.fat.clear_dirty();
+        }
         Ok(())
     }
 

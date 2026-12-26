@@ -127,6 +127,9 @@ pub enum Geometry {
 #[non_exhaustive]
 #[derive(Error, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FatError {
+    /// Not enough memory to record the fragments in a chain.
+    #[error("insufficient memory for cluster runs")]
+    RunAllocation,
     /// A cluster number outside the addressable range.
     ///
     /// Cluster numbering starts at 2, and the upper bound is what the table

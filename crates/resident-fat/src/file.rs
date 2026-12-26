@@ -46,13 +46,16 @@ use crate::time::DateTime;
 /// buffer refills a C library issues, small enough for an embedded stack.
 const SMALL_SPAN_BLOCKS: usize = 8;
 
+enum WriteSource<'a> {
+    Bytes(&'a [u8]),
+    Zeros(usize),
+}
+
 /// Everything needed to read a file: where its data starts, and how much of
 /// it means anything.
 ///
-/// Plain `Copy` data holding no borrow, so a caller can keep as many of
-/// these as it likes and still use the filesystem. There is no handle
-/// table to size at compile time and no position to get out of step —
-/// offsets are passed to each read instead.
+/// Owned without a borrow. A detached handle owns the remaining chain,
+/// so handles cannot be copied. Offsets are passed to each operation.
 ///
 /// # Staleness
 ///
@@ -62,7 +65,11 @@ const SMALL_SPAN_BLOCKS: usize = 8;
 /// outlives the file it names, and the entry it points at can come to belong
 /// to something else.
 ///
-/// Every read and every write checks for this and reports
+/// Handles returned by [`FileSystem::detach`] or displaced by
+/// [`FileSystem::rename_preserving`] instead own a detached chain. They
+/// have no link to check or update and must be explicitly reclaimed.
+///
+/// For linked handles every read and every write checks for this and reports
 /// [`Error::StaleFile`] rather than acting on the wrong entry. The rule a
 /// caller can rely on: **a handle is invalidated when its own file's
 /// directory entry is deleted, renamed or replaced** — by
@@ -80,8 +87,9 @@ const SMALL_SPAN_BLOCKS: usize = 8;
 /// `File` carries no lifetime tying it to the volume it came from. Reusing
 /// one against a second mount is caught in the ordinary case and is not
 /// something to rely on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct File {
+    detached: bool,
     first_cluster: u32,
     size: u32,
     /// Where the file's directory entry lives, so a write can update the
@@ -119,6 +127,7 @@ impl File {
         generation: u32,
     ) -> Self {
         File {
+            detached: false,
             first_cluster,
             size,
             directory,
@@ -127,6 +136,13 @@ impl File {
             short_name,
             generation,
         }
+    }
+
+    /// Index of the linked short entry within its parent directory.
+    /// # Returns
+    /// Zero-based slot number, without allocation or I/O. Invalid after detach.
+    pub fn index(&self) -> u32 {
+        self.index
     }
 
     /// The file's 8.3 name, as its directory entry stores it.
@@ -163,10 +179,32 @@ impl<D: BlockDevice> FileSystem<D> {
     pub fn open(&mut self, path: &str) -> Result<File, D::Error> {
         let (parent, name) = split_path(path);
         let cluster = self.resolve_dir(parent)?;
-        let directory = self.read_dir(cluster)?;
-        let entry = directory.get(name).ok_or_else(|| Error::NotFound {
-            name: String::from(name),
-        })?;
+        let entry = self
+            .read_dir(cluster)?
+            .get(name)
+            .ok_or_else(|| Error::NotFound {
+                name: String::from(name),
+            })?;
+        let index = entry.index();
+        self.open_slot(cluster, index)
+    }
+
+    /// Open a linked slot under the caller's exclusive volume lease.
+    /// # Arguments
+    /// * `cluster` - Parent directory's first cluster.
+    /// * `index` - Current short-entry slot, not a persistent identity.
+    /// # Returns
+    /// Owned handle. May load or allocate the directory cache.
+    /// # Errors
+    /// Reports absent/non-file entries, corrupt metadata and device failures.
+    pub fn open_slot(&mut self, cluster: u32, index: u32) -> Result<File, D::Error> {
+        let entry = self
+            .read_dir(cluster)?
+            .at(index)
+            .ok_or_else(|| Error::NotFound {
+                name: String::new(),
+            })?;
+        let name = entry.name();
         if entry.is_directory() {
             return Err(Error::IsADirectory {
                 name: String::from(name),
@@ -218,6 +256,9 @@ impl<D: BlockDevice> FileSystem<D> {
     /// handle carried across mounts has, since every generation of a fresh
     /// mount starts at zero.
     fn check_live(&mut self, file: &File) -> Result<(), D::Error> {
+        if file.detached {
+            return Ok(());
+        }
         let generation = self.generation(file.directory, file.index);
         let live = generation == file.generation
             && self
@@ -731,11 +772,11 @@ impl<D: BlockDevice> FileSystem<D> {
             self.zero_range(file, u64::from(file.size), offset)?;
         }
 
-        self.write_chain(file, offset, data)?;
+        self.write_chain(file, offset, WriteSource::Bytes(data))?;
 
         if end as u32 > file.size {
             let (first, size) = (file.first_cluster, end as u32);
-            self.edit_entry(file.directory, file.index, |entry| {
+            self.edit_linked(file, |entry| {
                 crate::dir::update_entry(entry, first, size, now);
             })?;
             file.size = size;
@@ -785,7 +826,7 @@ impl<D: BlockDevice> FileSystem<D> {
             // rather than a longer one ending in stale bytes.
             self.zero_range(file, u64::from(file.size), u64::from(size))?;
             let (first, new) = (file.first_cluster, size);
-            self.edit_entry(file.directory, file.index, |entry| {
+            self.edit_linked(file, |entry| {
                 crate::dir::update_entry(entry, first, new, now);
             })?;
             file.size = new;
@@ -800,7 +841,7 @@ impl<D: BlockDevice> FileSystem<D> {
         let first_cluster = if keep == 0 { 0 } else { file.first_cluster };
 
         // The entry first, and only then the chain.
-        self.edit_entry(file.directory, file.index, |entry| {
+        self.edit_linked(file, |entry| {
             crate::dir::update_entry(entry, first_cluster, size, now);
         })?;
 
@@ -815,6 +856,52 @@ impl<D: BlockDevice> FileSystem<D> {
         Ok(())
     }
 
+    // Detached owners have no directory slot. This includes the first
+    // allocation after truncation to zero, not just ordinary size updates.
+    fn edit_linked(&mut self, file: &File, edit: impl FnOnce(&mut [u8])) -> Result<(), D::Error> {
+        if file.detached {
+            return Ok(());
+        }
+        self.edit_entry(file.directory, file.index, edit)
+    }
+
+    /// Remove the name but transfer ownership of the chain to one handle.
+    /// The caller must reclaim it on this volume after the last user exits.
+    /// # Arguments
+    /// * `path` - Existing regular file on this volume.
+    /// # Returns
+    /// Sole retained handle after directory writes. May allocate and block.
+    /// # Errors
+    /// Propagates lookup and directory update failures.
+    pub fn detach(&mut self, path: &str) -> Result<File, D::Error> {
+        let mut file = self.open(path)?;
+        self.delete_entries(file.directory, file.first_slot, file.index)?;
+        file.detached = true;
+        self.detached += 1;
+        Ok(file)
+    }
+
+    /// Release a detached file's current chain. Never called by Drop.
+    /// # Arguments
+    /// * `file` - Detached handle from this volume, no longer in use.
+    /// # Returns
+    /// Success after releasing its chain. May perform blocking FAT writes.
+    /// # Errors
+    /// Rejects linked files and propagates chain and device failures.
+    pub fn reclaim(&mut self, file: File) -> Result<(), D::Error> {
+        if !file.detached {
+            return Err(Error::StaleFile {
+                name: file.short_name.to_display_string(),
+            });
+        }
+        if file.first_cluster != 0 {
+            self.fat_mut().free_chain(file.first_cluster)?;
+            self.flush_fat()?;
+        }
+        self.detached -= 1;
+        Ok(())
+    }
+
     /// Deletes the file at `path`.
     ///
     /// The entry is marked deleted before the chain is freed, for the same
@@ -822,13 +909,8 @@ impl<D: BlockDevice> FileSystem<D> {
     /// leaving them behind would produce the orphaned long-name parts
     /// `fsck.vfat` reports, occupying directory space nothing could reuse.
     pub fn remove(&mut self, path: &str) -> Result<(), D::Error> {
-        let file = self.open(path)?;
-        self.delete_entries(file.directory, file.first_slot, file.index)?;
-        if file.first_cluster != 0 {
-            self.fat_mut().free_chain(file.first_cluster)?;
-            self.flush_fat()?;
-        }
-        Ok(())
+        let file = self.detach(path)?;
+        self.reclaim(file)
     }
 
     /// Renames or moves the file or directory at `from` to `to`, replacing a
@@ -863,8 +945,7 @@ impl<D: BlockDevice> FileSystem<D> {
     /// repointing first would have `to` and `from` sharing one chain until
     /// `from` was deleted.
     ///
-    /// Only a file replaces a file. A directory at `to`, or a directory at
-    /// `from` with anything at `to`, is [`Error::AlreadyExists`].
+    /// Replacement requires matching types and an empty destination directory..
     ///
     /// # A new name in the same directory
     ///
@@ -891,6 +972,24 @@ impl<D: BlockDevice> FileSystem<D> {
     /// one, between the two steps. Moving a directory inside itself or
     /// anything it contains is [`Error::MoveIntoItself`].
     pub fn rename(&mut self, from: &str, to: &str) -> Result<(), D::Error> {
+        if let Some(displaced) = self.rename_preserving(from, to)? {
+            self.reclaim(displaced)?;
+        }
+        Ok(())
+    }
+
+    /// Move an entry, returning the displaced file without releasing its
+    /// chain. Empty directories can replace one another; directory handles
+    /// to the destination must have been excluded by the caller.
+    /// # Arguments
+    /// * `from` - Existing path on this volume.
+    /// * `to` - Replacement path on this volume.
+    /// # Returns
+    /// A detached handle only for a displaced regular file. The caller must
+    /// refresh the source slot. May allocate, traverse and write directories.
+    /// # Errors
+    /// Invalid moves, occupied directories, space, metadata or device errors.
+    pub fn rename_preserving(&mut self, from: &str, to: &str) -> Result<Option<File>, D::Error> {
         let (from_parent, from_name) = split_path(from);
         let (to_parent, to_name) = split_path(to);
         for name in [from_name, to_name] {
@@ -916,49 +1015,55 @@ impl<D: BlockDevice> FileSystem<D> {
             Some(target) if to_dir == from_dir && target.index == source.index => {
                 // The same entry: a change of case, or no change at all.
                 let current = self.read_dir(from_dir)?.at(source.index).map(|e| e.name());
-                if current == Some(to_name) {
-                    return Ok(());
+                if current != Some(to_name) {
+                    self.rename_here(source, from_dir, to_name)?;
                 }
-                self.rename_here(source, from_dir, to_name)
             }
             Some(target) => {
-                if target.is_directory || source.is_directory {
+                if source.is_directory != target.is_directory {
                     return Err(Error::AlreadyExists {
                         name: String::from(to_name),
                     });
                 }
-                self.replace_file(source, from_dir, target, to_dir)
+                let displaced = if target.is_directory {
+                    if self.is_within(to_dir, source.first_cluster)? {
+                        return Err(Error::MoveIntoItself {
+                            name: String::from(to_name),
+                        });
+                    }
+                    if self
+                        .read_dir(target.first_cluster)?
+                        .iter()
+                        .any(|e| !matches!(e.name(), "." | ".."))
+                    {
+                        return Err(Error::DirectoryNotEmpty {
+                            name: String::from(to_name),
+                        });
+                    }
+                    None
+                } else {
+                    Some(self.open(to)?)
+                };
+                let contents = self.read_entry(from_dir, source.index)?;
+                self.delete_entries(from_dir, source.first_slot, source.index)?;
+                self.invalidate_slot(to_dir, target.index);
+                self.edit_entry(to_dir, target.index, |entry| {
+                    crate::dir::take_contents(entry, &contents);
+                })?;
+                if let Some(mut file) = displaced {
+                    file.detached = true;
+                    self.detached += 1;
+                    return Ok(Some(file));
+                }
+                self.reparent(source.first_cluster, from_dir, to_dir)?;
+                self.forget_directory(target.first_cluster);
+                self.fat_mut().free_chain(target.first_cluster)?;
+                self.flush_fat()?;
             }
-            None if to_dir == from_dir => self.rename_here(source, from_dir, to_name),
-            None => self.move_to_new_name(source, from_dir, to_dir, to_name),
+            None if to_dir == from_dir => self.rename_here(source, from_dir, to_name)?,
+            None => self.move_to_new_name(source, from_dir, to_dir, to_name)?,
         }
-    }
-
-    /// `rename`'s file-over-file case. See [`rename`](Self::rename) for why
-    /// the writes are in this order.
-    fn replace_file(
-        &mut self,
-        source: Placed,
-        from_dir: u32,
-        target: Placed,
-        to_dir: u32,
-    ) -> Result<(), D::Error> {
-        let contents = self.read_entry(from_dir, source.index)?;
-        // `from` goes first: from here until the repoint, the new data is
-        // named by nothing, which is a leak rather than two names on one
-        // chain.
-        self.delete_entries(from_dir, source.first_slot, source.index)?;
-        // A handle to what `to` held would otherwise still match its slot,
-        // and write into the chain freed below.
-        self.invalidate_slot(to_dir, target.index);
-        self.edit_entry(to_dir, target.index, |entry| {
-            crate::dir::take_contents(entry, &contents);
-        })?;
-        if target.first_cluster != 0 {
-            self.fat_mut().free_chain(target.first_cluster)?;
-            self.flush_fat()?;
-        }
-        Ok(())
+        Ok(None)
     }
 
     /// `rename` within one directory. In place when the new name's slots
@@ -1042,20 +1147,20 @@ impl<D: BlockDevice> FileSystem<D> {
         self.write_entries(to_dir, first_slot, &entries)?;
 
         if moving_directory {
-            // `..` names the parent, and 0 when the parent is the root --
-            // the one place a cluster an entry carries and the cluster a
-            // directory lives at differ.
-            let parent = if to_dir == self.root_cluster() {
-                0
-            } else {
-                to_dir
-            };
-            self.edit_entry(source.first_cluster, 1, |entry| {
-                crate::dir::set_first_cluster(entry, parent);
-            })?;
+            self.reparent(source.first_cluster, from_dir, to_dir)?;
         }
-
         self.delete_entries(from_dir, source.first_slot, source.index)
+    }
+
+    fn reparent(&mut self, cluster: u32, from: u32, to: u32) -> Result<(), D::Error> {
+        if from == to {
+            return Ok(());
+        }
+        // FAT represents a root parent as zero in the ".." slot.
+        let parent = if to == self.root_cluster() { 0 } else { to };
+        self.edit_entry(cluster, 1, |entry| {
+            crate::dir::set_first_cluster(entry, parent)
+        })
     }
 
     /// Whether `directory` is `ancestor` or lies anywhere beneath it,
@@ -1099,7 +1204,7 @@ impl<D: BlockDevice> FileSystem<D> {
             // the same rule as `create_with_size`, for the same reason.
             self.flush_fat()?;
             let size_now = file.size;
-            self.edit_entry(file.directory, file.index, |entry| {
+            self.edit_linked(file, |entry| {
                 crate::dir::update_entry(entry, first, size_now, now);
             })?;
             file.first_cluster = first;
@@ -1121,14 +1226,19 @@ impl<D: BlockDevice> FileSystem<D> {
         Ok(())
     }
 
-    /// Writes `data` at `offset` into the chain the file already has.
-    ///
-    /// One [`write_span`](Self::write_span) per run the range crosses, so a
-    /// write landing inside one contiguous run is one device transfer
-    /// however large it is. Growing the chain is [`reserve`](Self::reserve)'s
-    /// job; this fails rather than extending, because a short chain here
-    /// means the table and the directory entry disagree.
-    fn write_chain(&mut self, file: &File, offset: u64, data: &[u8]) -> Result<(), D::Error> {
+    /// Walk the reserved chain once, even for large zero-filled extensions.
+    /// A short chain here means the table and directory entry disagree.
+    fn write_chain(
+        &mut self,
+        file: &File,
+        offset: u64,
+        source: WriteSource<'_>,
+    ) -> Result<(), D::Error> {
+        static ZEROS: [u8; 4096] = [0; 4096];
+        let length = match source {
+            WriteSource::Bytes(bytes) => bytes.len(),
+            WriteSource::Zeros(len) => len,
+        };
         let cluster_bytes = u64::from(self.boot_sector().cluster_bytes());
         let runs = self.runs(file.first_cluster)?;
 
@@ -1140,28 +1250,30 @@ impl<D: BlockDevice> FileSystem<D> {
             if at >= run_end {
                 continue;
             }
-            let take = (run_end - at).min((data.len() - done) as u64) as usize;
-            let within_run = at - run_start;
-            let first_block = u64::from(self.boot_sector().cluster_sector(run.start_cluster))
-                + within_run / BLOCK_SIZE as u64;
-
-            self.write_span(
-                first_block,
-                (within_run % BLOCK_SIZE as u64) as usize,
-                &data[done..done + take],
-            )?;
-
-            done += take;
-            at += take as u64;
-            if done == data.len() {
+            while at < run_end && done < length {
+                let within = at - run_start;
+                let block = u64::from(self.boot_sector().cluster_sector(run.start_cluster))
+                    + within / BLOCK_SIZE as u64;
+                let skip = (within % BLOCK_SIZE as u64) as usize;
+                let take = (run_end - at).min((length - done) as u64) as usize;
+                let chunk = match source {
+                    WriteSource::Bytes(bytes) => &bytes[done..done + take],
+                    // Align subsequent writes after a partial initial sector.
+                    WriteSource::Zeros(_) => &ZEROS[..take.min(ZEROS.len() - skip)],
+                };
+                self.write_span(block, skip, chunk)?;
+                done += chunk.len();
+                at += chunk.len() as u64;
+            }
+            if done == length {
                 break;
             }
         }
 
-        if done != data.len() {
+        if done != length {
             return Err(FatError::ChainShorterThanFile {
                 start: file.first_cluster,
-                size: (offset + data.len() as u64) as u32,
+                size: (offset + length as u64) as u32,
             }
             .into());
         }
@@ -1175,29 +1287,10 @@ impl<D: BlockDevice> FileSystem<D> {
     /// growing [`truncate`](Self::truncate) publishes. Both would otherwise
     /// hand back whatever the last file to own those clusters left behind.
     ///
-    /// The zeros go through a fixed buffer rather than one sized to the
-    /// range, so a gap of any size costs the same memory. The device sees
-    /// full-length transfers regardless — [`write_span`](Self::write_span)
-    /// splits only where the device says it must — so the buffer bounds the
-    /// allocation and not the transfer.
+    /// Reuse static zeros without allocating a gap-sized buffer or using
+    /// the task stack. The device may split each chunk further.
     fn zero_range(&mut self, file: &File, from: u64, to: u64) -> Result<(), D::Error> {
-        /// Bytes of zeros staged per pass. Large enough that the per-call
-        /// overhead of re-walking the chain is lost against the transfer,
-        /// small enough to be an unremarkable transient on a small heap.
-        const ZERO_CHUNK: usize = 64 * 1024;
-
-        if from >= to {
-            return Ok(());
-        }
-        let zeros = vec![0u8; ZERO_CHUNK.min((to - from) as usize)];
-
-        let mut at = from;
-        while at < to {
-            let take = ((to - at) as usize).min(zeros.len());
-            self.write_chain(file, at, &zeros[..take])?;
-            at += take as u64;
-        }
-        Ok(())
+        self.write_chain(file, from, WriteSource::Zeros((to - from) as usize))
     }
 
     /// Writes `from` starting `skip` bytes into `first_block`.
