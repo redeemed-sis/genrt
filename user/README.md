@@ -60,6 +60,7 @@ Plain listings still print one name per line. For example:
 
 Columns are type and mode, link count, numeric uid and gid, logical bytes,
 UTC modification time and name. Zero or unavailable time prints as `-`.
+Character and block devices show `c` or `b` and `major,minor` instead of bytes.
 Errors go to stderr; a failed entry or operand does not suppress later
 operands and the command returns nonzero. Long listings use `fstatat` on
 the actual directory, not cwd plus reconstructed pathnames.
@@ -70,7 +71,7 @@ See [metadata policies](../kernel/src/fs/README.md#metadata-and-access).
 `/init` is a separate initializer. It reads and validates the complete
 `/etc/fstab` (at most 16 KiB and 16 entries), mounts automatic entries in order,
 then execs `/bin/shell` without changing process identity. Missing or empty
-configuration starts the shell with initramfs only. A failed mount prints a
+configuration starts the shell without disk mounts. A failed mount prints a
 warning to stderr and does not skip later entries or shell startup, even if all
 mounts fail. Malformed or unreadable configuration still stops initialization;
 no fallback disk is selected. See [storage](../docs/storage.md#boot-mount-configuration).
@@ -245,6 +246,8 @@ are available. See the [startup ABI](c/aarch64/README.md),
 `user/initramfs/` contains product data files. `xtask` stages registered ELF
 programs and this data into a deterministic readonly `newc` archive. `/init` is
 the system initializer by default; the shell resides at `/bin/shell`.
+The kernel mounts [devfs](../kernel/src/fs/README.md#device-nodes) at `/dev`
+before `/init`; the disk selectors below are not openable device nodes.
 `user/initramfs/etc/fstab` requests `/dev/disk0p1` read-only at `/mnt/disk`
 and `/dev/disk0p2` read-write at `/mnt/disk/DATA`. Diskless boot continues
 with warnings; use an empty or comments-only fstab to omit these attempts.

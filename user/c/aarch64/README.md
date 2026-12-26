@@ -164,6 +164,11 @@ AT_SYMLINK_NOFOLLOW (fstatat) and AT_EACCESS (faccessat). There are no
 symlinks or distinct effective credentials yet. All six calls return 0
 or -1 with errno set. Access checks are advisory; X_OK does not parse ELF.
 
+Use `S_ISCHR` and `S_ISBLK` to identify device nodes. For those nodes,
+`<sys/sysmacros.h>` provides `major(st.st_rdev)`, `minor(st.st_rdev)` and
+`makedev(major, minor)` with two 32-bit components. The containing filesystem
+and inode are still identified by `st_dev` and `st_ino`.
+
 [The port](../common/path.c) translates the signed directory sentinel and
 flags. It checks compatibility with the fixed output layout at build time.
 Raw operations 30 (FSTAT), 31 (FSTATAT) and 32 (FACCESSAT) use the
@@ -186,7 +191,8 @@ numbers 3 and 24 through 26 have no aliases. The C interfaces remain available.
 Use `<fcntl.h>` for openat and fcntl, `<sys/stat.h>` for mkdirat and
 `<unistd.h>` for unlinkat. Libc implements open, mkdir, unlink and rmdir
 through these calls with AT_FDCWD. Only O_CREAT consumes mode; permission
-bits are not enforced. The port translates Picolibc flags and signed dirfd,
+bits are not enforced. Device opens do enforce registered I/O directions.
+The port translates Picolibc flags and signed dirfd,
 including raw AT_FDCWD=-100, O_CLOEXEC=02000000 (octal) and AT_REMOVEDIR=0x200.
 Raw F_GETFD=1 and F_SETFD=2 operate on FD_CLOEXEC=1 in one slot.
 Use [directory streams](../common/README.md#directory-streams) instead of

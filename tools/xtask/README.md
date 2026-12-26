@@ -189,6 +189,8 @@ terminal and wait for QEMU to exit. See
 
 - Cargo uses the tracked lockfile and pinned toolchain.
 - Archive entries are sorted and carry controlled mode, uid/gid, and timestamps.
+- Both production and test staging create `/dev` and `/mnt/disk`. The kernel
+  mounts devfs before EL0; device nodes are not archive payloads.
 - Serialization is repeated and compared where release identity depends on it.
 - Production and test-only initramfs construction use separate policy entry
   points.

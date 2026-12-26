@@ -168,7 +168,9 @@ and [docs/releases.md](docs/releases.md).
   faults.
 - One main user thread per process and a deliberately small process-control ABI.
 - The default initramfs requests disk0 partition 1 read-only at `/mnt/disk`
-  and partition 2 read-write at `/mnt/disk/DATA`. No dynamic unmount or devfs.
+  and partition 2 read-write at `/mnt/disk/DATA`. No dynamic unmount.
+- [devfs](kernel/src/fs/README.md#device-nodes) is mounted at `/dev` before
+  userspace starts. Production disks and UART do not yet expose device nodes.
 - Raw UART stdin rather than a terminal/TTY subsystem.
 - Fixed bootstrap heap and limited kernel VM mapping granularity.
 - x86_64 and RISC-V ports are structural placeholders, not active targets.

@@ -338,8 +338,13 @@ Changes that invalidate one require architecture review and an ADR.
   Large copies/growth run in IRQ-enabled task context, outside owner locks.
   File I/O and directory batches retain requested lengths; stdin/profile
   staging is not a global transfer policy.
+- [devfs](decisions/ADR-0103-devfs.md) is present before namespace publication.
+  Only task-context registration publishes names and stable device IDs.
+  Registry lookup and enumeration never open devices; never hold the registry
+  lease through callbacks or usercopy. Inodes pin registrations, descriptions
+  own sessions, and device reads prevalidate the consuming destination.
 - Root namespace publication and optional storage discovery run in the
-  first ordinary task before EL0. Filesystem configuration belongs to userspace:
+  first ordinary task before EL0. Disk mount configuration belongs to userspace:
   `/init` reads initramfs `/etc/fstab`; the kernel never parses it or implicitly
   mounts a disk. Runtime mount publication is bounded and atomic under SMP;
   callbacks, path resolution, allocation and destruction stay outside its lock.

@@ -433,19 +433,23 @@ accepted ADRs remain authoritative when details differ.
 - QEMU loads a deterministic uncompressed `newc` initramfs into a reserved
   physical region. The kernel mounts it as a readonly ramfs index.
 - A mount-aware VFS owns pathname traversal and dispatch to filesystem
-  backends. Ramfs remains the archive-backed readonly root; mounts are
+  backends. Ramfs remains the archive-backed readonly root; disk mounts are
   published on userspace requests and cannot be dynamically unmounted.
   A [location](decisions/ADR-0101-typed-vfs-objects.md) pairs a mount with a canonical
   dentry. Each filesystem weakly caches dentries by parent and stored name,
   and inodes by number. Typed backend data and explicit open-file methods
   replace generic dispatch. Paths are assembled from live ancestry.
-- The first initialization task publishes a root-only namespace before EL0,
-  with optional QEMU virtio-mmio discovery and a persistent disk registry.
+- The first initialization task mounts [devfs](decisions/ADR-0103-devfs.md)
+  at `/dev` before EL0. The independent append-only device registry supports
+  character and block nodes; production registers neither yet. Device opens
+  use normal VFS descriptions. UART endpoints and the persistent disk
+  registry remain separate. Sixteen runtime mount slots remain available.
+- The kernel retains discovered disks before publishing the namespace.
   `mount=23` accepts `/dev/diskNpM`, absolute existing directories, `vfat`/`fat32`,
   flags zero or readonly, and NULL data. SMP-safe additive publication retains
   old cwd/OFD references and rejects conflicts and duplicate partition caches.
   `/init` reads `/etc/fstab` from initramfs and execs `/bin/shell` afterward.
-  Missing/empty configuration mounts nothing; malformed or unreadable input
+  Missing/empty configuration mounts no disks; malformed or unreadable input
   stops initialization. The default fstab requests disk0 partitions 1 and 2 at
   `/mnt/disk` read-only and `/mnt/disk/DATA` read-write. Mount failures warn on
   stderr and do not skip later entries or shell startup, even when all fail.

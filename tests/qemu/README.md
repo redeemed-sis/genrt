@@ -47,6 +47,11 @@ remain uninstrumented and reject diagnostic kernel markers.
   startup and a controlled C supervisor. Test-only mounts exercise generated
   and writable files, mount-root `..`, cwd, bounded transfers, shared fork
   offsets, exec persistence, cleanup, concurrent access, and blocking I/O.
+  The `devfs` case uses a character rendezvous and a read-only block fixture.
+  The writer requires a reader in the scheduler's Blocked state. Raw and libc
+  directory types, stat, shared positions, mutation errors and production
+  `ls -l` output are checked separately from the empty production `/dev`
+  verified by `userspace-contract`.
   Pending reads remain blocked until the controller writes `1` to the fixture's
   `pending-control` file (`0` rearms an idle gate). The scenario waits beyond
   the former 10 ms completion window before release, without requiring peer

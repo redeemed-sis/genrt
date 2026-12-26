@@ -15,22 +15,23 @@ A writable/generated backend is enabled only for controlled tests.
 | `fd` | Bounded descriptor table and shared open descriptions |
 | `io` | Descriptor transactions, staging and position commit |
 | `call` | Preemptible syscall dispatch and checked usercopy |
-| `slot` | Blocking ownership transfer without keeping a lock across I/O |
+| [sync::Slot](../sync/slot.rs) | Blocking ownership transfer without keeping a lock across I/O |
 | `read` | Owned fixed-length file capture through ordinary OFD transactions |
 | `ramfs`, `initramfs` | Readonly archive adapter and deterministic boot indexing |
+| `devfs` | Flat view of the [kernel device registry](../device.rs) at `/dev` |
 | `fat` | Leased FAT32 operations, stable nodes and sector adaptation |
 | `mounts` | Persistent disk registry, partition reservations, and mount transactions |
 | `testfs` (test-only) | Independent writable/generated instances and blocking I/O fixture |
 
 ## Namespace and paths
 
-The first ordinary initialization thread publishes a root-only namespace and
-registers discovered block owners before spawning EL0. It does not parse fstab
+The first ordinary initialization thread mounts devfs on the initramfs root,
+discovers block owners and publishes the namespace before EL0. It does not parse fstab
 or construct FAT filesystems. One global namespace attaches instances at existing
 directories. Mounts and referenced nodes remain stable; dynamic unmount is not
 implemented. Invalid or conflicting registration fails without replacing an
 existing mount.
-The namespace permits at most 16 additional mounts beyond its root.
+The namespace has room for 16 more mounts in addition to the root and devfs.
 Mountpoint crossing and conflict checks use filesystem-instance/node identity,
 so FAT case and short-name aliases cannot bypass a mounted filesystem.
 
@@ -123,6 +124,37 @@ retains its immutable indexes, rejects duplicate/conflicting archive paths,
 and enumerates immediate children in deterministic sorted order. File bytes
 continue to borrow the original archive, without copying them into VFS storage.
 
+## Device nodes
+
+`xtask` creates the empty mountpoint in every archive. The first task initializes
+the registry and mounts [devfs](devfs.rs) without fstab. A missing mountpoint
+in a prebuilt archive is synthesized when indexing it. Production `/dev` is
+currently empty: `/dev/diskNpM` is still a mount selector parsed by `mounts`,
+and UART descriptors are still endpoints.
+
+1. A driver calls [device::register](../device.rs) from a preemptible task with
+   a single case-sensitive name, explicit `DeviceId`, class, access and an
+   `Arc<dyn Device>`. Names are 1..255 ASCII letters, digits, dots, underscores
+   or hyphens, excluding `.` and `..`. Assign a nonzero major to a driver family
+   and a stable minor per instance. The pair is unique across both classes;
+   duplicate names or IDs return `EEXIST`. There is no removal or recycling.
+2. Registration, lookup and enumeration lease the table through `sync::Slot`.
+   Only registration grows the table. The spinlock covers ownership transfer,
+   never the work itself. Entries append in publication order, so existing directory
+   cookies and inode numbers do not shift. Root inode is 1, children start at
+   2. Neither enumeration nor metadata opens a device.
+3. VFS interns the normal inode and binding. A device inode pins its registration.
+   An independent open creates one `DeviceFile`. The existing description owns
+   the session, position and reusable buffer. Aliases share all three. No
+   registry or namespace lock is needed for I/O. Reads validate the user range
+   before consuming bytes. Drop releases the session once, without I/O.
+
+The directory is immutable (0555); nodes are 0444, 0222 or 0666 according
+to supported directions. Wrong-direction opens fail with `EACCES`. Truncation
+and executable capture never call the driver. Device writes have no regular
+file EOF, even with `O_APPEND`. Unsupported seek returns `ESPIPE`; unsupported
+transfers and sync return `ENOTSUP`. See [ADR-0103](../../../memory/decisions/ADR-0103-devfs.md).
+
 ## Metadata and access
 
 [Metadata calls](call/metadata.rs) share the normal component walk. Relative
@@ -155,6 +187,9 @@ EACCES. These are advisory checks, not authorization for later I/O or exec.
   Preferred I/O is one cluster. Count the allocated chain in 512-byte units,
   including directories and preallocation, in constant space under the
   volume lease. Bad or cyclic chains fail with EIO.
+- Device nodes report the devfs mount in `st_dev`, their local number in
+  `st_ino`, and their 32:32 major/minor in `st_rdev`. Size and blocks are zero;
+  the class determines `S_IFBLK` or `S_IFCHR`, not a transfer-size policy.
 - Text and raw UART are the same character device (device 0, inode and rdev
   1, mode 0666, uid/gid 0, one link, byte I/O); no transport access occurs.
 

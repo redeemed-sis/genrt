@@ -52,6 +52,14 @@ The test backend and fixtures are absent from production builds. Host tests
 cover mount registration, seeking, synchronization, metadata and failures.
 Production userspace and shell cases remain regression checks.
 
+[devfs](../kernel/src/fs/README.md#device-nodes) has two QEMU checks.
+`userspace-contract` uses the production kernel and checks that `/dev` is a
+distinct empty filesystem. The `devfs` step of `vfs-contract` exercises
+`/dev/test-char` and `/dev/test-block`, including a blocked reader and peer
+writer on different CPUs, raw and libc directory types, stat and device
+numbers, dup/dup2/fork offsets, rejected mutations and captured `ls -l`.
+Host tests cover registration races, session release and staging reuse.
+
 [Metadata ABI](../memory/decisions/ADR-0099-file-metadata.md) coverage:
 `userspace-contract` calls all six public functions and raw operations,
 including invalid inputs, advisory checks, UART and redirected descriptors.

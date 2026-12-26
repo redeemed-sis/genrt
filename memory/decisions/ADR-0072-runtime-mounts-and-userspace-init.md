@@ -4,6 +4,9 @@
 
 Accepted
 
+Partially superseded by [ADR-0103](ADR-0103-devfs.md) for the initial
+namespace: devfs is mounted before EL0, independently of disk mounts.
+
 Partially superseded by [ADR-0073](ADR-0073-best-effort-init-mounts.md) for fatal
 mount failures and the comments-only default fstab. Other ownership and ABI
 decisions remain unchanged.

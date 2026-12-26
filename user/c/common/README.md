@@ -46,8 +46,8 @@ these interfaces, the strict parsers and explicit raw calls.
 ## Directory streams
 
 Use Picolibc's `<dirent.h>`. [directory.c](directory.c) allocates DIR once
-and refills its 512-byte buffer with getdents64. It converts raw directory/file
-types 4/8 to DT_DIR/DT_REG, validates each record and returns a stream-local
+and refills its 512-byte buffer with getdents64. It converts raw types
+2/4/6/8 to DT_CHR/DT_DIR/DT_BLK/DT_REG, validates each record and returns a stream-local
 dirent. The next readdir may overwrite it. Set errno to zero before readdir:
 NULL with unchanged errno indicates EOF; errors set errno. Names are not
 truncated and do not hold children open.

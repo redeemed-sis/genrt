@@ -50,8 +50,9 @@ and enters that saved frame. Generic code neither invokes local interrupt setup
 nor controls DAIF. The scheduler marks each context online immediately before
 the saved frame entry; CPU0 waits sequentially for every exact context. CPU0
 then enters its first selected trap frame.
-The init kernel thread discovers/registers block owners, publishes a root-only
-namespace, then spawns `/init` and joins it. Userspace init reads `/etc/fstab`
+The init kernel thread mounts [devfs](src/fs/README.md#device-nodes) on the
+initramfs root, discovers block owners, publishes the namespace, then spawns
+`/init` and joins it. Userspace init reads `/etc/fstab`
 from initramfs, requests FAT32 mounts and execs `/bin/shell`. No kernel fstab
 parser or automatic `/mnt/disk` fallback remains. Discovery and mount I/O run
 in ordinary IRQ-enabled task context, not early bootstrap.
