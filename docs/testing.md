@@ -62,9 +62,20 @@ production `ls` stdout/stderr in bounded files and checks child status for
 plain and long listings, including a FAT mtime seeded in UTC. Host tests use
 non-default newc permissions and a preallocated file with zero logical length.
 
+[Directory ABI](../memory/decisions/ADR-0100-directory-streams.md) coverage:
+`userspace-contract` and both `storage-contract` boots enumerate the same
+A, B and 255-byte name fixture on ramfs and FAT32 respectively. They check
+exact fit, incomplete space, copy faults and retries, inode and cookie values,
+independent opens, shared cursors, stream ownership, EOF and rewind. The
+storage guest creates and removes files via directory FDs across mounts
+without changing cwd. The host shell fixture compiles the actual stream adapter
+with controlled records, counts refills and allocations, and injects bad
+lengths, missing terminators and allocation failures. These counts describe
+the fixture, not hardware timings.
+
 Allocation-count host tests measure read/write after open/setup, including
 first use, repeated calls, backend errors, zero-length requests, and growth
-failure. They check retained request/buffer identity and growth only beyond
+failure. They check retained open-state and buffer identity and growth only beyond
 4096 bytes. These are allocator/lifetime assertions, not timing benchmarks.
 The VFS contract now requires a complete 65573-byte transfer in one call,
 validates later-page faults without partial output/offset consumption, and
@@ -130,7 +141,8 @@ identities and bootstrap stacks, stable logical bindings, CPU0-only device
 test-only initramfs. `/init` is a supervisor that performs
 `fork -> execve -> waitpid`; only the supervisor can report terminal success.
 Descriptor cases cover dup/dup2, closed/reused stdio, shared offsets, invalid
-and exhausted tables, replacement, and exec inheritance. UART descriptors are
+and exhausted tables, replacement, slot-local FD_CLOEXEC and successful
+versus failed exec. UART descriptors are
 ordinary entries; the existing nonce challenge remains the real blocking-input
 regression rather than a numeric-fd shortcut.
 The exact production initializer also runs against a controlled fstab whose two
@@ -283,6 +295,28 @@ the userspace supervisor proves the boot, scheduler, initramfs, ELF, EL0, and
 syscall path. A guest that remains silent until the deadline times out; early
 QEMU exit or serial closure fails without waiting for that deadline. Inspect
 the case log to distinguish these outcomes.
+
+## VFS object verification
+
+For [issue #47](https://github.com/redeemed-sis/genrt/issues/47), the
+[host tests](../kernel/src/fs/fat/tests.rs) race first opens through FAT
+aliases after eviction, check common metadata and separate positions, and
+verify slot reuse after deletion. A warmed directory batch allocates nothing
+for its children. This does not include loading a cold FAT directory.
+
+In four-CPU QEMU, `storage-contract` enumerates 17 directories of 256 files
+each. It opens all 4352 files through directory descriptors, compares
+`d_ino` against `fstat` and reads the seeded byte. The persistence boot
+repeats enumeration and opens both endpoints in every directory. The host
+checks both volumes with `fsck.fat -n` after each boot.
+`vfs-contract` monitors deferred calls through already open descriptions:
+creation publishes an empty file once; only reopening it with `O_TRUNC`
+needs a truncate callback.
+
+**Raspberry Pi 3B+: not run for #47.** Earlier board results below predate
+the object model. The remaining check on writable DATA is to create a
+temporary directory, list it, copy and read back a file, execute a copied
+ELF from that directory and remove only the temporary entries.
 
 ## Blocking VFS verification
 

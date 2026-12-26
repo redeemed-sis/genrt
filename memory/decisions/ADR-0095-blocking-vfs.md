@@ -4,6 +4,9 @@
 
 Accepted
 
+Partially superseded by [ADR-0101](ADR-0101-typed-vfs-objects.md)
+for backend dispatch.
+
 ## Context
 
 The original VFS could not suspend an ordinary syscall stack. Each layer

@@ -19,6 +19,12 @@ record ABI remain unchanged.
 Partially superseded by [ADR-0095](ADR-0095-blocking-vfs.md)
 for backend polling and syscall restart only.
 
+Partially superseded by [ADR-0100](ADR-0100-directory-streams.md)
+for fixed syscall numbers and exec inheritance.
+
+Partially superseded by [ADR-0101](ADR-0101-typed-vfs-objects.md)
+for location representation.
+
 ## Context
 
 Filesystem syscalls previously traversed a global immutable ramfs index.

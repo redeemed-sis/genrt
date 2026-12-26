@@ -19,6 +19,9 @@ Replaces the shell-redirection non-goal in
 Partially superseded by [ADR-0095](ADR-0095-blocking-vfs.md)
 for endpoint wait registration and restart only.
 
+Partially superseded by [ADR-0100](ADR-0100-directory-streams.md)
+for unconditional exec inheritance.
+
 ## Context
 
 Filesystem descriptors already share positions across fork and survive exec,

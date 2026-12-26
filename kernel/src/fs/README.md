@@ -8,8 +8,10 @@ A writable/generated backend is enabled only for controlled tests.
 
 | Module | Responsibility |
 | --- | --- |
-| `backend` | Stable nodes, metadata, owned requests, and backend completion contract |
+| `backend` | Typed namespace, inode, metadata and open-file methods |
+| `inode` | Filesystem-local weak caches, binding pins and mutation admission |
 | `vfs` | Runtime mount publication, pinned locations, and component traversal |
+| `dirent` | Pack ordered directory batches into the leased OFD buffer |
 | `fd` | Bounded descriptor table and shared open descriptions |
 | `io` | Descriptor transactions, staging and position commit |
 | `call` | Preemptible syscall dispatch and checked usercopy |
@@ -76,22 +78,42 @@ protocol is implemented. Initial `/init` remains an explicit archive bootstrap
 policy, separate from runtime exec. See
 [ADR-0075](../../../memory/decisions/ADR-0075-vfs-backed-executable-capture.md).
 
+## Objects and ownership
+
+- `FileSystem<B>` owns an instance of `B` and its two weak caches. `Mount`
+  attaches its root at a covered location. There is one attachment per
+  instance; its published device number identifies the instance to userspace.
+- `Inode<B>` owns the instance-local identity, binding count and typed
+  `B::InodeData`. `Node` is only a copyable number and kind, not a reference.
+- `Dentry` binds a canonical component to an inode and holds its parent.
+  `Location` pins the mount and dentry. Neither stores an absolute path.
+  Build paths from components only when requested, crossing mount roots
+  via their covered locations. Drop drains unique ancestors iteratively.
+- `OpenDescription` pins the location and owns flags, a position, the
+  typed open-file implementation and staging. `FdTable` owns descriptor
+  references and slot flags, not inodes or positions.
+
+The [object model](../../../memory/decisions/ADR-0101-typed-vfs-objects.md)
+interns live inodes by number and dentries by parent inode and stored name.
+A sleepable lease serializes lookup, pinning and mutation within an instance.
+Weak slots are swept on the next namespace operation. Search and sweep are
+linear in the cached set; vector capacity follows peak concurrent use.
+Neither the cache nor a buffered directory listing pins a child.
+
 ## Backend contract
 
-`Location` pins the mount and node that an operation targets. Call
-`location.execute(&mut request)` to dispatch to `Backend::execute`. It receives
-the node separately from the request's operation, reusable staging and private
-open state. A backend can sleep inside the call, then return a reply or errno.
-It never receives scheduler tokens or user pointers. For lookup/create the
-target is the parent directory. The returned child node becomes a new location.
+`Backend` pairs its inode data and open state through associated types.
+The namespace sees `dyn InodeOps`; the generic implementation recovers
+typed children from that filesystem's cache. `open` returns the concrete
+`B::Open`, erased as `dyn FileOps` only at the OFD boundary. Drop releases
+private state once, including on partial failure, without blocking.
 
-Backends provide lookup, open/release, sequential read/write, directory
-enumeration, creation/truncation, seeking, synchronization, and basic metadata.
-Unsupported operations return explicit errors. Generated reads fill bounded
-caller-owned buffers rather than requiring an allocated whole-file image.
-Append selects EOF and writes atomically at backend scope, including concurrent
-descriptions referring to the same file.
-A failed open closes any partial private state exactly once.
+Lookup and creation target a directory. Metadata needs only a pinned inode.
+Read, write, readdir, truncate, seek and sync operate on open files. These
+methods may sleep and return typed results or errno, never scheduler tokens
+or user pointers. A transfer reports the confirmed byte count and next
+position directly. Generated reads fill the supplied buffer. Append selects
+EOF and writes atomically across independent opens.
 
 `initramfs` parses the permanently reserved `newc` archive during boot. Ramfs
 retains its immutable indexes, rejects duplicate/conflicting archive paths,
@@ -103,7 +125,7 @@ continue to borrow the original archive, without copying them into VFS storage.
 [Metadata calls](call/metadata.rs) share the normal component walk. Relative
 queries pin cwd or the actual open directory, even if a mount later covers
 it. Absolute paths ignore dirfd. Each directory searched needs execute
-permission. A pinned location sends `Operation::Stat` directly to its backend;
+permission. A pinned location calls its inode's `stat` method;
 it neither opens the object nor touches a shared offset or directory cursor.
 The namespace supplies the stable device number, the backend the node ID.
 FSTAT inspects the actual descriptor, including after redirection.
@@ -152,9 +174,13 @@ invalid input leaves the destination intact. Kernel logs use the kernel
 console independently of any process's stdout.
 
 Fork clones description references, intentionally sharing offsets between
-parent and child. Independent opens retain independent positions. Exec preserves
-ordinary descriptors and cwd, but detaches raw UART aliases. Close detaches
-one descriptor; the last reference finalizes backend state once. Exit, faults
+parent and child. Independent opens retain independent positions. The FD table
+stores close-on-exec bits per slot, never on a shared description. Fork copies
+the bits; dup and distinct dup2 clear the new bit, self-dup2 preserves it.
+Successful exec keeps cwd but detaches marked entries and every private UART
+alias, even with its flag cleared. Failed exec changes nothing. Close clears
+the flag and detaches one descriptor. The last reference finalizes backend
+state once. Exit, faults
 and failed process staging detach owning file resources before cleanup.
 
 Process/scheduler locks cover only bounded ownership transitions. No backend
@@ -164,19 +190,15 @@ or userspace copies. Failed copies do not consume offsets.
 
 ### Reusable I/O storage
 
-Open provisions one reusable backend request with at least 4096 bytes of
-staging per OFD. Read/write transactions lease that storage instead of allocating
-a fresh vector or boxed call state. There is one staging buffer, not a buffer
-in both the transaction and its request. Fork peers share and serialize use of
-the same storage; independent opens own separate storage.
-
-Write input is copied only after acquisition, once before submission.
-The same request stays leased through any sleeps. Success and errors return
-its storage without shrinking capacity.
+Before creating a file, open reserves one buffer of at least 4096 bytes.
+Read, write and directory transactions borrow that buffer with the open state
+and offset. Fork peers serialize on the same storage; independent opens own
+separate storage. Copy write input once after acquisition. Keep the lease
+through sleeps and return it without shrinking on both success and failure.
 Growth is allowed only beyond 4096 bytes when the retained capacity is
-insufficient. File read/write accept the requested byte count, with no fixed
+insufficient. Read, write and getdents64 accept the requested byte count, with no fixed
 usercopy cap; unrepresentable counts fail with `EINVAL`, failed buffer growth
-with `ENOMEM`. Generic request/staging work avoids ephemeral small-I/O allocation:
+with `ENOMEM`. Generic staging avoids ephemeral small-I/O allocation:
 private I/O state is prepared during open and generated output uses bounded storage.
 The resident FAT library is an explicit exception for small cache/run metadata
 allocations in IRQ-enabled task context; it also retains volume-sized caches.
@@ -192,7 +214,7 @@ A syscall enters once and runs on its thread's preemptible kernel stack.
 For example, a file read follows this sequence:
 
 1. Clone the descriptor under the process lock, then release the lock.
-2. Take its reusable request and offset. A busy slot sleeps on a `WaitQueue`.
+2. Take its open state, staging and offset. A busy slot sleeps on a `WaitQueue`.
 3. Call the backend. FAT takes the volume, then the disk. It returns both
    before handing back the result, including on errors.
 4. Copy the completed prefix to userspace. Commit the new file offset only
@@ -200,8 +222,8 @@ For example, a file read follows this sequence:
 
 Only the short ownership transfer uses a spinlock. A wake is a prompt to
 recheck availability, not a transfer of ownership. A sleeping operation keeps
-its stack locals, including the mount snapshot, pins and any removal
-reservation. No process record, worker or second SVC carries its progress.
+its stack locals, including the mount snapshot, pins and any namespace
+lease. No process record, worker or second SVC carries its progress.
 See [ADR-0095](../../../memory/decisions/ADR-0095-blocking-vfs.md).
 
 UART endpoints use the same transaction. Destination validation precedes a
@@ -232,8 +254,19 @@ traversal can only use backends that complete without sleeping.
 
 ## Syscalls and verification
 
-`lseek` (27) acts on the shared regular-file description. `O_CREAT | O_EXCL`
-is a single create-new backend operation, not a lookup followed by open.
+[ADR-0100](../../../memory/decisions/ADR-0100-directory-streams.md) retires
+raw numbers 3 and 24 through 26. Rebuild all static userspace and the kernel
+together. OPENAT (33), MKDIRAT (34) and UNLINKAT (35) reuse the metadata
+base selection: absolute paths ignore dirfd; relative paths start at the
+actual pinned directory or cwd. No path-string reconstruction or change of
+cwd is involved. OPENAT preflights table capacity before creation or truncation
+and installs O_CLOEXEC atomically. FCNTL (36) supports F_GETFD and F_SETFD only.
+
+`lseek` (27) acts on the shared regular-file description. Directories support
+only a reset to cookie zero via `lseek(fd, 0, SEEK_SET)`. `O_CREAT | O_EXCL`
+checks absence and creates under the same namespace lease. A file created
+by this open is already empty. Only truncate a previously existing file,
+so a concurrent writer cannot lose data to a second initialization.
 See [ADR-0079](../../../memory/decisions/ADR-0079-exclusive-uart-file-transfer.md).
 Seeking beyond EOF does not allocate or extend the file. FAT writes that
 would need to zero-fill a gap larger than 4 KiB return `ENOTSUP` without
@@ -245,22 +278,30 @@ duplication. `SYS_FSYNC=20` adds explicit durability; withdrawn number
 19 stays unknown. Writable open flags are supported
 where the backend supports them; ramfs remains readonly. File transfers use
 the full caller-specified count through retained staging; a backend can still
-return partial progress or EOF. Directory calls emit one naturally bounded
-record using the existing Linux-like layout and entry-cookie semantics.
+return partial progress or EOF. GETDENTS64 (8) stages as many whole,
+8-byte-aligned records as fit in the requested byte count. Ramfs walks its
+index; FAT opens one directory view per batch and derives each ID without
+constructing a child inode, dentry or file handle. An otherwise valid long name exceeding
+255 UTF-8 bytes yields `ENAMETOOLONG` without disabling the volume.
+Generic VFS encodes names, zero padding, type and inode.
+Each d_off is the next entry index, not an offset in bytes. Zero capacity or
+a short first buffer gives EINVAL; EOF returns zero. An error after a prefix
+leaves the failing entry for the next call. The lease spans usercopy: a fault
+commits nothing. Inserts and removals can shift indexes between batches,
+so enumeration is exact only for an unchanged directory, not a snapshot.
 
-For removable nodes, the backend uses one VFS `NodeLife` for all aliases of
-an object. Lookup returns its pin; cwd, open descriptions and mountpoints
-retain it through their locations. VFS upgrades the inspecting pin directly
-to an exclusive removal reservation, or returns `EBUSY`. The reservation
-survives a blocking backend call: new pins are rejected until the
-backend finishes. Success retires the identity; failure or cancellation
-releases the reservation. FAT sees the parent and child IDs, not reference
-counts. See [ADR-0078](../../../memory/decisions/ADR-0078-vfs-removal-admission.md).
+Removal uses the same namespace lease as lookup. Each binding pins its
+inode until its final reference is dropped, including references from
+cwd, descendants, OFDs and covered mountpoints. VFS returns `EBUSY` if
+any such pin exists. Otherwise it holds logical ownership until the
+backend returns; competing lookups sleep and recheck the directory.
+No spinlock covers disk I/O. Failed removal does not retire the ID.
 
-FAT retains one resident filesystem. Discovery registers the stable identity
-and canonical local path without opening an existing file. First open or I/O
-replaces that path with the canonical file under the unlocked logical volume
-lease. New files receive their handle at creation. Independent OFDs share current
+FAT uses one resident volume. Pre-existing IDs combine parent cluster
+and entry slot. Objects created since mount get fresh numbers in a
+separate domain until deletion. See [FAT identity](../../../docs/storage.md#fat-object-identity).
+Existing files get their canonical handle on first open, new files at
+creation. The live inode owns the handle. Independent OFDs share current
 file metadata, not positions; append selects EOF in that same lease. Payload
 I/O uses the retained handle instead of reopening by path. The adapter passes
 OFD buffer slices directly to the library: partial sectors at the edges and
@@ -280,7 +321,7 @@ operation budget or hard latency guarantee. See
 Host tests exercise namespace, operation, offset, error, and lifetime contracts.
 `vfs-contract` adds controlled mounts, generated and writable files, cross-CPU
 shared descriptions, process inheritance, cleanup, and blocking I/O.
-Deferred mutation fixtures retain completed replies across a real kernel sleep
+Deferred mutation fixtures retain typed results across a real kernel sleep
 and verify exact create/open/truncate/write counts and peer progress.
 Blocked readers wait for an explicit controller release. A final checkpoint checks the remaining kernel stack margin.
 Its backend, fixtures, and protocol markers are test-only. Ordinary userspace,

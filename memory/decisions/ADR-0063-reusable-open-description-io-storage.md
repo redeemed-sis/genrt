@@ -19,6 +19,9 @@ staging policy remains unchanged.
 Partially superseded by [ADR-0095](ADR-0095-blocking-vfs.md)
 for process-owned pending call state only.
 
+Partially superseded by [ADR-0101](ADR-0101-typed-vfs-objects.md)
+for request object only.
+
 ## Context
 
 The initial VFS allocated a staging vector and boxed syscall continuation for

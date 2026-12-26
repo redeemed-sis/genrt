@@ -304,20 +304,29 @@ Changes that invalidate one require architecture review and an ADR.
   valid while descriptors or cwd refer to them. Dynamic unmount is deferred.
   Mountpoint crossing and conflicts use stable mount/node identity, not path
   spelling; backend aliases cannot bypass a mounted filesystem.
+- [VFS](decisions/ADR-0101-typed-vfs-objects.md) interns one live typed inode per
+  filesystem and ID, and one binding per parent inode and canonical name.
+  Weak caches and enumeration do not pin children. Ancestry and its
+  destruction remain iterative. Build paths from bindings and mount crossings.
 - Process FD slots own references to VFS open descriptions or non-filesystem
   I/O objects, not backend indexes or independent copied positions. Every slot,
   including initial stdio, is replaceable. Dup2 atomically replaces a validated
   destination and detaches its old owner for unlocked cleanup. Fork shares
-  descriptions and offsets; independent opens do not. Exec preserves descriptor
-  and cwd state.
+  descriptions and offsets; independent opens do not. Fork copies slot-local
+  FD_CLOEXEC bits. Successful exec retains cwd but detaches marked slots and
+  image-private UART aliases. Failed exec preserves all descriptors and flags.
+- [Directory batches](decisions/ADR-0100-directory-streams.md) commit only
+  whole records after successful copyout. Buffered names are not node pins.
+  Directory-relative calls pin the starting location without changing cwd.
 - Backend calls, usercopy, allocation, and final reference destruction occur
   in task context outside process/scheduler locks. Description serialization
   never holds a spinlock across I/O or usercopy.
 - [Blocking VFS calls](decisions/ADR-0095-blocking-vfs.md) resume on the
   original thread's kernel stack without replaying side effects. Backends
-  receive a node and a request, never scheduler tokens or user pointers.
+  receive typed inodes or leased buffers, never scheduler tokens or user
+  pointers.
   Waiters recheck the protected condition after notification.
-- Read/write lease reusable OFD-owned request storage. Open provisions at least
+- Read, write and getdents64 lease reusable OFD staging. Open provisions at least
   4096 bytes; generic transient small-call state does not allocate or free heap memory.
   Capacity grows only beyond that baseline when insufficient and is retained
   across calls. Write input is copied after acquiring the lease, once before
@@ -327,7 +336,7 @@ Changes that invalidate one require architecture review and an ADR.
 - Generic usercopy has no fixed byte cap: validate the entire range, including
   overflow and every page's permissions, before copying any destination byte.
   Large copies/growth run in IRQ-enabled task context, outside owner locks.
-  File I/O retains requested lengths; natural bounded directory/stdin/profile
+  File I/O and directory batches retain requested lengths; stdin/profile
   staging is not a global transfer policy.
 - Root namespace publication and optional storage discovery run in the
   first ordinary task before EL0. Filesystem configuration belongs to userspace:
@@ -335,17 +344,18 @@ Changes that invalidate one require architecture review and an ADR.
   mounts a disk. Runtime mount publication is bounded and atomic under SMP;
   callbacks, path resolution, allocation and destruction stay outside its lock.
   Existing locations remain pinned; fresh traversals observe published mounts.
-  Persistent FAT handles,
-  mutation and explicit sync share one logical volume lease, never a held
-  spinlock. One canonical file per opened node shares metadata across
+- FAT handles, mutation and explicit sync share one logical volume lease,
+  never a held spinlock. One canonical file per live opened inode shares metadata across
   independent descriptions; their positions remain VFS-owned. Report only
   confirmed FAT prefixes. Never replay a failed batch or assume it made no
   changes, even when only metadata publication failed. Library sync
   precedes explicit device flush; close/drop never implicitly performs I/O.
-- Every alias of a removable node shares one VFS lifetime. Lookup and create
-  acquire its pin before releasing the resolved object. VFS reserves removal
-  atomically against all pins and retains that reservation across backend waits;
-  no lock spans I/O. Registry slot reuse cannot revive a retired node identity.
+- A sleepable filesystem lease covers lookup through binding publication
+  and removal through backend completion. Live bindings pin their inode;
+  aliases, open files, cwd and protected mountpoints cannot bypass EBUSY.
+  Failed removal preserves the ID; slot reuse cannot revive it. Payload
+  transfers lease the OFD instead. Either path may acquire the volume and
+  then physical disk; never acquire them in reverse.
 - DMA uses page-exclusive backing and checked full-range bus translations,
   never borrowed caller memory. Synchronize every payload and descriptor on
   ownership changes. Coherent rings retain their own handoff protocol.

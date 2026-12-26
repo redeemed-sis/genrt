@@ -50,7 +50,8 @@ its bounded fstab workspace before exec.
 ## File listings
 
 `ls [-l] [path ...]` lists each directory (default: cwd) or prints the
-specified file. Plain listings still print one name per line. For example:
+specified file. Both modes use [directory streams](c/common/README.md#directory-streams).
+Plain listings still print one name per line. For example:
 
 ```text
 > ls -l /mnt/disk/DATA
@@ -114,7 +115,7 @@ passed intact, up to 4096 bytes.
 
 Other tokens use filesystem completion, including command paths, arguments and
 stdout redirection destinations. Absolute and relative paths, `./`, `../`, and
-mounted filesystems use ordinary `open()` and `getdents64()` with no `stat()`.
+mounted filesystems use `opendir()` and `readdir()` without per-name `stat()`.
 Completion preserves the directory prefix and text after the cursor. Inside
 a component, candidates must match both the typed prefix and existing suffix;
 only missing bytes between them are inserted. A unique directory gets `/`;
@@ -141,7 +142,7 @@ OSC/DCS strings are discarded through BEL or ST. Newline, backspace, and Tab
 resynchronize partial sequences without copying control payloads into commands.
 CRLF submits once.
 
-The shell reuses a single buffer for file reads and directory scans.
+Each completion scan owns one buffered directory stream, separate from file reads.
 Completion streams the selected directory, so work
 is linear in its entries without a candidate-count truncation.
 At most one directory fd and one candidate-file fd are open during a scan.
@@ -266,8 +267,9 @@ does not set the userspace PC.
 - [Runtime UART file transfer](../docs/uart-transfer.md) uses `send FILE` and
   `recv NEW_FILE`. The raw UART endpoint is not inherited across fork or exec.
 - Ordinary forked descriptors share open file descriptions and positions; independent
-  opens have independent positions. Exec preserves ordinary descriptors and mount-aware
-  cwd. The production VFS root remains readonly.
+  opens have independent positions. Exec preserves cwd and unmarked ordinary
+  descriptors. Use `O_CLOEXEC` or `fcntl(fd, F_SETFD, FD_CLOEXEC)` to opt out.
+  Rebuild old programs with the [matching ABI](c/aarch64/README.md#directory-streams-and-relative-operations). The production VFS root remains readonly.
 - Writable FAT32 mounts on QEMU and Pi support ordinary file I/O and
   `fsync(fd)` through `<unistd.h>`. File requests are not capped at 1024 bytes;
   short results still require the usual retry loop. See [storage](../docs/storage.md).

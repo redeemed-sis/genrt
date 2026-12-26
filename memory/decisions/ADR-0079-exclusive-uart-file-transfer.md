@@ -4,6 +4,12 @@
 
 Accepted
 
+Partially superseded by [ADR-0100](ADR-0100-directory-streams.md)
+for regular-file-only seek policy.
+
+Partially superseded by [ADR-0101](ADR-0101-typed-vfs-objects.md)
+for exclusive creation serialization.
+
 ## Context
 
 Text UART output expands LF, stdin serves shell readers, and kernel diagnostics

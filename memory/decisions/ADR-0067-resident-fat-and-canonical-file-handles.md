@@ -20,6 +20,9 @@ accounting. Relaxes [ADR-0063](ADR-0063-reusable-open-description-io-storage.md)
 only for FAT-library cache/run metadata allocations. Generic reusable request
 storage, transport ownership and the syscall ABI are unchanged.
 
+Partially superseded by [ADR-0101](ADR-0101-typed-vfs-objects.md)
+for handle ownership and identity registry.
+
 ## Context
 
 Reconstructing a filesystem and file for every operation repeats FAT and path

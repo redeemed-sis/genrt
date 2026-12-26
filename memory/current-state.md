@@ -407,8 +407,8 @@ accepted ADRs remain authoritative when details differ.
   `waitpid` supports a specific positive child PID with options `0`.
 - Lower-EL faults terminate the attributed user process and remain joinable;
   current-EL kernel faults stay fatal.
-- The syscall ABI supports `open`, `read`, `write`, `close`, `dup`, `dup2`,
-  `fsync`, `lseek`, `genrt_uart_open`, `getdents64`, `mount`, `mkdir`, `unlink`, `rmdir`,
+- The syscall ABI supports `openat`, `read`, `write`, `close`, `dup`, `dup2`,
+  `fsync`, `lseek`, `genrt_uart_open`, `getdents64`, `mount`, `mkdirat`, `unlinkat`, `fcntl`,
   `fstat`, `fstatat`, `faccessat`, `chdir`, `getcwd`, `brk`, `fork`, `execve`, `waitpid`, `sched_setforkaffinity`,
   `sched_getaffinity`, `clock_gettime`, `clock_getres`, `clock_nanosleep`,
   Linux-shaped `reboot`, and `exit` with negative errno returns. Restart and
@@ -417,6 +417,12 @@ accepted ADRs remain authoritative when details differ.
   currently request them because credentials are not implemented.
 
 ## Filesystem and console
+
+- [Directory streams](decisions/ADR-0100-directory-streams.md) use batched
+  getdents64 and directory rewind over the leased OFD. Picolibc DIR holds
+  read-ahead for ls and shell completion. Conventional open, mkdir, unlink
+  and rmdir delegate to directory-relative operations. Raw syscall numbers
+  3 and 24 through 26 were retired; rebuild kernel and static ELFs together.
 
 - [File metadata and access](decisions/ADR-0099-file-metadata.md) support
   descriptor and directory-relative queries, including covered locations.
@@ -428,8 +434,10 @@ accepted ADRs remain authoritative when details differ.
 - A mount-aware VFS owns pathname traversal and dispatch to filesystem
   backends. Ramfs remains the archive-backed readonly root; mounts are
   published on userspace requests and cannot be dynamically unmounted.
-  `Location::execute` selects the backend and node together. Requests hold
-  the operation, staging buffer and private open state, not a second node ID.
+  A [location](decisions/ADR-0101-typed-vfs-objects.md) pairs a mount with a canonical
+  dentry. Each filesystem weakly caches dentries by parent and stored name,
+  and inodes by number. Typed backend data and explicit open-file methods
+  replace generic dispatch. Paths are assembled from live ancestry.
 - The first initialization task publishes a root-only namespace before EL0,
   with optional QEMU virtio-mmio discovery and a persistent disk registry.
   `mount=23` accepts `/dev/diskNpM`, absolute existing directories, `vfat`/`fat32`,
@@ -504,12 +512,13 @@ accepted ADRs remain authoritative when details differ.
   [ADR-0094](decisions/ADR-0094-dma-ownership.md).
 - Writable FAT32 supports single-component mkdir, unlink and rmdir operations
   under mount-aware traversal. Busy objects cannot be removed; reclaimed slots
-  receive fresh identities. VFS owns shared pins and exclusive removal admission;
-  FAT owns canonical identity and on-disk mutation. See
-  [ADR-0077](decisions/ADR-0077-directory-mutations-and-node-pins.md) and
-  [ADR-0078](decisions/ADR-0078-vfs-removal-admission.md).
+  receive fresh identities. A sleepable filesystem namespace lease covers
+  lookup to pin and removal to commit. Ordinary payload I/O bypasses it.
 - FAT uses pinned resident-fat 0.3.1 with one persistent filesystem and one
-  canonical file handle per opened node under an unlocked volume lease. OFDs
+  canonical file handle per live opened inode under a volume lease. IDs
+  for existing objects use parent cluster and entry slot. An index tracks
+  only live additions since mount. Enumeration creates no child inodes and
+  there is no visited-object cap. OFDs
   share current file metadata but keep independent positions. Small library
   metadata allocations are permitted; generic reusable staging is unchanged.
   A private Send wrapper admits only the library's default epoch clock.
@@ -530,7 +539,9 @@ accepted ADRs remain authoritative when details differ.
   are ordinary references to VFS descriptions or non-filesystem I/O objects,
   including initial UART stdio. Open and dup select the lowest free slot;
   dup2 atomically replaces a validated destination. Fork shares descriptions,
-  file/directory positions, and ordinary endpoint state; exec preserves them.
+  file/directory positions and ordinary endpoint state. Fork copies FD_CLOEXEC
+  per slot. Successful exec detaches marked slots; F_GETFD and F_SETFD are
+  the only fcntl commands.
   The exclusive raw UART descriptor stays private to the acquiring process
   and is closed on successful exec. Syscall 28 takes positive read, write
   and open timeouts in milliseconds ([ADR-0081](decisions/ADR-0081-raw-uart-timeouts.md)).
@@ -539,12 +550,12 @@ accepted ADRs remain authoritative when details differ.
   Backend work and final resource destruction run outside process/scheduler
   critical sections. [Blocking VFS](decisions/ADR-0095-blocking-vfs.md)
   operations resume where they slept, without issuing another syscall.
-- Open provisions reusable request/staging storage per OFD, with a 4096-byte
-  baseline. Read/write reuse it across calls and sleeps; no pending call is
+- Open provisions reusable I/O staging per OFD, with a 4096-byte
+  baseline. Read, write and getdents64 reuse it across calls; no pending call is
   stored in the process. Capacity grows only when insufficient. File I/O accepts
   the full signed-representable request count; generic usercopy has no fixed
-  byte cap and validates the whole range before copying. Natural limits for
-  dirent, stdin and profiling are separate.
+  byte cap and validates the whole range before copying. Individual names,
+  stdin and profiling retain their own bounds.
   See [ADR-0063](decisions/ADR-0063-reusable-open-description-io-storage.md) and
   [ADR-0066](decisions/ADR-0066-usercopy-length-and-owned-io-growth.md).
 - A test-only second backend exercises generated and writable files, independent

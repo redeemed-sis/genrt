@@ -11,6 +11,12 @@ identity/reclamation decisions remain in effect.
 Partially superseded by [ADR-0095](ADR-0095-blocking-vfs.md)
 for restartable mutation dispatch only.
 
+Partially superseded by [ADR-0100](ADR-0100-directory-streams.md)
+for raw mutation syscalls.
+
+Partially superseded by [ADR-0101](ADR-0101-typed-vfs-objects.md)
+for FAT registry retirement.
+
 ## Context
 
 A FAT slot or cluster can belong to a different object immediately after

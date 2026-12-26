@@ -305,8 +305,10 @@ cargo xtask test-aarch64 --case storage-contract --profile release \
 
 The storage contract separately recreates its owned `storage-test.raw`: a 129 MiB image
 with two 64 MiB FAT32 partitions starting at sectors 2048 and 133120, with
-host-seeded content. Never point
-the fixture builder at a valuable disk. It is not a general provisioning API.
+host-seeded content. The first boot enumerates, opens and reads 4352 files
+under `SCALE`, comparing directory IDs with subsequent fstat results. The
+second boot enumerates them again and reopens the first and last file in
+each directory. Never point the fixture builder at a valuable disk. It is not a general provisioning API.
 Four guest CPUs exercise traversal, long names, writable/multi-cluster files,
 truncate/append coherence, fork/dup-shared offsets and concurrent append with
 4109-byte records from independent descriptions. A
@@ -492,6 +494,24 @@ The workload is continuous, not rate matched: the parent completed two
 verified passes before and three after, including the initial pass. These
 observations do not establish a timing bound or isolate CPU execution time.
 
+## FAT object identity
+
+[ADR-0101](../memory/decisions/ADR-0101-typed-vfs-objects.md) keeps the identity domain
+local to a mounted volume. IDs are stable across closing, reopening, growth
+and truncation, not guaranteed across a reboot.
+
+- The root is 1. For entries already on disk, the ID combines the parent
+  directory cluster and the physical 32-byte slot of the short entry.
+  It is not the enumeration cursor or the file's first data cluster.
+- New objects receive a fresh number with bit 62 set. The adapter indexes
+  additions by parent and short name for files, or parent and allocated
+  directory cluster for directories. These are the keys returned by
+  resident-fat 0.3.1, so publication needs no second disk read. Successful
+  removal discards the mapping. A reused slot cannot revive an earlier ID.
+- Case variants and short aliases share the stored canonical binding. A
+  spelling that would reopen another slot is rejected. Payload reads and
+  writes use the inode's one shared handle, with separate open positions.
+
 ## Ownership and limits
 
 - The common `kernel::dtb` reader validates runtime framing once and decodes
@@ -517,11 +537,13 @@ observations do not establish a timing bound or isolate CPU execution time.
 - The first initialization thread publishes a root-only namespace before EL0.
   Userspace requests are the only production FAT mount path.
   Runtime FAT calls run with IRQs enabled, outside process,
-  scheduler, OFD and volume spinlocks. The caller acquires its description,
-  then volume, then disk. It resumes on its own kernel stack after contention.
+  scheduler, OFD and volume spinlocks. Namespace work takes the filesystem lease;
+  data transfers instead take the description. Both can then take the
+  volume and finally the disk. It resumes on its own kernel stack after contention.
   Mount returns the disk before walking the target path, which may need it too.
-- `resident-fat` 0.3.1 retains the FAT and parsed directories. Each stable node
-  holds a directory cluster or a file identity. Lookup does not open files.
+- `resident-fat` 0.3.1 retains the FAT and parsed directories. Directory batches
+  create no child inodes or file handles. Lookup does not open existing
+  files. The handle is released when its last live inode reference goes.
   All OFDs for one file share one canonical handle and fresh metadata, but
   retain independent positions across distinct opens. Payload I/O does
   not remount or reopen by path. Append holds the logical lease across all
@@ -555,8 +577,8 @@ observations do not establish a timing bound or isolate CPU execution time.
   merely by taking more steps or time. CPU-only chain scans and directory
   parsing have no hard wall-time bound; corruption checks belong to the FAT
   library. Real device timeouts still latch and prevent further submissions.
-- FAT supports 4096 discovered nodes, 1024-byte local paths, 32 components,
-  and the VFS 255-byte component limit. Mirroring-disabled/active-FAT volumes
+- No fixed visited-object count applies. FAT still limits local paths to
+  1024 bytes and 32 components, with at most 255 bytes per VFS component. Mirroring-disabled/active-FAT volumes
   are rejected with `ENOTSUP`: the pinned library always reads the first FAT
   and updates every copy. Legacy non-ASCII OEM short names without
   an LFN are unsupported; UTF-8 long names use the library's Unicode handling.

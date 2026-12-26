@@ -8,6 +8,9 @@ Supersedes only the 1024-byte transfer cap in ADR-0023 and ADR-0063. Their
 descriptor, directory-record, shared-position and reusable-storage policies
 remain in force.
 
+Partially superseded by [ADR-0100](ADR-0100-directory-streams.md)
+for single-record directory staging.
+
 ## Context
 
 The bring-up `MAX_USER_COPY = 1024` unnecessarily splits normal filesystem I/O

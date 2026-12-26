@@ -27,17 +27,38 @@ Successful exec starts a fresh runtime; it does not flush the old one.
 Include standard headers such as `<fcntl.h>`, `<unistd.h>`,
 `<sys/wait.h>` and `<time.h>`. [path.c](path.c) and [unistd.c](unistd.c)
 translate public interfaces through [abi.h](abi.h) and the AArch64
-[transport](../aarch64/include/genrt/raw.h). Raw numbers and negative
-errno results are unchanged. Public failures return -1 and set errno,
+[transport](../aarch64/include/genrt/raw.h). Rebuild programs with
+the matching kernel after the [directory ABI change](../../../memory/decisions/ADR-0100-directory-streams.md).
+Raw results use negative errno. Public failures return -1 and set errno,
 except for pointer results (NULL or `(void *)-1` for sbrk),
 `clock_nanosleep` and `posix_memalign` (positive error number), and
 `sleep` (unslept seconds). An unsupported open flag fails with EINVAL.
-The current kernel has no permission model, signals or fcntl. A reaped
-fault retains terminal status 0x7f; it is neither a stop nor a normal exit.
+Only F_GETFD and F_SETFD are supported by fcntl. There is no permission
+enforcement or signal delivery. A reaped fault retains terminal status
+0x7f; it is neither a stop nor a normal exit.
 
 Genrt-specific raw UART, mount, reboot, affinity and profiling APIs retain
 their direct negative error convention. Use `<genrt/errno.h>` only for
 these interfaces, the strict parsers and explicit raw calls.
+
+## Directory streams
+
+Use Picolibc's `<dirent.h>`. [directory.c](directory.c) allocates DIR once
+and refills its 512-byte buffer with getdents64. It converts raw directory/file
+types 4/8 to DT_DIR/DT_REG, validates each record and returns a stream-local
+dirent. The next readdir may overwrite it. Set errno to zero before readdir:
+NULL with unchanged errno indicates EOF; errors set errno. Names are not
+truncated and do not hold children open.
+
+- opendir owns a new close-on-exec descriptor. fdopendir adopts a directory
+  descriptor only on success and keeps its current position and flags.
+- dirfd borrows that descriptor, suitable for fstatat or openat. closedir
+  closes it and frees the stream; do not close a borrowed FD separately.
+- Independent opens start at zero. Dup and fork share the kernel cursor,
+  which can be ahead of the last returned name due to read-ahead. Seeking
+  through an alias does not invalidate a stream's local buffer. rewinddir
+  resets the shared cursor and discards this stream's buffered names and EOF.
+  Directory changes between refills can cause skipped or repeated names.
 
 ## Dynamic allocation
 

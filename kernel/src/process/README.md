@@ -36,8 +36,11 @@ All slots, including initial UART descriptors 0 through 2, are replaceable.
 Fork clones those references, sharing file/directory offsets and endpoint state;
 independent opens remain independent. Dup2 replaces a destination atomically
 under table ownership and releases its old reference after unlocking.
-Cwd is a mount-aware directory reference. Exec retains it and ordinary
-descriptors, detaching private UART aliases. Process locks protect only bounded
+Fork also copies the slot-local FD_CLOEXEC bits, not a shared flag word.
+Exec retains the mount-aware cwd. It detaches marked descriptors and private
+UART aliases only at successful image commit. Clearing a bit never changes
+UART inheritance. See [ADR-0100](../../../memory/decisions/ADR-0100-directory-streams.md).
+Process locks protect only bounded
 reference transfers, never backend callbacks, usercopy or final destruction.
 Exit, faults and failed staging detach resources before task-context cleanup.
 The process holds no pending file call. Blocking operations resume on their

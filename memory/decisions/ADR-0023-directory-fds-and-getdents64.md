@@ -11,6 +11,9 @@ The directory record ABI remains unchanged.
 The fixed 1024-byte transfer cap is superseded by
 [ADR-0066](ADR-0066-usercopy-length-and-owned-io-growth.md).
 
+Partially superseded by [ADR-0100](ADR-0100-directory-streams.md)
+for application-side record parsing.
+
 ## Context
 
 The initramfs-backed ramfs can serve readonly files through per-process file

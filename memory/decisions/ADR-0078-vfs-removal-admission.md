@@ -8,6 +8,9 @@ Accepted. Supersedes only the removal admission mechanism in
 Partially superseded by [ADR-0095](ADR-0095-blocking-vfs.md)
 for pending removal state storage only.
 
+Partially superseded by [ADR-0101](ADR-0101-typed-vfs-objects.md)
+for pin upgrade mechanism.
+
 ## Context
 
 Whether a file is busy is a VFS policy, not a FAT metadata operation.

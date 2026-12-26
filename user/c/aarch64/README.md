@@ -170,12 +170,29 @@ Raw operations 30 (FSTAT), 31 (FSTATAT) and 32 (FACCESSAT) use the
 [genrt ABI](../../../memory/decisions/ADR-0099-file-metadata.md), not
 Picolibc constant values. See [field policies](../../../kernel/src/fs/README.md#metadata-and-access).
 
-## File synchronization and transfer lengths
+## Directory streams and relative operations
 
-`mkdir(path, mode)` (24), `unlink(path)` (25) and `rmdir(path)` (26)
-take the path pointer in x0. mkdir takes mode in x1 but does not enforce
-permission bits. The C functions return zero or -1 and set errno. Include
-`<sys/stat.h>` for mkdir and `<unistd.h>` for the removal calls.
+**Rebuild all static ELFs and initramfs with the kernel.** The previous raw
+numbers 3 and 24 through 26 have no aliases. The C interfaces remain available.
+
+| Number | Raw name | Arguments in x0 through x3, in order |
+| --- | --- | --- |
+| 8 | GETDENTS64 | fd, buffer, byte count |
+| 33 | OPENAT | dirfd, path, flags, mode |
+| 34 | MKDIRAT | dirfd, path, mode |
+| 35 | UNLINKAT | dirfd, path, flags |
+| 36 | FCNTL | fd, command, optional flags |
+
+Use `<fcntl.h>` for openat and fcntl, `<sys/stat.h>` for mkdirat and
+`<unistd.h>` for unlinkat. Libc implements open, mkdir, unlink and rmdir
+through these calls with AT_FDCWD. Only O_CREAT consumes mode; permission
+bits are not enforced. The port translates Picolibc flags and signed dirfd,
+including raw AT_FDCWD=-100, O_CLOEXEC=02000000 (octal) and AT_REMOVEDIR=0x200.
+Raw F_GETFD=1 and F_SETFD=2 operate on FD_CLOEXEC=1 in one slot.
+Use [directory streams](../common/README.md#directory-streams) instead of
+parsing raw records in applications. See [ADR-0100](../../../memory/decisions/ADR-0100-directory-streams.md).
+
+## File synchronization and transfer lengths
 
 `mount(source, target, type, flags, data)` uses `SYS_MOUNT=23` and x0 through
 x4 in that order. `<sys/mount.h>` supports `/dev/diskNpM`, absolute existing

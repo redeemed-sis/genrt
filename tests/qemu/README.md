@@ -53,7 +53,10 @@ remain uninstrumented and reject diagnostic kernel markers.
   preparation to finish inside that window. The fixture wakes a condition
   queue after unlocking; host step/case deadlines still bound the scenario.
   Deferred mutations verify peer progress and exactly-once effects across
-  kernel sleeps. Backend assertions check IRQ-enabled, preemptible task context.
+  kernel sleeps. Observe progress through pre-opened descriptors so the peer
+  does not need the namespace lease held by a suspended create. Only a
+  pre-existing file needs truncation. Backend assertions check IRQ-enabled,
+  preemptible task context.
   Writing `stack` to `pending-control` after the workers finish checks at least
   4 KiB of remaining kernel stack space. Watermark logs are diagnostic only.
   Metadata checks retain shared cursors after dup/fork and work at FD capacity.
@@ -67,10 +70,17 @@ remain uninstrumented and reject diagnostic kernel markers.
 - `storage-contract`: production kernel on four CPUs, with a controlled raw
   MBR/FAT32 fixture and a test-only supervisor. Checks mount paths, multi-cluster
   I/O, independent append/truncate coherence, fsync, shared fork/dup offsets and
-  cross-CPU append serialization with unaligned 4109-byte records. The persisted
+  cross-CPU append serialization with unaligned 4109-byte records.
+  `fat-scale-enumerate` collects 4352 directory identities on each boot.
+  `fat-scale-open` checks lowercase openat, fstat identity and file bytes
+  for every entry on the first boot and the endpoints on the second.
+  The persisted
   file spans two full 64 KiB batches and a 37-byte tail in a single syscall.
   Metadata checks distinguish the pinned lower directory and separate FAT
-  devices. The long-listings case runs production /bin/ls on /, /bin, FAT,
+  devices. `directory-relative` checks the same batch and stream fixture as
+  ramfs, nested openat/mkdirat/unlinkat, mount crossings, read-only errors,
+  busy removal and unpinned buffered names without changing cwd.
+  The long-listings case runs production /bin/ls on /, /bin, FAT,
   regular files and mixed operands. It checks bounded stdout/stderr captures,
   UTC formatting and exit status, without interpreting serial output.
   A synced production ELF copy executes from FAT on both boots, while a
@@ -117,7 +127,10 @@ remain uninstrumented and reject diagnostic kernel markers.
   controlled diskless image and must still exec the shell and exit successfully.
   API checks include raw and Picolibc metadata, access and UART descriptors.
   Descriptor cases exercise dup/dup2, replacement/reuse of stdio, shared offsets,
-  exhaustion, invalid descriptors, and inheritance across fork/exec.
+  exhaustion, invalid descriptors, and independent FD_CLOEXEC bits across
+  fork, failed exec and successful image replacement. `directory-streams`
+  checks exact-fit and partial batches, copyout retry, 255-byte names,
+  read-ahead, rewind, ownership, raw and public directory-relative calls.
   `raw-descriptors` rejects invalid UART timeout arguments, then verifies
   that a silent read times out without revoking the session or its alias.
   The registered rtbench invocation uses three 1 ms steps with zero payload
@@ -126,7 +139,7 @@ remain uninstrumented and reject diagnostic kernel markers.
   The `syscall-boundaries` case covers unaligned copies across mapped pages,
   readonly/out-of-range destinations, no partial write at the stack boundary,
   and isolated child termination for unknown syscalls, including the withdrawn
-  counter-sleep number 19.
+  counter-sleep number 19 and retired pathname numbers 3 and 24 through 26.
   Clock tests bracket raw syscall observations with fast EL0 reads, compare
   exact resolution, isolate a bad fast-output pointer, and retain raw EFAULT
   checks. Concurrent processes keep independent writable data across sleeps.

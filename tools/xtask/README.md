@@ -102,6 +102,9 @@ The same host check builds the shell-private input/parser tests without write
 interposition. `tests/user/shell.c` additionally executes the production command
 path with child syscalls substituted by `tests/user/shell_host_include` only in
 that host build, checking redirection flags, parent isolation and error cleanup.
+It compiles the [directory adapter](../../user/c/common/directory.c) with
+a Picolibc-layout fixture to count refills and stream allocations. Guest
+contracts exercise the real Picolibc headers and the matched kernel ABI.
 Production shell history/completion is exercised separately by
 `shell-contract`, whose `/bin` fixtures are explicitly marked test-only.
 
@@ -135,7 +138,8 @@ file. Modern virtio-mmio attachment arguments are shared with DTB generation;
 disk-bearing DTBs have distinct names. Attachment never creates or formats a disk.
 Without the option, canonical diskless arguments and release launcher behavior
 remain unchanged. `storage-contract` alone creates an explicitly owned test
-fixture and verifies two-boot persistence through mtools/fsck.
+fixture, seeds 4352 small files for traversal using private disk staging,
+and verifies two-boot persistence through mtools/fsck.
 See [storage](../../docs/storage.md).
 
 `cargo xtask build-fat-bench` builds the [standalone FAT benchmark](../../docs/storage.md#sequential-io-measurements)
