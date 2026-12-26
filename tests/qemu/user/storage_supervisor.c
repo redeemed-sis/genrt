@@ -40,6 +40,8 @@ static void boot_mount_policy(int writing) {
     int covered = open("/mnt/disk", O_RDONLY | O_DIRECTORY);
     check(covered >= 3 && chdir("/mnt/disk") == 0, subject);
     check((open("/mnt/disk/SUB/seed.txt", O_RDONLY) == -1 && errno == ENOENT), subject);
+    struct stat lower, current;
+    check(fstat(covered, &lower) == 0 && S_ISDIR(lower.st_mode), subject);
     pid_t initializer = fork();
     check(initializer >= 0, subject);
     if (initializer == 0) {
@@ -54,6 +56,11 @@ static void boot_mount_policy(int writing) {
     check(waitpid(initializer, &init_status, 0) == initializer
           && WIFEXITED(init_status) && WEXITSTATUS(init_status) == 0, subject);
     /* The covered directory and cwd remain valid rather than being rewritten. */
+    check(fstat(covered, &current) == 0 && current.st_dev == lower.st_dev
+          && current.st_ino == lower.st_ino && stat(".", &current) == 0
+          && current.st_dev == lower.st_dev && current.st_ino == lower.st_ino
+          && fstatat(covered, "SUB", &current, 0) == -1 && errno == ENOENT
+          && stat("/mnt/disk", &current) == 0 && current.st_dev != lower.st_dev, subject);
     check(getdents64(covered, directory, sizeof(directory)) == 0
           && close(covered) == 0, subject);
     check((open("SUB/seed.txt", O_RDONLY) == -1 && errno == ENOENT)
@@ -144,6 +151,13 @@ static void runtime_mounts(int writing) {
         }
         check(successes == 1, subject);
     }
+    struct stat first, second, file;
+    check(stat("/mnt/disk", &first) == 0 && stat(target, &second) == 0
+          && first.st_dev != second.st_dev && first.st_blocks > 0 && first.st_size == 0
+          && S_ISDIR(second.st_mode) && access(target, R_OK | X_OK) == 0
+          && stat("/mnt/disk/extra/SEED.TXT", &file) == 0 && file.st_dev == second.st_dev
+          && file.st_size == 16 && !(file.st_mode & 0222)
+          && access("/mnt/disk/EXTRA/seed.txt", W_OK) == -1 && errno == EROFS, subject);
     check(mount(source, target, "vfat", MS_RDONLY, NULL) == -GENRT_EBUSY
           && (open("/mnt/disk/EXTRA/new.txt", O_CREAT | O_WRONLY) == -1 && errno == EROFS), subject);
     gtrt_pass(PRODUCER, subject);
@@ -182,12 +196,21 @@ static void writable_io(int writing) {
     gtrt_case_start(PRODUCER, subject);
     const char *path = "/mnt/disk/Long filename.bin";
     int fd = open(path, O_CREAT | O_TRUNC | O_RDWR);
-    check(fd >= 3 && write_pattern(fd, 6001) && fsync(fd) == 0 && close(fd) == 0, subject);
+    struct stat full, changed;
+    check(fd >= 3 && write_pattern(fd, 6001) && fstat(fd, &full) == 0
+          && full.st_size == 6001 && full.st_blksize >= 512
+          && full.st_blocks * 512 == ((6001 + full.st_blksize - 1) / full.st_blksize) * full.st_blksize
+          && access(path, R_OK | W_OK) == 0 && access(path, X_OK) == -1 && errno == EACCES
+          && fsync(fd) == 0 && close(fd) == 0, subject);
     fd = open(path, O_RDONLY);
     check(fd >= 3 && read_pattern(fd, 6001) && close(fd) == 0, subject);
     int append = open(path, O_WRONLY | O_APPEND);
     int other = open(path, O_WRONLY | O_TRUNC);
-    check(append >= 3 && other >= 3 && write(other, "A", 1) == 1 && close(other) == 0, subject);
+    check(append >= 3 && other >= 3 && fstat(append, &changed) == 0
+          && changed.st_ino == full.st_ino && changed.st_size == 0 && changed.st_blocks == 0
+          && write(other, "A", 1) == 1 && stat("/mnt/disk/long FILENAME.BIN", &changed) == 0
+          && changed.st_ino == full.st_ino && changed.st_size == 1
+          && changed.st_blocks * 512 == full.st_blksize && close(other) == 0, subject);
     check(write(append, "B", 1) == 1 && fsync(append) == 0 && close(append) == 0, subject);
     fd = open(path, O_RDONLY);
     char bytes[3];
@@ -195,6 +218,57 @@ static void writable_io(int writing) {
     check(close(fd) == 0 && (fsync(fd) == -1 && errno == EBADF) && (fsync(0) == -1 && errno == EINVAL) && (fsync(999) == -1 && errno == EBADF), subject);
     exclusive_creation(writing);
     stdio_lifecycle(subject);
+    gtrt_pass(PRODUCER, subject);
+}
+
+/* Capture the unmodified production image; no console text is a test oracle. */
+static void listing(char **args, int expected, const char *output, const char *diagnostic,
+                    int partial) {
+    const char *subject = "long-listings";
+    const char *paths[] = {"/mnt/disk/LSOUT", "/mnt/disk/LSERR"};
+    pid_t child = fork();
+    check(child >= 0, subject);
+    if (!child) {
+        for (int i = 0; i < 2; i++) {
+            int fd = open(paths[i], O_WRONLY | O_TRUNC | O_CREAT, 0600);
+            if (fd < 3 || dup2(fd, i + 1) != i + 1 || close(fd)) _exit(125);
+        }
+        execve("/bin/ls", args, NULL);
+        _exit(126);
+    }
+    int status;
+    check(waitpid(child, &status, 0) == child && WIFEXITED(status)
+          && WEXITSTATUS(status) == expected, subject);
+    for (int i = 0; i < 2; i++) {
+        static char bytes[4096];
+        int fd = open(paths[i], O_RDONLY);
+        ssize_t n = read(fd, bytes, sizeof(bytes) - 1);
+        check(n >= 0 && read(fd, bytes + n, 1) == 0 && close(fd) == 0, subject);
+        bytes[n] = 0;
+        const char *want = i ? diagnostic : output;
+        check(!i && partial ? strstr(bytes, want) != NULL
+                            : (size_t)n == strlen(want) && !memcmp(bytes, want, n), subject);
+        check(unlink(paths[i]) == 0, subject);
+    }
+}
+
+static void long_listings(void) {
+    const char *subject = "long-listings";
+    gtrt_case_start(PRODUCER, subject);
+    char *dir = "/mnt/disk/SHOW", *file = "/mnt/disk/SHOW/ONE.TXT";
+    check(mkdir(dir, 0755) == 0, subject);
+    int fd = open(file, O_EXCL | O_CREAT | O_WRONLY, 0644);
+    check(fd >= 3 && write(fd, "one", 3) == 3 && close(fd) == 0, subject);
+    listing((char *[]){"ls", dir, NULL}, 0, "ONE.TXT\n", "", 0);
+    listing((char *[]){"ls", "-l", dir, NULL}, 0, "-rw-r--r-- 1 0 0 3 - ONE.TXT\n", "", 0);
+    listing((char *[]){"ls", "-l", "/mnt/disk/SUB/seed.txt", NULL}, 0,
+            "-rw-r--r-- 1 0 0 14 2023-11-14 22:13:20 /mnt/disk/SUB/seed.txt\n", "", 0);
+    listing((char *[]){"ls", "-l", "/", NULL}, 0, "drwxr-xr-x 1 0 0 0 - bin\n", "", 1);
+    listing((char *[]){"ls", "-l", "/bin", NULL}, 0, " - ls\n", "", 1);
+    listing((char *[]){"ls", "-l", "/missing", file, NULL}, 1,
+            "-rw-r--r-- 1 0 0 3 - /mnt/disk/SHOW/ONE.TXT\n", "ls: /missing: cannot stat\n", 0);
+    listing((char *[]){"ls", "-z", NULL}, 1, "", "ls: invalid option: usage: ls [-l] [path ...]\n", 0);
+    check(unlink(file) == 0 && rmdir(dir) == 0, subject);
     gtrt_pass(PRODUCER, subject);
 }
 
@@ -547,6 +621,7 @@ int main(void) {
     runtime_mounts(writing);
     mount_paths();
     writable_io(writing);
+    long_listings();
     shared_offsets();
     concurrent_append();
     shell_redirection(writing);

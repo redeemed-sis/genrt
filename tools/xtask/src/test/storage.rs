@@ -73,9 +73,13 @@ pub(super) fn prepare(directory: &Path) -> Result<PathBuf> {
     run("mmd", &["-i", &spec, "::/EXTRA"], None)?;
     let seed = directory.join("seed.txt");
     fs::write(&seed, b"host FAT seed\n")?;
+    // 2023-11-14 22:13:20 UTC, exactly representable in a FAT directory.
+    fs::File::open(&seed)?
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000))?;
     run(
         "mcopy",
         &[
+            "-m",
             "-i",
             &spec,
             seed.to_str().context("non-UTF8 test path")?,
@@ -191,7 +195,10 @@ pub(super) fn verify(directory: &Path) -> Result<()> {
 
 fn run(tool: &str, arguments: &[&str], last: Option<&Path>) -> Result<()> {
     let mut command = Command::new("timeout");
-    command.args(["20s", tool]).args(arguments);
+    command
+        .env("TZ", "UTC0")
+        .args(["20s", tool])
+        .args(arguments);
     if let Some(path) = last {
         command.arg(path);
     }

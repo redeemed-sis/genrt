@@ -29,6 +29,7 @@ args = ["cat", "/.__genrt_test__/fixtures/known-content"]
 expected_exit = 0
 
 [[invocation]]
+# storage-contract/long-listings also checks stdout, stderr and exit status.
 program = "ls"
 case = "production-ls-exec-smoke"
 path = "/bin/ls"

@@ -32,6 +32,11 @@ subject = "writable-io"
 [[steps]]
 action = "expect_case"
 producer = "storage-supervisor"
+subject = "long-listings"
+
+[[steps]]
+action = "expect_case"
+producer = "storage-supervisor"
 subject = "fork-offsets"
 
 [[steps]]
