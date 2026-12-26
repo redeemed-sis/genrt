@@ -5,10 +5,10 @@ static int wait_crc(int uart) {
     for (unsigned i = 0; i < YM_TRIES; ++i) {
         int c = ym_control(uart);
         if (c == YM_CRC) return 0;
-        if (c == 'G' || c == YM_NAK) return -GENRT_ENOTSUP;
-        if (c < 0 && c != -GENRT_ETIMEDOUT) return c;
+        if (c == 'G' || c == YM_NAK) return -ENOTSUP;
+        if (c < 0 && c != -ETIMEDOUT) return c;
     }
-    return -GENRT_ETIMEDOUT;
+    return -ETIMEDOUT;
 }
 
 /* Retain this packet unchanged across retries; file position advances once. */
@@ -22,19 +22,19 @@ static int exchange(int uart, const uint8_t *frame, size_t n, int expect_crc) {
             r = ym_control(uart);
             if (r == YM_CRC) return 0;
         }
-        if (r < 0 && r != -GENRT_ETIMEDOUT) return r;
+        if (r < 0 && r != -ETIMEDOUT) return r;
     }
-    return -GENRT_ETIMEDOUT;
+    return -ETIMEDOUT;
 }
 
 static int transfer(int uart, int source, const char *name, unsigned size,
                     struct ym_packet *pkt) {
     uint8_t *data = pkt->bytes + 3;
     size_t namesz = strlen(name);
-    if (!namesz || namesz > 255) return -GENRT_EINVAL;
+    if (!namesz || namesz > 255) return -EINVAL;
     memcpy(data, name, namesz);
     int digits = snprintf((char *)data + namesz + 1, YM_LONG - namesz - 1, "%u", size);
-    if (digits <= 0) return -GENRT_EINVAL;
+    if (digits <= 0) return -EINVAL;
     size_t n = namesz + 2 + (size_t)digits <= YM_SHORT ? YM_SHORT : YM_LONG;
     ym_frame(pkt, 0, n);
     int r = wait_crc(uart);
@@ -62,9 +62,9 @@ static int transfer(int uart, int source, const char *name, unsigned size,
 int main(int argc, char **argv) {
     if (argc != 2) { dprintf(2, "usage: send FILE\n"); return 1; }
     int fd = open(argv[1], O_RDONLY);
-    if (fd < 0) { dprintf(2, "send: open failed (%d)\n", fd); return 1; }
+    if (fd < 0) { dprintf(2, "send: open failed (%d)\n", -errno); return 1; }
     long size = lseek(fd, 0, SEEK_END);
-    int r = size < 0 ? (int)size : size > YM_LIMIT ? -GENRT_EOVERFLOW : (int)lseek(fd, 0, SEEK_SET);
+    int r = size < 0 ? -errno : size > YM_LIMIT ? -EOVERFLOW : (int)lseek(fd, 0, SEEK_SET);
     if (!r) {
         const char *name = argv[1];
         for (const char *p = name; *p; ++p) if (*p == '/') name = p+1;
@@ -75,7 +75,7 @@ int main(int argc, char **argv) {
         else {
             r = transfer(uart, fd, name, (unsigned)size, pkt);
             if (r < 0) ym_cancel(uart);
-            int closed = close(uart);
+            int closed = close(uart) < 0 ? -errno : 0;
             if (!r) r = closed;
         }
         free(pkt);

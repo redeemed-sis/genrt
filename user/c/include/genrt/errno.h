@@ -1,6 +1,6 @@
 #pragma once
 
-/* Positive errno values used by freestanding userspace support APIs. */
+/* Raw genrt errno values, not the public <errno.h> namespace. */
 #define GENRT_EIO 5
 #define GENRT_EPERM 1
 #define GENRT_ENOENT 2
@@ -17,6 +17,7 @@
 #define GENRT_ENOSPC 28
 #define GENRT_ESPIPE 29
 #define GENRT_EROFS 30
+#define GENRT_ENAMETOOLONG 36
 #define GENRT_ENOSYS 38
 #define GENRT_ENOTEMPTY 39
 #define GENRT_ERANGE 34

@@ -258,11 +258,12 @@ static void run_command(char *line) {
     }
 
     const char *path = strchr(argv[0], '/') ? argv[0] : bin_path(argv[0]);
-    if (!path || strlen(path) > PATH_MAX) {
+    if (!path || strlen(path) > GENRT_PATH_MAX) {
         printf("%s", "command path too long\n");
         return;
     }
 
+    if (fflush(stdout) != 0) return;
     pid_t pid = fork();
     if (pid < 0) {
         printf("%s", "fork failed\n");
@@ -271,22 +272,23 @@ static void run_command(char *line) {
     if (pid == 0) {
         if (command->output) {
             int flags = O_WRONLY | O_CREAT | (command->append ? O_APPEND : O_TRUNC);
-            int fd = open(command->output, flags);
+            int fd = open(command->output, flags, 0666);
             if (fd < 0) {
-                dprintf(STDERR_FILENO, "redirection: open failed (%d)\n", fd);
-                exit(126);
+                dprintf(STDERR_FILENO, "redirection: open failed (%d)\n", -errno);
+                _exit(126);
             }
             int result = dup2(fd, STDOUT_FILENO);
+            int error = errno;
             if (fd != STDOUT_FILENO) close(fd);
             if (result < 0) {
-                dprintf(STDERR_FILENO, "redirection: dup2 failed (%d)\n", result);
-                exit(126);
+                dprintf(STDERR_FILENO, "redirection: dup2 failed (%d)\n", -error);
+                _exit(126);
             }
         }
-        int result = execve(path, argv, NULL);
-        dprintf(STDERR_FILENO, "%s", result == -GENRT_E2BIG
+        execve(path, argv, environ);
+        dprintf(STDERR_FILENO, "%s", errno == E2BIG
                 ? "argument list too long\n" : "exec failed\n");
-        exit(127);
+        _exit(127);
     }
 
     int status = 0;
@@ -319,6 +321,7 @@ int main(int argc, char **argv) {
         show_prompt();
 
         for (;;) {
+            if (fflush(stdout) != 0) return 1;
             char ch;
             ssize_t n = read(STDIN_FILENO, &ch, 1);
             if (n < 0) {

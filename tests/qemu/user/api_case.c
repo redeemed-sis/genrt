@@ -20,7 +20,7 @@ static int file_io(void) {
     if (fd < 0) {
         return 1;
     }
-    if (fsync(fd) != 0 || fsync(0) != -GENRT_EINVAL || fsync(999) != -9) {
+    if (fsync(fd) != 0 || !(fsync(0) == -1 && errno == EINVAL) || !(fsync(999) == -1 && errno == EBADF)) {
         return 5;
     }
     ssize_t count = read(fd, data, sizeof(data));
@@ -40,7 +40,7 @@ static int fd_exec_probe(void) {
      * Its offset is shared with the waiting parent, not copied at fork. */
     return read(1, bytes, sizeof(bytes)) == sizeof(bytes)
            && memcmp(bytes, "content", sizeof(bytes)) == 0
-           && write(1, bytes, 0) == -GENRT_EBADF ? 0 : 1;
+           && (write(1, bytes, 0) == -1 && errno == EBADF) ? 0 : 1;
 }
 
 static int open_test_uart(void) {
@@ -56,14 +56,14 @@ static int raw_descriptors(void) {
     int fd = open_test_uart();
     int alias = dup(fd);
     if (fd < 0 || alias < 0 || open_test_uart() != -GENRT_EBUSY
-        || write(1, "!", 1) != -GENRT_EBUSY || read(0, &byte, 1) != -GENRT_EBUSY)
+        || !(write(1, "!", 1) == -1 && errno == EBUSY) || !(read(0, &byte, 1) == -1 && errno == EBUSY))
         return 1;
     /* No serial input in this contract. A timeout must not revoke the session. */
-    if (read(fd, &byte, 1) != -GENRT_ETIMEDOUT
-        || read(alias, &byte, 1) != -GENRT_ETIMEDOUT) return 9;
+    if (!(read(fd, &byte, 1) == -1 && errno == ETIMEDOUT)
+        || !(read(alias, &byte, 1) == -1 && errno == ETIMEDOUT)) return 9;
     pid_t pid = fork();
     if (pid < 0) return 2;
-    if (pid == 0) _exit(close(alias) == -GENRT_EBADF && close(fd) == -GENRT_EBADF
+    if (pid == 0) _exit((close(alias) == -1 && errno == EBADF) && (close(fd) == -1 && errno == EBADF)
                         && open_test_uart() == -GENRT_EBUSY ? 0 : 1);
     int status;
     if (waitpid(pid, &status, 0) != pid || status || close(fd)
@@ -96,8 +96,8 @@ static int descriptors(void) {
     message[sizeof(message) - 1] = '\n';
     if (fd != 3 || alias != 4 || console != 5
         || write(console, message, sizeof(message)) != sizeof(message)
-        || dup2(fd, fd) != fd || dup2(-1, -1) != -GENRT_EBADF
-        || dup2(999, alias) != -GENRT_EBADF || dup2(fd, 32) != -GENRT_EBADF
+        || dup2(fd, fd) != fd || !(dup2(-1, -1) == -1 && errno == EBADF)
+        || !(dup2(999, alias) == -1 && errno == EBADF) || !(dup2(fd, 32) == -1 && errno == EBADF)
         || read(fd, bytes, 4) != 4 || memcmp(bytes, "fixt", 4) != 0
         || read(alias, bytes, 4) != 4 || memcmp(bytes, "ure-", 4) != 0
         || dup2(alias, 1) != 1) return 1;
@@ -115,20 +115,20 @@ static int descriptors(void) {
         || dup2(console, 1) != 1 || close(console) != 0
         || close(alias) != 0 || close(fd) != 0) return 3;
     /* Closing/reusing stdio is table-driven, including zero-length calls. */
-    if (close(0) != 0 || read(0, bytes, 0) != -GENRT_EBADF
+    if (close(0) != 0 || !(read(0, bytes, 0) == -1 && errno == EBADF)
         || open(path, O_RDONLY) != 0 || read(0, bytes, 4) != 4
         || memcmp(bytes, "fixt", 4) != 0 || fsync(0) != 0 || close(0) != 0
         || dup(1) != 0 || write(0, bytes, 0) != 0
-        || read(0, bytes, 0) != -GENRT_EBADF || close(0) != 0) return 4;
+        || !(read(0, bytes, 0) == -1 && errno == EBADF) || close(0) != 0) return 4;
     if (close(1) != 0 || dup(2) != 0 || dup(2) != 1
         || write(1, "", 0) != 0) return 5;
     /* Duplication cannot fail from EMFILE in dup2's chosen destination. */
     for (int i = 3; i < 32; i++) if (dup(0) != i) return 6;
-    if (dup(0) != -GENRT_EMFILE || dup(-1) != -GENRT_EBADF
+    if (!(dup(0) == -1 && errno == EMFILE) || !(dup(-1) == -1 && errno == EBADF)
         || dup2(0, 1) != 1 || dup2(1, 1) != 1) return 7;
     for (int i = 3; i < 32; i++) if (close(i) != 0) return 8;
-    return getdents64(0, bytes, sizeof(bytes)) == -GENRT_ENOTDIR
-           && fsync(0) == -GENRT_EINVAL ? 0 : 9;
+    return (getdents64(0, bytes, sizeof(bytes)) == -1 && errno == ENOTDIR)
+           && (fsync(0) == -1 && errno == EINVAL) ? 0 : 9;
 }
 
 static int directory_io(void) {
@@ -181,14 +181,14 @@ static int syscall_boundaries(void) {
     static const unsigned char readonly[16] = {0};
     /* A read-only input is valid; hardware permission checks must not require
      * write permission. Unmapped addresses inside the user interval still fail. */
-    if (genrt_syscall4(SYS_CLOCK_NANOSLEEP, CLOCK_MONOTONIC, TIMER_ABSTIME,
+    if (genrt_syscall4(SYS_CLOCK_NANOSLEEP, GENRT_CLOCK_MONOTONIC, GENRT_TIMER_ABSTIME,
                       (long)readonly, 0) != 0
-        || genrt_syscall4(SYS_CLOCK_NANOSLEEP, CLOCK_MONOTONIC, 0,
+        || genrt_syscall4(SYS_CLOCK_NANOSLEEP, GENRT_CLOCK_MONOTONIC, 0,
                          0x0000006000000000L, 0) != -GTRT_EFAULT) return 11;
     const size_t mask_size = sizeof(cpu_set_t);
     for (size_t alignment = 0; alignment < sizeof(unsigned long); alignment++) {
         memset(pages + 128 + alignment, 0, sizeof(struct timespec));
-        if (genrt_syscall4(SYS_CLOCK_NANOSLEEP, CLOCK_MONOTONIC, TIMER_ABSTIME,
+        if (genrt_syscall4(SYS_CLOCK_NANOSLEEP, GENRT_CLOCK_MONOTONIC, GENRT_TIMER_ABSTIME,
                           (long)(pages + 128 + alignment), 0) != 0) return 12;
         size_t start = 4096 - mask_size / 2 + alignment;
         memset(pages, 0xa5, sizeof(pages));
@@ -209,7 +209,7 @@ static int syscall_boundaries(void) {
         start = 4096 - sizeof(struct timespec) / 2 + alignment;
         memset(pages, 0xa5, sizeof(pages));
         memset(pages + start, 0, sizeof(struct timespec));
-        if (genrt_syscall4(SYS_CLOCK_NANOSLEEP, CLOCK_MONOTONIC, 0,
+        if (genrt_syscall4(SYS_CLOCK_NANOSLEEP, GENRT_CLOCK_MONOTONIC, 0,
                            (long)(pages + start), 0) != 0) {
             return 3;
         }
@@ -223,7 +223,7 @@ static int syscall_boundaries(void) {
         }
     }
 
-    if (genrt_syscall2(SYS_CLOCK_GETTIME, CLOCK_MONOTONIC, (long)readonly)
+    if (genrt_syscall2(SYS_CLOCK_GETTIME, GENRT_CLOCK_MONOTONIC, (long)readonly)
         != -GTRT_EFAULT) {
         return 5;
     }
@@ -236,8 +236,8 @@ static int syscall_boundaries(void) {
         saved[index] = edge[index];
         edge[index] = 0xa5;
     }
-    long output = genrt_syscall2(SYS_CLOCK_GETTIME, CLOCK_MONOTONIC, (long)edge);
-    long input = genrt_syscall4(SYS_CLOCK_NANOSLEEP, CLOCK_MONOTONIC, 0,
+    long output = genrt_syscall2(SYS_CLOCK_GETTIME, GENRT_CLOCK_MONOTONIC, (long)edge);
+    long input = genrt_syscall4(SYS_CLOCK_NANOSLEEP, GENRT_CLOCK_MONOTONIC, 0,
                                 (long)edge, 0);
     int unchanged = 1;
     for (size_t index = 0; index < sizeof(saved); index++) {
@@ -417,8 +417,8 @@ static int time_api(void) {
         return 1;
     }
     if (clock_getres(CLOCK_MONOTONIC, NULL) != 0
-        || clock_getres(77, &resolution) != -GTRT_EINVAL
-        || genrt_syscall2(SYS_CLOCK_GETRES, CLOCK_MONOTONIC, 1)
+        || !(clock_getres(77, &resolution) == -1 && errno == EINVAL)
+        || genrt_syscall2(SYS_CLOCK_GETRES, GENRT_CLOCK_MONOTONIC, 1)
                != -GTRT_EFAULT) {
         return 2;
     }
@@ -426,8 +426,8 @@ static int time_api(void) {
         || clock_gettime(CLOCK_MONOTONIC, &end) != 0
         || timespec_before(&end, &start) || start.tv_nsec < 0
         || start.tv_nsec >= 1000000000L
-        || clock_gettime(77, &end) != -GTRT_EINVAL
-        || genrt_syscall2(SYS_CLOCK_GETTIME, CLOCK_MONOTONIC, 1)
+        || !(clock_gettime(77, &end) == -1 && errno == EINVAL)
+        || genrt_syscall2(SYS_CLOCK_GETTIME, GENRT_CLOCK_MONOTONIC, 1)
                != -GTRT_EFAULT) {
         return 3;
     }
@@ -436,17 +436,17 @@ static int time_api(void) {
     for (int iteration = 0; iteration < 100; iteration++) {
         struct timespec raw;
         if (clock_gettime(CLOCK_MONOTONIC, &start) != 0
-            || genrt_syscall2(SYS_CLOCK_GETTIME, CLOCK_MONOTONIC, (long)&raw) != 0
+            || genrt_syscall2(SYS_CLOCK_GETTIME, GENRT_CLOCK_MONOTONIC, (long)&raw) != 0
             || clock_gettime(CLOCK_MONOTONIC, &end) != 0
             || timespec_before(&raw, &start) || timespec_before(&end, &raw)
             || raw.tv_nsec < 0 || raw.tv_nsec >= 1000000000L) return 14;
     }
     struct timespec raw_resolution;
-    if (genrt_syscall2(SYS_CLOCK_GETRES, CLOCK_MONOTONIC,
+    if (genrt_syscall2(SYS_CLOCK_GETRES, GENRT_CLOCK_MONOTONIC,
                        (long)&raw_resolution) != 0
         || raw_resolution.tv_sec != resolution.tv_sec
         || raw_resolution.tv_nsec != resolution.tv_nsec
-        || clock_gettime(CLOCK_MONOTONIC, NULL) != -GTRT_EFAULT) return 15;
+        || !(clock_gettime(CLOCK_MONOTONIC, NULL) == -1 && errno == EFAULT)) return 15;
     /* Ordinary C output faults stay confined to the child; the raw ABI above
      * continues returning EFAULT rather than faulting for a bad buffer. */
     pid_t fault_child = fork();
@@ -457,7 +457,7 @@ static int time_api(void) {
     }
     int fault_status = 0;
     if (waitpid(fault_child, &fault_status, 0) != fault_child
-        || fault_status != 0x7f) return 17;
+        || fault_status != 0x7f || WIFSTOPPED(fault_status) || WIFEXITED(fault_status)) return 17;
 
     const struct timespec relative = {.tv_sec = 0, .tv_nsec = 2000000L};
     if (clock_gettime(CLOCK_MONOTONIC, &start) != 0
@@ -483,17 +483,12 @@ static int time_api(void) {
         || clock_nanosleep(CLOCK_MONOTONIC, 0, &zero,
                            (struct timespec *)1)
                != 0
-        || clock_nanosleep(CLOCK_MONOTONIC, 2, &zero, NULL)
-               != -GTRT_EINVAL
-        || clock_nanosleep(CLOCK_MONOTONIC, 0, &bad_nsec, NULL)
-               != -GTRT_EINVAL
-        || clock_nanosleep(CLOCK_MONOTONIC, 0, &negative, NULL)
-               != -GTRT_EINVAL
-        || clock_nanosleep(CLOCK_MONOTONIC, 0, &overflow, NULL)
-               != -GTRT_EOVERFLOW
+        || clock_nanosleep(CLOCK_MONOTONIC, 2, &zero, NULL) != EINVAL
+        || clock_nanosleep(CLOCK_MONOTONIC, 0, &bad_nsec, NULL) != EINVAL
+        || clock_nanosleep(CLOCK_MONOTONIC, 0, &negative, NULL) != EINVAL
+        || clock_nanosleep(CLOCK_MONOTONIC, 0, &overflow, NULL) != EOVERFLOW
         || clock_nanosleep(CLOCK_MONOTONIC, 0,
-                           (const struct timespec *)1, NULL)
-               != -GTRT_EFAULT) {
+                           (const struct timespec *)1, NULL) != EFAULT) {
         return 6;
     }
 
@@ -604,7 +599,7 @@ int main(int argc, char **argv) {
     if (strcmp(argv[1], "fd-exec-probe") == 0) return fd_exec_probe();
     if (strcmp(argv[1], "raw-descriptors") == 0) return raw_descriptors();
     if (strcmp(argv[1], "raw-exec-probe") == 0) {
-        return close(3) == -GENRT_EBADF && open_test_uart() == 3 ? 0 : 1;
+        return (close(3) == -1 && errno == EBADF) && open_test_uart() == 3 ? 0 : 1;
     }
     if ((strcmp(argv[1], "directory-io") == 0)) {
         return directory_io();

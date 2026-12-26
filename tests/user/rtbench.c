@@ -1,3 +1,5 @@
+#include <stdarg.h>
+#include <genrt/errno.h>
 #define main rtbench_main
 #include "../../user/c/rtbench.c"
 #undef main
@@ -153,15 +155,16 @@ int clock_gettime(clockid_t clock, struct timespec *out) {
     return rtbench_to_timespec(ns, out) ? 0 : -GENRT_EOVERFLOW;
 }
 
-long genrt_syscall4(long number, long clock, long flags, long request, long remaining) {
+int clock_nanosleep(clockid_t clock, int flags, const struct timespec *request,
+                    struct timespec *remaining) {
     size_t index = slept++;
-    if (number != SYS_CLOCK_NANOSLEEP || clock != CLOCK_MONOTONIC
+    if (clock != CLOCK_MONOTONIC
         || flags != TIMER_ABSTIME || remaining != 0 || index >= TEST_STEPS
         || !rtbench_to_ns((const struct timespec *)request, &deadlines[index])) {
         adapter_error = 1;
         return -GENRT_EINVAL;
     }
-    return index == sleep_fail_at ? -GENRT_EIO : 0;
+    return index == sleep_fail_at ? GENRT_EIO : 0;
 }
 
 ssize_t __wrap_write(int fd, const void *buffer, size_t count) {
@@ -185,6 +188,35 @@ ssize_t __wrap_write(int fd, const void *buffer, size_t count) {
     captured_size += count;
     captured[captured_size] = 0;
     return (ssize_t)count;
+}
+
+/* Capture formatted output through the same partial-write test sink. */
+static int capture(int fd, const char *fmt, va_list args) {
+    char text[1024];
+    int n = vsnprintf(text, sizeof(text), fmt, args);
+    if (n < 0 || (size_t)n >= sizeof(text)) return -1;
+    for (int at = 0; at < n;) {
+        ssize_t wrote = __wrap_write(fd, text + at, n - at);
+        if (wrote <= 0) return -1;
+        at += wrote;
+    }
+    return n;
+}
+
+int __wrap_printf(const char *fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    int n = capture(STDOUT_FILENO, fmt, args);
+    va_end(args);
+    return n;
+}
+
+int __wrap_dprintf(int fd, const char *fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    int n = capture(fd, fmt, args);
+    va_end(args);
+    return n;
 }
 
 static int run(const char *period, const char *steps, const char *operations) {

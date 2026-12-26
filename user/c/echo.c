@@ -6,10 +6,9 @@
 int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (i > 1) {
-            write(STDOUT_FILENO, " ", 1);
+            putchar(' ');
         }
         printf("%s", argv[i]);
     }
-    write(STDOUT_FILENO, "\n", 1);
-    return 0;
+    return putchar('\n') == EOF || ferror(stdout);
 }

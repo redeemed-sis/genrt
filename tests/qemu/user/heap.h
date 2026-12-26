@@ -2,12 +2,12 @@
 
 #include <genrt/errno.h>
 #include <stdint.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
 #define HEAP_PAGE 4096u
-#define GTRT_ENOEXEC 8
 extern unsigned char __image_end[];
 
 static int aligned(void *ptr) {
@@ -73,7 +73,7 @@ static void heap_lifecycle(void) {
             || base[0] != 42 || base[extra] != 17) exit(81);
         base[0] = 9;
         if (sbrk(HEAP_PAGE) != base + extra + 1
-            || execve("/.__genrt_test__/invalid-elf", argv, NULL) != -GTRT_ENOEXEC
+            || !(execve("/.__genrt_test__/invalid-elf", argv, NULL) == -1 && errno == ENOEXEC)
             || sbrk(0) != base + extra + HEAP_PAGE + 1 || base[0] != 9) exit(82);
         execve("/init", argv, NULL);
         exit(83);

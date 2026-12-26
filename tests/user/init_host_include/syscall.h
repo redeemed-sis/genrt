@@ -1,6 +1,8 @@
 #pragma once
 
 #include <sys/types.h>
+#include <errno.h>
+extern char **environ;
 
 #define O_RDONLY 0
 #define SYS_MOUNT 23

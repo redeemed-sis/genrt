@@ -1,6 +1,7 @@
 /* Single-file YMODEM-CRC. Protocol bytes never use the text console. */
 #pragma once
 
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -31,7 +32,7 @@ static inline uint16_t ym_crc(const uint8_t *p, size_t n) {
 static inline int ym_write(int fd, const uint8_t *p, size_t n) {
     while (n) {
         ssize_t r = write(fd, p, n);
-        if (r <= 0 || (size_t)r > n) return r < 0 ? (int)r : -GENRT_EIO;
+        if (r <= 0 || (size_t)r > n) return r < 0 ? -errno : -EIO;
         p += r;
         n -= (size_t)r;
     }
@@ -41,7 +42,7 @@ static inline int ym_write(int fd, const uint8_t *p, size_t n) {
 static inline int ym_read(int fd, uint8_t *p, size_t n) {
     while (n) {
         ssize_t r = read(fd, p, n);
-        if (r <= 0 || (size_t)r > n) return r < 0 ? (int)r : -GENRT_EIO;
+        if (r <= 0 || (size_t)r > n) return r < 0 ? -errno : -EIO;
         p += r;
         n -= (size_t)r;
     }
@@ -57,7 +58,7 @@ static inline int ym_control(int fd) {
     if (c == YM_CAN) {
         r = ym_read(fd, &c, 1);
         if (r < 0) return r;
-        if (c == YM_CAN) return -GENRT_EIO;
+        if (c == YM_CAN) return -EIO;
     }
     return c;
 }

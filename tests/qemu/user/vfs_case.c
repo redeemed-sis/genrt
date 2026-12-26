@@ -9,18 +9,7 @@
 #define A "/.__genrt_test__/mount-a"
 #define B "/.__genrt_test__/mount-b"
 #define SELF "/.__genrt_test__/bin/vfs-case"
-#define EIO 5
-#define EBADF 9
-#define ENOENT 2
-#define EFAULT 14
-#define EBUSY 16
-#define ENOTDIR 20
-#define EISDIR 21
-#define EINVAL 22
-#define EMFILE 24
-#define EROFS 30
-#define ERANGE 34
-#define ENAMETOOLONG 36
+#define FAILS(call, code) ((call) == -1 && errno == (code))
 #define BAD ((void *)0x0000006000000000UL)
 
 static int failure(int line) {
@@ -104,42 +93,42 @@ static int entry(int fd, const char *name, long cookie, int type) {
 
 static int paths(void) {
     char cwd[128], tiny[2] = {'x', 'y'};
-    CHECK(rmdir(A) == -EBUSY && rmdir("/") == -EBUSY);
-    CHECK(mkdir(A "/.", 0) == -EINVAL && unlink("..") == -EINVAL);
-    CHECK(unlink("/init") == -EROFS);
+    CHECK(FAILS(rmdir(A), EBUSY) && FAILS(rmdir("/"), EBUSY));
+    CHECK(FAILS(mkdir(A "/.", 0), EINVAL) && FAILS(unlink(".."), EINVAL));
+    CHECK(FAILS(unlink("/init"), EROFS));
     CHECK(chdir(A "/sub") == 0);
     CHECK(getcwd(cwd, sizeof(cwd)) == cwd && strcmp(cwd, A "/sub") == 0);
     CHECK(contents("seed", "seed:a\n") == 0);
-    CHECK(open(A "/covered", O_RDONLY) == -ENOENT);
+    CHECK(FAILS(open(A "/covered", O_RDONLY), ENOENT));
     CHECK(chdir("..//../mount-b/./sub/..") == 0);
     CHECK(getcwd(cwd, sizeof(cwd)) && strcmp(cwd, B) == 0);
     CHECK(contents("dynamic", "dynamic:b\n") == 0);
     CHECK(chdir("../mount-a") == 0);
-    CHECK(open("missing/../dynamic", O_RDONLY) == -ENOENT);
-    CHECK(open("dynamic/..", O_RDONLY) == -ENOTDIR);
-    CHECK(open("dynamic/", O_RDONLY) == -ENOTDIR);
-    CHECK(open("dynamic/.", O_RDONLY) == -ENOTDIR);
-    CHECK(chdir("dynamic") == -ENOTDIR && chdir("missing") == -ENOENT);
+    CHECK(FAILS(open("missing/../dynamic", O_RDONLY), ENOENT));
+    CHECK(FAILS(open("dynamic/..", O_RDONLY), ENOTDIR));
+    CHECK(FAILS(open("dynamic/", O_RDONLY), ENOTDIR));
+    CHECK(FAILS(open("dynamic/.", O_RDONLY), ENOTDIR));
+    CHECK(FAILS(chdir("dynamic"), ENOTDIR) && FAILS(chdir("missing"), ENOENT));
     CHECK(getcwd(cwd, sizeof(cwd)) && strcmp(cwd, A) == 0);
     CHECK(genrt_syscall2(SYS_GETCWD, (long)tiny, sizeof(tiny)) == -ERANGE);
     CHECK(tiny[0] == 'x' && tiny[1] == 'y');
     CHECK(genrt_syscall2(SYS_GETCWD, (long)BAD, sizeof(cwd)) == -EFAULT);
-    CHECK(open("", O_RDONLY) == -ENOENT && open(BAD, O_RDONLY) == -EFAULT);
-    CHECK(open("must-not-create", O_CREAT | O_DIRECTORY) == -EINVAL);
-    CHECK(open("must-not-create", O_RDONLY) == -ENOENT);
+    CHECK(FAILS(open("", O_RDONLY), ENOENT) && FAILS(open(BAD, O_RDONLY), EFAULT));
+    CHECK(FAILS(open("must-not-create", O_CREAT | O_DIRECTORY), EINVAL));
+    CHECK(FAILS(open("must-not-create", O_RDONLY), ENOENT));
     static char longname[4097];
     memset(longname, 'q', 4096); longname[4096] = 0;
-    CHECK(open(longname, O_CREAT | O_WRONLY) == -ENAMETOOLONG);
-    CHECK(open(longname, O_RDONLY) == -ENAMETOOLONG);
+    CHECK(FAILS(open(longname, O_CREAT | O_WRONLY), ENAMETOOLONG));
+    CHECK(FAILS(open(longname, O_RDONLY), ENAMETOOLONG));
     CHECK(chdir("/../../") == 0 && getcwd(cwd, sizeof(cwd)) && strcmp(cwd, "/") == 0);
     int fd = open(A "/sub", O_DIRECTORY);
-    CHECK(fd >= 3 && getdents64(fd, cwd, 1) == -EINVAL);
-    CHECK(read(fd, cwd, sizeof(cwd)) == -EISDIR);
-    CHECK(getdents64(fd, BAD, 128) == -EFAULT);
+    CHECK(fd >= 3 && FAILS(getdents64(fd, cwd, 1), EINVAL));
+    CHECK(FAILS(read(fd, cwd, sizeof(cwd)), EISDIR));
+    CHECK(FAILS(getdents64(fd, BAD, 128), EFAULT));
     CHECK(entry(fd, "seed", 1, DT_REG) == 0);
     CHECK(getdents64(fd, cwd, sizeof(cwd)) == 0 && close(fd) == 0);
     fd = open(A "/dynamic", O_RDONLY);
-    CHECK(fd >= 3 && getdents64(fd, cwd, sizeof(cwd)) == -ENOTDIR && close(fd) == 0);
+    CHECK(fd >= 3 && FAILS(getdents64(fd, cwd, sizeof(cwd)), ENOTDIR) && close(fd) == 0);
     fd = open(A, O_DIRECTORY);
     CHECK(fd >= 3);
     const char *names[] = {"dynamic", "errors", "open-error", "pending", "pending-control", "stats", "sub"};
@@ -166,21 +155,21 @@ static int writable(void) {
     int other = open(A "/write", O_WRONLY | O_APPEND);
     CHECK(fd >= 3 && other >= 3);
     CHECK(write(fd, "ef", 2) == 2 && write(other, "gh", 2) == 2 && write(fd, "ij", 2) == 2);
-    CHECK(read(fd, data, 1) == -EBADF && close(fd) == 0 && close(other) == 0);
+    CHECK(FAILS(read(fd, data, 1), EBADF) && close(fd) == 0 && close(other) == 0);
     CHECK(contents(A "/write", "abcdefghij") == 0);
     fd = open(A "/write", O_RDWR | O_TRUNC);
     CHECK(fd >= 3 && read(fd, data, 1) == 0 && close(fd) == 0);
-    CHECK(open(A "/write", O_RDONLY | O_TRUNC) == -EINVAL);
-    CHECK(open(A "/write", 3) == -EINVAL && open(A "/write", 0x40000000) == -EINVAL);
-    CHECK(open(A "/sub", O_WRONLY) == -EISDIR);
-    CHECK(open(A "/dynamic", O_DIRECTORY) == -ENOTDIR);
+    CHECK(FAILS(open(A "/write", O_RDONLY | O_TRUNC), EINVAL));
+    CHECK(FAILS(open(A "/write", 3), EINVAL) && FAILS(open(A "/write", 0x40000000), EINVAL));
+    CHECK(FAILS(open(A "/sub", O_WRONLY), EISDIR));
+    CHECK(FAILS(open(A "/dynamic", O_DIRECTORY), ENOTDIR));
     const int flags[] = {O_WRONLY, O_RDWR, O_WRONLY | O_APPEND, O_WRONLY | O_TRUNC};
     for (unsigned i = 0; i < sizeof(flags) / sizeof(flags[0]); i++)
-        CHECK(open("/.__genrt_test__/fixtures/known-content", flags[i]) == -EROFS);
-    CHECK(open("/.__genrt_test__/fixtures/new", O_CREAT | O_WRONLY) == -EROFS);
+        CHECK(FAILS(open("/.__genrt_test__/fixtures/known-content", flags[i]), EROFS));
+    CHECK(FAILS(open("/.__genrt_test__/fixtures/new", O_CREAT | O_WRONLY), EROFS));
     fd = open(A "/errors", O_RDWR);
-    CHECK(fd >= 3 && read(fd, data, 1) == -EIO && write(fd, "x", 1) == -EIO && close(fd) == 0);
-    CHECK(open(A "/open-error", O_RDONLY) == -EIO);
+    CHECK(fd >= 3 && FAILS(read(fd, data, 1), EIO) && FAILS(write(fd, "x", 1), EIO) && close(fd) == 0);
+    CHECK(FAILS(open(A "/open-error", O_RDONLY), EIO));
     return 0;
 }
 
@@ -188,9 +177,9 @@ static int large_io(void) {
     static unsigned char source[65573], dest[65575];
     for (size_t i = 0; i < sizeof(source); i++) source[i] = (unsigned char)(i * 37u + 11u);
     int fd = open(A "/large", O_CREAT | O_RDWR | O_TRUNC);
-    CHECK(fd >= 3 && write(fd, BAD, 8) == -EFAULT);
-    CHECK(write(fd, BAD, sizeof(source)) == -EFAULT);
-    CHECK(write(fd, source, (size_t)-1) == -22);
+    CHECK(fd >= 3 && FAILS(write(fd, BAD, 8), EFAULT));
+    CHECK(FAILS(write(fd, BAD, sizeof(source)), EFAULT));
+    CHECK((write(fd, source, (size_t)-1) == -1 && errno == EINVAL));
     size_t total = 0;
     while (total < sizeof(source)) {
         long n = write(fd, source + total, sizeof(source) - total);
@@ -199,20 +188,20 @@ static int large_io(void) {
     }
     CHECK(close(fd) == 0);
     fd = open(A "/large", O_RDONLY);
-    CHECK(fd >= 3 && read(fd, BAD, 8) == -EFAULT);
-    CHECK(read(fd, dest, (size_t)-1) == -22);
+    CHECK(fd >= 3 && FAILS(read(fd, BAD, 8), EFAULT));
+    CHECK((read(fd, dest, (size_t)-1) == -1 && errno == EINVAL));
     static const char readonly[8] = {0};
-    CHECK(read(fd, (void *)readonly, 8) == -EFAULT);
+    CHECK(FAILS(read(fd, (void *)readonly, 8), EFAULT));
     /* The controlled user stack ends eight bytes after this address. */
     volatile unsigned char *edge = (volatile unsigned char *)0x0000007ffffffff8UL;
     unsigned char saved[8];
     for (unsigned i = 0; i < 8; i++) { saved[i] = edge[i]; edge[i] = 0xa5; }
-    long partial = read(fd, (void *)edge, 16);
-    long across_unmapped = read(fd, (void *)0x0000007ffffff000UL, 8192);
+    int partial = FAILS(read(fd, (void *)edge, 16), EFAULT);
+    int across_unmapped = FAILS(read(fd, (void *)0x0000007ffffff000UL, 8192), EFAULT);
     int unchanged = 1;
     for (unsigned i = 0; i < 8; i++) { if (edge[i] != 0xa5) unchanged = 0; edge[i] = saved[i]; }
-    CHECK(partial == -EFAULT && across_unmapped == -EFAULT && unchanged);
-    CHECK(write(fd, "x", 1) == -EBADF);
+    CHECK(partial && across_unmapped && unchanged);
+    CHECK(FAILS(write(fd, "x", 1), EBADF));
     memset(dest, 0xa5, sizeof(dest)); total = 0;
     while (total < sizeof(source)) {
         long n = read(fd, dest + 1 + total, sizeof(source) - total);
@@ -227,7 +216,7 @@ static int large_io(void) {
     memcpy(path, A "/", sizeof(A));
     memset(path + sizeof(A), 'q', 256);
     path[sizeof(A) + 256] = 0;
-    CHECK(open(path, O_CREAT | O_WRONLY) == -ENAMETOOLONG);
+    CHECK(FAILS(open(path, O_CREAT | O_WRONLY), ENAMETOOLONG));
     path[sizeof(A) + 255] = 0;
     CHECK(put(path, "boundary") == 0 && contents(path, "boundary") == 0);
     fd = open(A, O_DIRECTORY); CHECK(fd >= 3);
@@ -288,7 +277,7 @@ static int inheritance(void) {
     int dir = open(".", O_DIRECTORY); CHECK(dir == 4);
     int writable = open(A "/exec-write", O_CREAT | O_RDWR | O_TRUNC);
     CHECK(writable == 5 && write(writable, "ab", 2) == 2);
-    CHECK(execve("missing", NULL, NULL) == -ENOENT);
+    CHECK(FAILS(execve("missing", NULL, NULL), ENOENT));
     CHECK(entry(dir, "seed", 1, DT_REG) == 0);
     char *args[] = {"vfs-case", "exec-probe", NULL};
     execve(A "/deferred-exec", args, NULL);
@@ -317,22 +306,22 @@ static int capacity(void) {
         return failure(__LINE__);
     }
     CHECK(wait_ok(child) == 0);
-    CHECK(open(A "/capacity-no-create", O_CREAT | O_WRONLY) == -EMFILE);
-    CHECK(open(A "/write", O_WRONLY | O_TRUNC) == -EMFILE);
+    CHECK(FAILS(open(A "/capacity-no-create", O_CREAT | O_WRONLY), EMFILE));
+    CHECK(FAILS(open(A "/write", O_WRONLY | O_TRUNC), EMFILE));
     CHECK(close(fds[7]) == 0 && open(A "/dynamic", O_RDONLY) == fds[7]);
     for (int i = 0; i < 29; i++) CHECK(close(fds[i]) == 0);
-    CHECK(open(A "/capacity-no-create", O_RDONLY) == -ENOENT);
+    CHECK(FAILS(open(A "/capacity-no-create", O_RDONLY), ENOENT));
     CHECK(contents(A "/write", "preserved") == 0);
     const int invalid[] = {-1, 3, 32, 0x7fffffff};
     for (unsigned i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
-        CHECK(read(invalid[i], &byte, 0) == -EBADF && write(invalid[i], &byte, 0) == -EBADF);
-        CHECK(read(invalid[i], &byte, 1) == -EBADF && write(invalid[i], &byte, 1) == -EBADF);
-        CHECK(close(invalid[i]) == -EBADF);
+        CHECK(FAILS(read(invalid[i], &byte, 0), EBADF) && FAILS(write(invalid[i], &byte, 0), EBADF));
+        CHECK(FAILS(read(invalid[i], &byte, 1), EBADF) && FAILS(write(invalid[i], &byte, 1), EBADF));
+        CHECK(FAILS(close(invalid[i]), EBADF));
     }
     int fd = open(A "/write", O_RDWR);
     CHECK(fd == 3 && read(fd, BAD, 0) == 0 && write(fd, BAD, 0) == 0 && close(fd) == 0);
     for (int i = 0; i < 3; i++) {
-        CHECK(close(i) == 0 && read(i, &byte, 0) == -EBADF);
+        CHECK(close(i) == 0 && FAILS(read(i, &byte, 0), EBADF));
         fd = open(A "/write", O_RDONLY);
         CHECK(fd == 0 && close(fd) == 0);
     }
@@ -344,7 +333,7 @@ static int cleanup(void) {
     CHECK(stats(&before) == 0);
     CHECK(before.opens == before.closes + before.live);
     for (int i = 0; i < 4; i++) {
-        CHECK(open(A "/open-error", O_RDONLY) == -EIO);
+        CHECK(FAILS(open(A "/open-error", O_RDONLY), EIO));
         pid_t child = fork(); CHECK(child >= 0);
         if (child == 0) {
             CHECK(open(A "/dynamic", O_RDONLY) >= 3 && chdir(A "/sub") == 0);

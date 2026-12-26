@@ -1,6 +1,6 @@
 #pragma once
 
-#include <sched.h>
+#include <genrt/affinity.h>
 
 #define GTRT_ESRCH 3
 #define GTRT_EFAULT 14

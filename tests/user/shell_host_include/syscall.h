@@ -3,6 +3,9 @@
 #include <sys/types.h>
 #include <stdio.h>
 #include <unistd.h>
+#include <errno.h>
+#include <genrt/errno.h>
+extern char **environ;
 
 #define PATH_MAX 4096
 #define O_RDONLY 0
@@ -13,7 +16,7 @@
 #define O_DIRECTORY 0200000
 #define DT_REG 8
 #define DT_DIR 4
-#define WIFEXITED(status) (((status) & 0x7f) == 0)
+
 
 struct genrt_dirent64 {
     unsigned long long d_ino;
@@ -33,11 +36,12 @@ struct genrt_dirent64 {
 #define waitpid shell_test_waitpid
 #define chdir shell_test_chdir
 #define getdents64 shell_test_getdents64
+#define _exit shell_test_exit
 #define exit shell_test_exit
 #define printf shell_test_printf
 #define dprintf shell_test_dprintf
 
-int shell_test_open(const char *path, int flags);
+int shell_test_open(const char *path, int flags, ...);
 ssize_t shell_test_read(int fd, void *buffer, size_t count);
 ssize_t shell_test_write(int fd, const void *buffer, size_t count);
 int shell_test_close(int fd);

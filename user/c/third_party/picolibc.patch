@@ -1,0 +1,207 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -160,1 +160,1 @@
+-set(__SEMIHOST 1)
++set(__SEMIHOST 0)
+--- a/picolibc.h.in
++++ b/picolibc.h.in
+@@ -69,1 +69,2 @@
+-#cmakedefine __SEMIHOST
++#cmakedefine __SEMIHOST
++#define __STDIO_EXIT_FLUSH 1
+--- a/libc/stdlib/exit.c
++++ b/libc/stdlib/exit.c
+@@ -36,1 +36,2 @@
+-#include <stdlib.h>
++#include <stdlib.h>
++#include <stdio.h>
+@@ -51,1 +52,2 @@
+-    _exit(code);
++    fflush(NULL);
++    _exit(code);
+--- a/libc/stdio/local-stdio.h
++++ b/libc/stdio/local-stdio.h
+@@ -267,1 +267,1 @@
+-void _bufio_exit_flush(void) __weak;
++int _bufio_exit_flush(void) __weak;
+--- a/libc/stdio/bufio_exit_flush.c
++++ b/libc/stdio/bufio_exit_flush.c
+@@ -42,21 +42,11 @@
+-void
+-_bufio_exit_flush(void)
+-{
+-    for (;;) {
+-        __LIBC_LOCK();
+-        FILE                *f = __stdio_file_list;
+-        struct __file_bufio *bf = (struct __file_bufio *)f;
+-        if (bf)
+-            __stdio_file_list = bf->next;
+-        __LIBC_UNLOCK();
+-        if (!f)
+-            break;
+-        fflush(f);
+-    }
+-}
+-
+-__attribute__((constructor)) static void
+-_bufio_exit_register(void)
+-{
+-    atexit(_bufio_exit_flush);
+-}
++int
++_bufio_exit_flush(void)
++{
++    /* Single-threaded POSIX streams. fflush(NULL) must not unregister them. */
++    int result = 0;
++    for (FILE *f = __stdio_file_list; f; f = ((struct __file_bufio *)f)->next) {
++        if (((struct __file_bufio *)f)->dir == __SWR && fflush(f) < 0)
++            result = EOF;
++    }
++    return result;
++}
+--- a/libc/stdio/fflush.c
++++ b/libc/stdio/fflush.c
+@@ -54,7 +54,6 @@
+-        if (_bufio_exit_flush)
+-            _bufio_exit_flush();
+-        if (&stdout)
+-            fflush_unlocked(stdout);
+-        if (&stderr)
+-            fflush_unlocked(stderr);
+-        return 0;
++        int result = _bufio_exit_flush ? _bufio_exit_flush() : 0;
++        if (&stdout && fflush_unlocked(stdout) < 0)
++            result = EOF;
++        if (&stderr && fflush_unlocked(stderr) < 0)
++            result = EOF;
++        return result;
+--- a/libc/stdio/bufio_close.c
++++ b/libc/stdio/bufio_close.c
+@@ -58,1 +58,2 @@
+-        ret = bufio_close(bf);
++        if (bufio_close(bf) < 0 || ret < 0)
++            ret = EOF;
+--- a/libc/stdio/getdelim.c
++++ b/libc/stdio/getdelim.c
+@@ -71,4 +71,6 @@
+-                count = -1;
+-                goto bail;
+-            }
+-        }
++                count = -1;
++                goto bail;
++            }
++            *lineptr = line;
++            *nptr = n;
++        }
+--- a/libc/stdio/sflags.c
++++ b/libc/stdio/sflags.c
+@@ -56,1 +56,6 @@
+-        case '+':
++        case 'x':
++            o |= O_EXCL;
++            break;
++        case 'b':
++            break;
++        case '+':
+@@ -60,2 +65,3 @@
+-        default:
+-            break;
++        default:
++            errno = EINVAL;
++            return 0;
+--- a/libc/include/sys/_wait.h
++++ b/libc/include/sys/_wait.h
+@@ -54,1 +54,2 @@
+-#define WIFSTOPPED(w)      (((w) & 0xff) == 0x7f)
++/* genrt reaps faulted children with a terminal status of 0x7f. */
++#define WIFSTOPPED(w)      (((w) & 0xff) == 0x7f && (w) != 0x7f)
+--- a/libc/include/stdio-bufio.h
++++ b/libc/include/stdio-bufio.h
+@@ -47,1 +47,2 @@
+-#define __BPIPE 0x0010 /* FILE is opened with popen */
++#define __BPIPE 0x0010 /* FILE is opened with popen */
++#define __BAPPEND 0x0020 /* seek before writing through an existing fd */
+--- a/libc/stdio/fdopen.c
++++ b/libc/stdio/fdopen.c
+@@ -51,1 +51,6 @@
+-    buf_size = bufio_get_buf_size(fd);
++    /* genrt checks descriptor access even on zero-byte transfers. */
++    char probe;
++    if (((stdio_flags & __SRD) && read(fd, &probe, 0) < 0)
++        || ((stdio_flags & __SWR) && write(fd, &probe, 0) < 0))
++        return NULL;
++    buf_size = bufio_get_buf_size(fd);
+@@ -63,2 +68,11 @@
+-    if (open_flags & O_APPEND)
+-        (void)fseeko(&(bf->xfile.cfile.file), 0, SEEK_END);
++    int saved = errno;
++    off_t pos = lseek(fd, 0, (open_flags & O_APPEND) ? SEEK_END : SEEK_CUR);
++    if (pos >= 0) {
++        bf->pos = pos;
++        if (open_flags & O_APPEND)
++            bf->bflags |= __BAPPEND;
++    } else if (errno != ESPIPE) {
++        free(bf);
++        return NULL;
++    }
++    errno = saved;
+--- a/libc/stdio/bufio.c
++++ b/libc/stdio/bufio.c
+@@ -60,1 +60,9 @@
+-        buf = bf->buf;
++        if (bf->len && (bf->bflags & __BAPPEND)) {
++            off_t end = bufio_lseek(bf, 0, SEEK_END);
++            if (end < 0) {
++                f->flags |= __SERR;
++                return _FDEV_ERR;
++            }
++            bf->pos = end;
++        }
++        buf = bf->buf;
+@@ -64,3 +72,5 @@
+-                bf->len = 0;
+-                return _FDEV_ERR;
+-                break;
++                bf->len = 0;
++                f->flags |= __SERR;
++                if (this == 0)
++                    errno = EIO;
++                return _FDEV_ERR;
+@@ -227,26 +238,10 @@
+-    /* compute offset of the first char in the buffer */
+-    __off_t buf_pos = bf->pos - bf->len;
+-
+-    switch (whence) {
+-    case SEEK_CUR:
+-        /* Map CUR -> SET, accounting for position within buffer */
+-        whence = SEEK_SET;
+-        offset += buf_pos + bf->off;
+-        __fallthrough;
+-    case SEEK_SET:
+-        /* Optimize for seeks within buffer or just past buffer */
+-        if (buf_pos <= offset && offset <= buf_pos + bf->len) {
+-            bf->off = offset - buf_pos;
+-            ret = offset;
+-            break;
+-        }
+-        __fallthrough;
+-    default:
+-        ret = bufio_lseek(bf, offset, whence);
+-        if (ret >= 0)
+-            bf->pos = ret;
+-        /* Flush any buffered data after a real seek */
+-        bf->len = 0;
+-        bf->off = 0;
+-        break;
+-    }
++    /* The OFD can be shared or nonseekable. Ask it, not a stale cache. */
++    if (whence == SEEK_CUR && __builtin_sub_overflow(offset, (off_t)(bf->len - bf->off), &offset)) {
++        errno = EOVERFLOW;
++        goto exit;
++    }
++    ret = bufio_lseek(bf, offset, whence);
++    if (ret >= 0) {
++        bf->pos = ret;
++        bf->len = bf->off = 0;
++    }

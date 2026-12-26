@@ -1,3 +1,4 @@
+#include <stdarg.h>
 #define main init_program_main
 #include "../../user/c/init.c"
 #undef main
@@ -14,11 +15,15 @@ static char warning_text[2][256];
 
 int init_test_open(const char *path, int flags) {
     (void)flags;
-    return strcmp(path, "/etc/fstab") == 0 ? opened : -2;
+    if (strcmp(path, "/etc/fstab") != 0 || opened < 0) {
+        errno = opened < 0 ? -opened : ENOENT;
+        return -1;
+    }
+    return opened;
 }
 ssize_t init_test_read(int fd, void *output, size_t length) {
     (void)fd;
-    if (read_error) return -GENRT_EIO;
+    if (read_error) { errno = EIO; return -1; }
     if (length > input_len - position) length = input_len - position;
     if (length > 7) length = 7;
     memcpy(output, input + position, length);
@@ -30,7 +35,8 @@ int init_test_execve(const char *path, char *const argv[], char *const envp[]) {
     (void)envp;
     if (strcmp(path, "/bin/shell") || strcmp(argv[0], "shell") || argv[1]) return -22;
     executed++;
-    return -GENRT_ENOENT;
+    errno = ENOENT;
+    return -1;
 }
 int init_test_dprintf(int fd, const char *format, ...) {
     stderr_only &= fd == 2;

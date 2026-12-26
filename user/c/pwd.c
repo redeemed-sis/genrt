@@ -8,8 +8,8 @@ int main(int argc, char **argv) {
     (void)argc;
     (void)argv;
 
-    char *path = malloc(PATH_MAX + 1);
-    if (!path || !getcwd(path, PATH_MAX + 1)) {
+    char *path = malloc(GENRT_PATH_MAX + 1);
+    if (!path || !getcwd(path, GENRT_PATH_MAX + 1)) {
         free(path);
         write(STDERR_FILENO, "pwd: failed\n", 12);
         return 1;

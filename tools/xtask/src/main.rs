@@ -4,6 +4,7 @@ mod disk;
 mod dist;
 mod hardware;
 mod initramfs;
+mod picolibc;
 mod product;
 mod product_contract;
 mod qemu;

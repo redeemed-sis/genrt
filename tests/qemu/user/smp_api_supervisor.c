@@ -252,7 +252,7 @@ static void secondary_monotonic_sleep(void) {
         if (!gtrt_affinity_is_only(0, 2)
             || clock_gettime(CLOCK_MONOTONIC, &deadline) != 0
             || timespec_before(&deadline, &parent_before)
-            || genrt_syscall2(SYS_CLOCK_GETTIME, CLOCK_MONOTONIC, (long)&raw) != 0
+            || genrt_syscall2(SYS_CLOCK_GETTIME, GENRT_CLOCK_MONOTONIC, (long)&raw) != 0
             || clock_gettime(CLOCK_MONOTONIC, &actual) != 0
             || timespec_before(&raw, &deadline) || timespec_before(&actual, &raw)) {
             exit(80);
@@ -310,6 +310,7 @@ static void secondary_rtbench(void) {
 
 static int check_exec_args(char **argv) {
     char **envp = argv + 4;
+    if (environ != envp || !getenv("KEY") || strcmp(getenv("KEY"), "value")) return 91;
     if (strcmp(argv[0], "/init") || !envp[0] || strcmp(envp[0], "KEY=value") || envp[1]
         || strlen(argv[2]) != EXEC_VALUE_BYTES - 1) return 90;
 
@@ -341,7 +342,7 @@ static void exec_arguments(void) {
         value[EXEC_VALUE_BYTES] = 0;
         char *argv[] = {"/init", "--args", value, NULL};
         char *envp[] = {"KEY=value", NULL};
-        if (execve("/init", argv, envp) != -GENRT_E2BIG) exit(95);
+        if (!(execve("/init", argv, envp) == -1 && errno == E2BIG)) exit(95);
         value[EXEC_VALUE_BYTES - 1] = 0;
         execve("/init", argv, envp);
         exit(96);

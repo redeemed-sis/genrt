@@ -1,4 +1,4 @@
-#include <genrt/errno.h>
+#include <errno.h>
 #include <stdint.h>
 #include <time.h>
 
@@ -18,7 +18,7 @@ int main(void) {
             struct timespec value = {.tv_sec = -1, .tv_nsec = -1};
             int result = clock_gettime(CLOCK_MONOTONIC, &value);
             if (counter / frequency > INT64_MAX) {
-                if (result != -GENRT_EOVERFLOW || value.tv_sec != -1) return 1;
+                if (result != -1 || errno != EOVERFLOW || value.tv_sec != -1) return 1;
             } else if (result != 0
                        || (uint64_t)value.tv_sec != counter / frequency
                        || (uint64_t)value.tv_nsec
@@ -34,15 +34,16 @@ int main(void) {
                    != (1000000000 + frequency - 1) / frequency
             || clock_getres(CLOCK_MONOTONIC, 0) != 0) return 3;
     }
+    int (*observe)(clockid_t, struct timespec *) = clock_gettime;
     struct timespec value = {.tv_sec = 42, .tv_nsec = 42};
-    if (clock_gettime(77, &value) != -GENRT_EINVAL
-        || clock_getres(77, &value) != -GENRT_EINVAL
-        || clock_gettime(CLOCK_MONOTONIC, 0) != -GENRT_EFAULT) return 4;
+    if (clock_gettime(77, &value) != -1 || errno != EINVAL
+        || clock_getres(77, &value) != -1 || errno != EINVAL
+        || observe(CLOCK_MONOTONIC, 0) != -1 || errno != EFAULT) return 4;
     frequency = 0;
-    if (clock_gettime(CLOCK_MONOTONIC, &value) != -GENRT_EINVAL
-        || clock_getres(CLOCK_MONOTONIC, 0) != -GENRT_EINVAL
+    if (clock_gettime(CLOCK_MONOTONIC, &value) != -1 || errno != EINVAL
+        || clock_getres(CLOCK_MONOTONIC, 0) != -1 || errno != EINVAL
         || value.tv_sec != 42 || value.tv_nsec != 42) return 5;
     frequency = UINT64_MAX;
-    if (clock_gettime(CLOCK_MONOTONIC, &value) != -GENRT_EINVAL) return 6;
+    if (clock_gettime(CLOCK_MONOTONIC, &value) != -1 || errno != EINVAL) return 6;
     return 0;
 }

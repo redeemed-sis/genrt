@@ -1,4 +1,4 @@
-#include <sched.h>
+#include <genrt/affinity.h>
 #include <genrt/parse.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -53,9 +53,9 @@ int main(int argc, char **argv) {
         return TASKSET_FAILURE;
     }
     if (child == 0) {
-        execve(path, &argv[2], NULL);
+        execve(path, &argv[2], environ);
         dprintf(STDERR_FILENO, "%s", "taskset: exec failed\n");
-        exit(127);
+        _exit(127);
     }
 
     int status = 0;

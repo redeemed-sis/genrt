@@ -1,5 +1,6 @@
 #pragma once
 
+#include <errno.h>
 #include <stdio.h>
 #include <unistd.h>
 
@@ -12,19 +13,19 @@ static int path_command(const char *name, int argc, char **argv,
     int rc = operation(argv[1]);
     if (!rc) return 0;
     const char *why;
-    switch (-rc) {
-    case GENRT_ENOENT: why = "not found"; break;
-    case GENRT_EEXIST: why = "already exists"; break;
-    case GENRT_ENOTDIR: why = "not a directory"; break;
-    case GENRT_EISDIR: why = "is a directory"; break;
-    case GENRT_ENOTEMPTY: why = "directory not empty"; break;
-    case GENRT_EBUSY: why = "in use"; break;
-    case GENRT_EROFS: why = "read-only filesystem"; break;
-    case GENRT_EINVAL: why = "invalid path"; break;
-    case GENRT_ENOSPC: why = "no space left"; break;
-    case GENRT_EIO: why = "I/O error"; break;
+    switch (errno) {
+    case ENOENT: why = "not found"; break;
+    case EEXIST: why = "already exists"; break;
+    case ENOTDIR: why = "not a directory"; break;
+    case EISDIR: why = "is a directory"; break;
+    case ENOTEMPTY: why = "directory not empty"; break;
+    case EBUSY: why = "in use"; break;
+    case EROFS: why = "read-only filesystem"; break;
+    case EINVAL: why = "invalid path"; break;
+    case ENOSPC: why = "no space left"; break;
+    case EIO: why = "I/O error"; break;
     default: why = "operation failed"; break;
     }
-    dprintf(STDERR_FILENO, "%s: %s: %s (%d)\n", name, argv[1], why, rc);
+    dprintf(STDERR_FILENO, "%s: %s: %s (%d)\n", name, argv[1], why, -errno);
     return 1;
 }

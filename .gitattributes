@@ -1,0 +1,2 @@
+# Keep upstream COPYING.picolibc byte-for-byte, including trailing spaces.
+user/initramfs/etc/PICOLIBC-LICENSE -text whitespace=-blank-at-eol

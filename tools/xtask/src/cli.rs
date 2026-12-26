@@ -104,6 +104,8 @@ pub(crate) enum Commands {
     },
     /// Build the standalone test-only FAT benchmark for transfer to a board.
     BuildFatBench,
+    /// Build the manual Raspberry Pi UART load fixture outside the product image.
+    BuildUartTransferLoad,
     BuildUserHello,
     BuildUserFault,
     BuildUserReadFile,

@@ -46,7 +46,7 @@ static void reset(void) {
     terminal_query = 0;
 }
 
-int shell_test_open(const char *path, int flags) {
+int shell_test_open(const char *path, int flags, ...) {
     opens++;
     opened_flags = flags;
     snprintf(opened_path, sizeof(opened_path), "%s", path);
@@ -74,6 +74,7 @@ int shell_test_open(const char *path, int flags) {
         fd_violation = 1;
         return -2;
     }
+    if (open_result < 0) { errno = -open_result; return -1; }
     return open_result;
 }
 ssize_t shell_test_read(int fd, void *buffer, size_t count) {
@@ -108,6 +109,7 @@ int shell_test_close(int fd) {
 }
 int shell_test_dup2(int fd, int target) {
     duplicates++; source_fd = fd; target_fd = target;
+    if (dup_result < 0) { errno = -dup_result; return -1; }
     return dup_result;
 }
 pid_t shell_test_fork(void) { forks++; return fork_result; }
@@ -116,7 +118,7 @@ int shell_test_execve(const char *path, char *const argv[], char *const envp[]) 
     executions++;
     snprintf(executed_path, sizeof(executed_path), "%s", path);
     if (argv[1]) snprintf(argument, sizeof(argument), "%s", argv[1]);
-    if (exec_result < 0) return exec_result;
+    if (exec_result < 0) { errno = -exec_result; return -1; }
     // A successful exec replaces this child; longjmp prevents returning into it.
     longjmp(child_exit, 1);
 }

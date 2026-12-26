@@ -70,9 +70,9 @@ static void fp_lifecycle(char *image) {
             const struct timespec delay = {.tv_nsec = 2000000};
             char *argv[] = {image, "--fp-exec", NULL};
             if (!gtrt_affinity_is_only(0, cpu) || !fp_calculations()) exit(92);
-            if (fp_probe(CLOCK_MONOTONIC, (long)&time, 0, 0, SYS_CLOCK_GETTIME,
+            if (fp_probe(GENRT_CLOCK_MONOTONIC, (long)&time, 0, 0, SYS_CLOCK_GETTIME,
                          &expected, &observed) != 0 || !fp_preserved()) exit(93);
-            if (fp_probe(CLOCK_MONOTONIC, 0, (long)&delay, 0, SYS_CLOCK_NANOSLEEP,
+            if (fp_probe(GENRT_CLOCK_MONOTONIC, 0, (long)&delay, 0, SYS_CLOCK_NANOSLEEP,
                          &expected, &observed) != 0 || !fp_preserved()) exit(94);
             if (fp_probe((long)"/missing", (long)argv, 0, 0, SYS_EXECVE,
                          &expected, &observed) >= 0 || !fp_preserved()) exit(95);

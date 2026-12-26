@@ -1,3 +1,5 @@
+#include <stdint.h>
+#include <syscall.h>
 /* Run from a writable FAT directory. Never replace an existing file. */
 #include <stdio.h>
 #include <string.h>
@@ -105,7 +107,7 @@ int main(int argc, char **argv) {
     if (dir < 0) return 1;
     int result = 0;
     for (size_t i = 0; i < SIZES; i++) {
-        int fd = open(argv[1], O_RDWR | O_CREAT | O_EXCL);
+        int fd = open(argv[1], O_RDWR | O_CREAT | O_EXCL, 0600);
         if (fd < 0) {
             printf("exclusive open failed: %d\n", fd);
             result = 1;

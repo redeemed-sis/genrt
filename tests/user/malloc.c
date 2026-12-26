@@ -1,3 +1,5 @@
+#include <stddef.h>
+#include <errno.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -62,6 +64,19 @@ int main(void) {
     reject_pool = 0;
     CHECK(!genrt_heap_init() && committed == INITIAL && pool_count == 1 && intact());
 
+    void *page = aligned_alloc(4096, 4096);
+    CHECK(page && (uintptr_t)page % 4096 == 0);
+    memset(page, 17, 4096);
+    page = realloc(page, 5000);
+    CHECK(page && ((unsigned char *)page)[4095] == 17);
+    free(page);
+    errno = EIO;
+    page = NULL;
+    CHECK(posix_memalign(&page, 3, 10) == EINVAL && !page);
+    CHECK(posix_memalign(&page, 64, SIZE_MAX) == ENOMEM && !page && errno == EIO);
+    CHECK(!posix_memalign(&page, 64, 97) && page && (uintptr_t)page % 64 == 0);
+    free(page);
+    CHECK(!malloc(SIZE_MAX) && errno == ENOMEM && intact());
     free(NULL);
     CHECK(!malloc(0) && !calloc(0, 1) && !calloc(1, 0) && !realloc(NULL, 0));
     CHECK(!calloc(SIZE_MAX / 2 + 2, 2) && !malloc(SIZE_MAX));

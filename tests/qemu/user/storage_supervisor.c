@@ -1,5 +1,6 @@
 #include "protocol.h"
 #include <limits.h>
+#include <genrt/errno.h>
 #include <string.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
@@ -7,7 +8,6 @@
 #define PRODUCER "storage-supervisor"
 #define SUITE "storage-contract"
 #define PERSIST_BYTES (2u * 65536u + 37u)
-#define ENOEXEC 8
 
 
 static void check(int ok, const char *subject) {
@@ -39,7 +39,7 @@ static void boot_mount_policy(int writing) {
     char cwd[64], directory[256] __attribute__((aligned(8)));
     int covered = open("/mnt/disk", O_RDONLY | O_DIRECTORY);
     check(covered >= 3 && chdir("/mnt/disk") == 0, subject);
-    check(open("/mnt/disk/SUB/seed.txt", O_RDONLY) == -GENRT_ENOENT, subject);
+    check((open("/mnt/disk/SUB/seed.txt", O_RDONLY) == -1 && errno == ENOENT), subject);
     pid_t initializer = fork();
     check(initializer >= 0, subject);
     if (initializer == 0) {
@@ -56,13 +56,13 @@ static void boot_mount_policy(int writing) {
     /* The covered directory and cwd remain valid rather than being rewritten. */
     check(getdents64(covered, directory, sizeof(directory)) == 0
           && close(covered) == 0, subject);
-    check(open("SUB/seed.txt", O_RDONLY) == -GENRT_ENOENT
+    check((open("SUB/seed.txt", O_RDONLY) == -1 && errno == ENOENT)
           && getcwd(cwd, sizeof(cwd)) != NULL && strcmp(cwd, "/mnt/disk") == 0
           && chdir("/") == 0, subject);
     const char *extra = "/mnt/disk/EXTRA/seed.txt";
     if (writing) {
-        check(open("/mnt/disk/fstab", O_RDONLY) == -2, subject);
-        check(open(extra, O_RDONLY) == -2, subject);
+        check((open("/mnt/disk/fstab", O_RDONLY) == -1 && errno == ENOENT), subject);
+        check((open(extra, O_RDONLY) == -1 && errno == ENOENT), subject);
     } else {
         char bytes[32], cwd[64];
         int fd = open("/etc/fstab", O_RDONLY);
@@ -71,12 +71,12 @@ static void boot_mount_policy(int writing) {
         check(fd >= 3 && read(fd, bytes, sizeof(bytes)) == 16
               && memcmp(bytes, "second FAT seed\n", 16) == 0, subject);
         check(fsync(fd) == 0 && close(fd) == 0, subject);
-        check(open(extra, O_WRONLY) == -30
-              && open("/mnt/disk/EXTRA/new.txt", O_CREAT | O_WRONLY) == -30, subject);
+        check((open(extra, O_WRONLY) == -1 && errno == EROFS)
+              && (open("/mnt/disk/EXTRA/new.txt", O_CREAT | O_WRONLY) == -1 && errno == EROFS), subject);
         fd = open("/mnt/disk/extra/seed.txt", O_RDONLY);
         check(fd >= 3 && read(fd, bytes, sizeof(bytes)) == 16
               && memcmp(bytes, "second FAT seed\n", 16) == 0 && close(fd) == 0, subject);
-        check(open("/mnt/disk/extra/new.txt", O_CREAT | O_WRONLY) == -30, subject);
+        check((open("/mnt/disk/extra/new.txt", O_CREAT | O_WRONLY) == -1 && errno == EROFS), subject);
         check(chdir("/mnt/disk/EXTRA") == 0 && chdir("..") == 0
               && getcwd(cwd, sizeof(cwd)) != NULL && strcmp(cwd, "/mnt/disk") == 0
               && chdir("/") == 0, subject);
@@ -145,7 +145,7 @@ static void runtime_mounts(int writing) {
         check(successes == 1, subject);
     }
     check(mount(source, target, "vfat", MS_RDONLY, NULL) == -GENRT_EBUSY
-          && open("/mnt/disk/EXTRA/new.txt", O_CREAT | O_WRONLY) == -GENRT_EROFS, subject);
+          && (open("/mnt/disk/EXTRA/new.txt", O_CREAT | O_WRONLY) == -1 && errno == EROFS), subject);
     gtrt_pass(PRODUCER, subject);
 }
 
@@ -159,7 +159,7 @@ static void mount_paths(void) {
     fd = open("/mnt/disk/DEEP/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/leaf.txt", O_RDONLY);
     check(fd >= 3 && read(fd, bytes, sizeof(bytes)) == 14 && close(fd) == 0, subject);
     check(chdir("../..") == 0 && getcwd(cwd, sizeof(cwd)) != NULL && strcmp(cwd, "/mnt") == 0, subject);
-    check(chdir("/") == 0 && open("/mnt/disk/missing/../SUB", O_RDONLY) == -2, subject);
+    check(chdir("/") == 0 && (open("/mnt/disk/missing/../SUB", O_RDONLY) == -1 && errno == ENOENT), subject);
     fd = open("/mnt/disk", O_RDONLY | O_DIRECTORY);
     check(fd >= 3, subject);
     int found = 0;
@@ -175,6 +175,7 @@ static void mount_paths(void) {
 }
 
 static void exclusive_creation(int writing);
+static void stdio_lifecycle(const char *subject);
 
 static void writable_io(int writing) {
     const char *subject = "writable-io";
@@ -191,8 +192,9 @@ static void writable_io(int writing) {
     fd = open(path, O_RDONLY);
     char bytes[3];
     check(fd >= 3 && read(fd, bytes, sizeof(bytes)) == 2 && memcmp(bytes, "AB", 2) == 0, subject);
-    check(close(fd) == 0 && fsync(fd) == -9 && fsync(0) == -GENRT_EINVAL && fsync(999) == -9, subject);
+    check(close(fd) == 0 && (fsync(fd) == -1 && errno == EBADF) && (fsync(0) == -1 && errno == EINVAL) && (fsync(999) == -1 && errno == EBADF), subject);
     exclusive_creation(writing);
+    stdio_lifecycle(subject);
     gtrt_pass(PRODUCER, subject);
 }
 
@@ -206,16 +208,16 @@ static void shared_offsets(void) {
     int independent = open(path, O_RDONLY), alias = dup(fd);
     check(fd >= 3 && independent >= 3 && alias >= 3, subject);
     check(lseek(fd, 0, SEEK_END) == 10 && lseek(alias, -8, SEEK_CUR) == 2, subject);
-    check(lseek(fd, LONG_MIN, SEEK_CUR) == -GENRT_EINVAL
-          && lseek(fd, LONG_MAX, SEEK_CUR) == -GENRT_EOVERFLOW
-          && lseek(fd, LONG_MAX, SEEK_END) == -GENRT_EOVERFLOW
-          && lseek(fd, 0, 256) == -GENRT_EINVAL
-          && lseek(fd, 0, -1) == -GENRT_EINVAL
+    check((lseek(fd, LONG_MIN, SEEK_CUR) == -1 && errno == EINVAL)
+          && (lseek(fd, LONG_MAX, SEEK_CUR) == -1 && errno == EOVERFLOW)
+          && (lseek(fd, LONG_MAX, SEEK_END) == -1 && errno == EOVERFLOW)
+          && (lseek(fd, 0, 256) == -1 && errno == EINVAL)
+          && (lseek(fd, 0, -1) == -1 && errno == EINVAL)
           && lseek(fd, 0, SEEK_CUR) == 2, subject);
-    check(lseek(-1, 0, SEEK_SET) == -GENRT_EBADF && lseek(0, 0, SEEK_SET) == -GENRT_ESPIPE
-          && lseek(1, 0, SEEK_END) == -GENRT_ESPIPE, subject);
+    check((lseek(-1, 0, SEEK_SET) == -1 && errno == EBADF) && (lseek(0, 0, SEEK_SET) == -1 && errno == ESPIPE)
+          && (lseek(1, 0, SEEK_END) == -1 && errno == ESPIPE), subject);
     int dir = open("/mnt/disk", O_RDONLY | O_DIRECTORY);
-    check(dir >= 3 && lseek(dir, 0, SEEK_SET) == -GENRT_EISDIR && close(dir) == 0, subject);
+    check(dir >= 3 && (lseek(dir, 0, SEEK_SET) == -1 && errno == EISDIR) && close(dir) == 0, subject);
     check(sched_setforkaffinity(1) == 0, subject);
     pid_t child = fork();
     check(child >= 0, subject);
@@ -242,12 +244,12 @@ static void exclusive_creation(int writing) {
     const int flags = O_CREAT | O_EXCL | O_WRONLY | O_TRUNC;
     const char *path = "/mnt/disk/Exclusive race.bin";
     const char *alias = "/mnt/disk/exclusive RACE.BIN";
-    check(open("/.__genrt_test__/no-exclusive", flags) == -GENRT_EROFS
-          && open("/.__genrt_test__/init-input", flags) == -GENRT_EEXIST, subject);
-    check(open(path, O_EXCL) == -GENRT_EINVAL
-          && open("/mnt/disk/SUB", flags) == -GENRT_EEXIST
-          && open("/mnt/disk/no-parent/missing", flags) == -GENRT_ENOENT
-          && open("/mnt/disk/missing/", flags) == -GENRT_ENOENT, subject);
+    check((open("/.__genrt_test__/no-exclusive", flags) == -1 && errno == EROFS)
+          && (open("/.__genrt_test__/init-input", flags) == -1 && errno == EEXIST), subject);
+    check((open(path, O_EXCL) == -1 && errno == EINVAL)
+          && (open("/mnt/disk/SUB", flags) == -1 && errno == EEXIST)
+          && (open("/mnt/disk/no-parent/missing", flags) == -1 && errno == ENOENT)
+          && (open("/mnt/disk/missing/", flags) == -1 && errno == ENOENT), subject);
     if (writing) {
         pid_t children[2];
         for (int i = 0; i < 2; i++) {
@@ -256,7 +258,7 @@ static void exclusive_creation(int writing) {
             check(children[i] >= 0, subject);
             if (children[i] == 0) {
                 int fd = open(i == 0 ? path : alias, flags);
-                if (fd == -GENRT_EEXIST) _exit(1);
+                if (fd == -1 && errno == EEXIST) _exit(1);
                 _exit(fd >= 3 && write(fd, "winner", 6) == 6
                       && fsync(fd) == 0 && close(fd) == 0 ? 0 : 2);
             }
@@ -270,10 +272,10 @@ static void exclusive_creation(int writing) {
         }
         check(winners == 1, subject);
     } else {
-        check(open("/mnt/disk/EXTRA/no-exclusive", flags) == -GENRT_EROFS
-              && open("/mnt/disk/EXTRA/seed.txt", flags) == -GENRT_EEXIST, subject);
+        check((open("/mnt/disk/EXTRA/no-exclusive", flags) == -1 && errno == EROFS)
+              && (open("/mnt/disk/EXTRA/seed.txt", flags) == -1 && errno == EEXIST), subject);
     }
-    check(open(path, flags) == -GENRT_EEXIST && open(alias, flags) == -GENRT_EEXIST, subject);
+    check((open(path, flags) == -1 && errno == EEXIST) && (open(alias, flags) == -1 && errno == EEXIST), subject);
     int fd = open(path, O_RDONLY);
     char bytes[8];
     check(fd >= 3 && lseek(fd, 0, SEEK_END) == 6 && lseek(fd, 0, SEEK_SET) == 0
@@ -289,6 +291,66 @@ static void text_file(const char *path, const char *expected, const char *subjec
           && read(fd, bytes, sizeof(bytes)) == (ssize_t)length
           && memcmp(bytes, expected, length) == 0 && fsync(fd) == 0
           && close(fd) == 0, subject);
+}
+
+static int constructed;
+static FILE *pending;
+
+__attribute__((constructor)) static void runtime_ready(void) {
+    constructed = environ != NULL && sbrk(0) != (void *)-1;
+}
+
+static void on_exit_handler(void) {
+    fputs("exit ", pending);
+}
+
+__attribute__((destructor)) static void finish_stream(void) {
+    if (pending) fputs("fini\n", pending);
+}
+
+static void stdio_lifecycle(const char *subject) {
+    const char *path = "/mnt/disk/runtime.txt";
+    check(constructed && !pending, subject);
+    check(!fdopen(-1, "r") && errno == EBADF, subject);
+    for (int normal = 0; normal <= 1; ++normal) {
+        pid_t child = fork();
+        check(child >= 0, subject);
+        if (!child) {
+            pending = fopen(path, "wb");
+            if (!pending || atexit(on_exit_handler) != 0
+                || fwrite("first\n", 1, 6, pending) != 6 || fflush(NULL)
+                || fprintf(pending, "%.1f ", 2.5) != 4) _exit(80);
+            if (!normal) _exit(0);
+            exit(0);
+        }
+        int status;
+        check(waitpid(child, &status, 0) == child && status == 0 && !pending, subject);
+        text_file(path, normal ? "first\n2.5 exit fini\n" : "first\n", subject);
+    }
+    check(!fopen(path, "wx") && errno == EEXIST, subject);
+    int fd = open(path, O_RDONLY);
+    check(fd >= 3 && lseek(fd, 6, SEEK_SET) == 6, subject);
+    FILE *stream = fdopen(fd, "rb");
+    char bytes[16];
+    char *line = NULL;
+    size_t capacity = 0;
+    check(stream && ftell(stream) == 6 && getline(&line, &capacity, stream) == 14
+          && !strcmp(line, "2.5 exit fini\n") && !fgets(bytes, sizeof(bytes), stream)
+          && feof(stream) && !ferror(stream), subject);
+    free(line);
+    check(!fseek(stream, 0, SEEK_SET) && !feof(stream)
+          && fread(bytes, 2, 3, stream) == 3 && !memcmp(bytes, "first\n", 6)
+          && !fclose(stream), subject);
+    fd = open(path, O_WRONLY);
+    check(fd >= 3 && !fdopen(fd, "r") && errno == EBADF, subject);
+    stream = fdopen(fd, "a");
+    check(stream && !fseek(stream, 0, SEEK_SET) && fputs("+", stream) >= 0
+          && !fclose(stream), subject);
+    text_file(path, "first\n2.5 exit fini\n+", subject);
+    stream = fopen(path, "a");
+    check(stream && fputc('x', stream) == 'x' && !close(fileno(stream))
+          && fflush(stream) == EOF && ferror(stream) && fclose(stream) == EOF, subject);
+    check(!unlink(path), subject);
 }
 
 static void shell_redirection(int writing) {
@@ -318,7 +380,7 @@ static void shell_redirection(int writing) {
     for (unsigned i = 0; i < 4; i++) {
         const char *invalid[] = {"/mnt/disk/UNUSED.TXT", "/mnt/disk/OTHER.TXT",
                                 "/mnt/disk/BUILTIN.TXT", "/mnt/disk/EXIT.TXT"};
-        check(open(invalid[i], O_RDONLY) == -GENRT_ENOENT, subject);
+        check((open(invalid[i], O_RDONLY) == -1 && errno == ENOENT), subject);
     }
     /* Production rtbench uses printf rather than echo/cat's direct write. */
     char bytes[512];
@@ -406,7 +468,7 @@ static void file_exec(int writing) {
     }
     char *args[] = {"sleep-copy", "0", NULL};
     /* A failed ELF stage must return into the existing process unchanged. */
-    check(execve(bad, args, NULL) == -ENOEXEC, subject);
+    check(execve(bad, args, NULL) == -1 && errno == ENOEXEC, subject);
     text_file("/mnt/disk/SUB/seed.txt", "host FAT seed\n", subject);
     check(sched_setforkaffinity(3) == 0, subject);
     pid_t child = fork();
@@ -436,8 +498,8 @@ static void run_path_tool(const char *program, char *path, const char *subject) 
 static void namespace_mutations(int writing) {
     const char *subject = "namespace-mutations";
     gtrt_case_start(PRODUCER, subject);
-    check(rmdir("/mnt/disk") == -GENRT_EBUSY && rmdir("/mnt/disk/extra") == -GENRT_EBUSY, subject);
-    check(mkdir("/mnt/disk/extra/new", 0755) == -GENRT_EROFS, subject);
+    check((rmdir("/mnt/disk") == -1 && errno == EBUSY) && (rmdir("/mnt/disk/extra") == -1 && errno == EBUSY), subject);
+    check((mkdir("/mnt/disk/extra/new", 0755) == -1 && errno == EROFS), subject);
     check(chdir("/mnt/disk") == 0, subject);
     if (writing) {
         pid_t children[2];
@@ -447,7 +509,7 @@ static void namespace_mutations(int writing) {
             check(children[i] >= 0, subject);
             if (children[i] == 0) {
                 int rc = mkdir("mutations", 0700);
-                _exit(rc == 0 ? 1 : rc == -GENRT_EEXIST ? 0 : 99);
+                _exit(rc == 0 ? 1 : rc == -1 && errno == EEXIST ? 0 : 99);
             }
         }
         int wins = 0;
@@ -457,17 +519,17 @@ static void namespace_mutations(int writing) {
             wins += WEXITSTATUS(status);
         }
         check(wins == 1 && chdir("mutations") == 0, subject);
-        check(rmdir("../mutations") == -GENRT_EBUSY, subject);
+        check((rmdir("../mutations") == -1 && errno == EBUSY), subject);
         run_path_tool("/bin/mkdir", "nested", subject);
         int fd = open("nested/long test name.txt", O_WRONLY | O_CREAT);
         check(fd >= 3 && write(fd, "abc", 3) == 3, subject);
-        check(unlink("nested/long test name.txt") == -GENRT_EBUSY && close(fd) == 0, subject);
-        check(rmdir("nested") == -GENRT_ENOTEMPTY && unlink("nested") == -GENRT_EISDIR, subject);
+        check((unlink("nested/long test name.txt") == -1 && errno == EBUSY) && close(fd) == 0, subject);
+        check((rmdir("nested") == -1 && errno == ENOTEMPTY) && (unlink("nested") == -1 && errno == EISDIR), subject);
         run_path_tool("/bin/rm", "nested/long test name.txt", subject);
         run_path_tool("/bin/rmdir", "nested", subject);
     } else {
         check(chdir("mutations") == 0, subject);
-        check(open("nested", O_DIRECTORY) == -GENRT_ENOENT, subject);
+        check((open("nested", O_DIRECTORY) == -1 && errno == ENOENT), subject);
     }
     int dir = open(".", O_RDONLY | O_DIRECTORY);
     check(dir >= 3 && fsync(dir) == 0 && close(dir) == 0 && chdir("/") == 0, subject);

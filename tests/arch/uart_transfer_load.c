@@ -1,10 +1,12 @@
+#include <stdint.h>
+#include <fcntl.h>
 /* Manual Pi fixture, uploaded to DATA; never part of a production image. */
 #include <unistd.h>
 #include "syscall.h"
 
 int main(int argc, char **argv) {
     if (argc != 3 || sched_setforkaffinity(3) != 0) return 2;
-    int log = open(argv[2], O_CREAT | O_EXCL | O_WRONLY);
+    int log = open(argv[2], O_CREAT | O_EXCL | O_WRONLY, 0600);
     if (log < 0) return 3;
     int pid = fork();
     if (!pid) {

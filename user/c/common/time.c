@@ -1,5 +1,5 @@
 #include <genrt/counter.h>
-#include <genrt/errno.h>
+#include <errno.h>
 #include <stdint.h>
 #include <time.h>
 
@@ -14,19 +14,23 @@ static uint64_t clock_frequency(void) {
 
 int clock_gettime(clockid_t clockid, struct timespec *tp) {
     if (clockid != CLOCK_MONOTONIC) {
-        return -GENRT_EINVAL;
+        errno = EINVAL;
+        return -1;
     }
     if (tp == 0) {
-        return -GENRT_EFAULT;
+        errno = EFAULT;
+        return -1;
     }
     uint64_t frequency = clock_frequency();
     if (frequency == 0) {
-        return -GENRT_EINVAL;
+        errno = EINVAL;
+        return -1;
     }
     uint64_t counter = genrt_counter_read();
     uint64_t seconds = counter / frequency;
     if (seconds > INT64_MAX) {
-        return -GENRT_EOVERFLOW;
+        errno = EOVERFLOW;
+        return -1;
     }
     struct timespec value = {
         .tv_sec = (time_t)seconds,
@@ -39,11 +43,13 @@ int clock_gettime(clockid_t clockid, struct timespec *tp) {
 
 int clock_getres(clockid_t clockid, struct timespec *res) {
     if (clockid != CLOCK_MONOTONIC) {
-        return -GENRT_EINVAL;
+        errno = EINVAL;
+        return -1;
     }
     uint64_t frequency = clock_frequency();
     if (frequency == 0) {
-        return -GENRT_EINVAL;
+        errno = EINVAL;
+        return -1;
     }
     if (res != 0) {
         uint64_t tick = (NANOSECONDS_PER_SECOND + frequency - 1) / frequency;

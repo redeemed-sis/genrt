@@ -1,0 +1,108 @@
+#pragma once
+
+#include <stdint.h>
+
+#define GENRT_CLOCK_MONOTONIC 1
+#define GENRT_TIMER_ABSTIME 1
+
+#define SYS_READ 0
+#define SYS_WRITE 1
+#define SYS_EXIT 2
+#define SYS_OPEN 3
+#define SYS_CLOSE 4
+#define SYS_FORK 5
+#define SYS_EXECVE 6
+#define SYS_WAITPID 7
+#define SYS_GETDENTS64 8
+#define SYS_CHDIR 9
+#define SYS_GETCWD 10
+#define SYS_SCHED_SETFORKAFFINITY 11
+#define SYS_SCHED_GETAFFINITY 12
+#define SYS_REBOOT 13
+#define SYS_CLOCK_GETTIME 14
+#define SYS_CLOCK_GETRES 15
+#define SYS_CLOCK_NANOSLEEP 16
+#define SYS_PROFILE_CONTROL 17
+#define SYS_PROFILE_READ 18
+#define SYS_FSYNC 20
+#define SYS_DUP 21
+#define SYS_DUP2 22
+#define SYS_MOUNT 23
+#define SYS_MKDIR 24
+#define SYS_UNLINK 25
+#define SYS_RMDIR 26
+#define SYS_LSEEK 27
+#define SYS_UART_OPEN 28
+#define SYS_BRK 29
+
+static inline long genrt_syscall0(long nr) {
+    register long x0 __asm__("x0");
+    register long x8 __asm__("x8") = nr;
+
+    __asm__ volatile("svc #0" : "=r"(x0) : "r"(x8) : "memory");
+    return x0;
+}
+
+static inline long genrt_syscall1(long nr, long a0) {
+    register long x0 __asm__("x0") = a0;
+    register long x8 __asm__("x8") = nr;
+
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8) : "memory");
+    return x0;
+}
+
+static inline long genrt_syscall2(long nr, long a0, long a1) {
+    register long x0 __asm__("x0") = a0;
+    register long x1 __asm__("x1") = a1;
+    register long x8 __asm__("x8") = nr;
+
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x8) : "memory");
+    return x0;
+}
+
+static inline long genrt_syscall3(long nr, long a0, long a1, long a2) {
+    register long x0 __asm__("x0") = a0;
+    register long x1 __asm__("x1") = a1;
+    register long x2 __asm__("x2") = a2;
+    register long x8 __asm__("x8") = nr;
+
+    __asm__ volatile("svc #0"
+                     : "+r"(x0)
+                     : "r"(x1), "r"(x2), "r"(x8)
+                     : "memory");
+    return x0;
+}
+
+static inline long genrt_syscall4(long nr, long a0, long a1, long a2,
+                                  long a3) {
+    register long x0 __asm__("x0") = a0;
+    register long x1 __asm__("x1") = a1;
+    register long x2 __asm__("x2") = a2;
+    register long x3 __asm__("x3") = a3;
+    register long x8 __asm__("x8") = nr;
+
+    __asm__ volatile("svc #0"
+                     : "+r"(x0)
+                     : "r"(x1), "r"(x2), "r"(x3), "r"(x8)
+                     : "memory");
+    return x0;
+}
+
+static inline long genrt_syscall5(long nr, long a0, long a1, long a2,
+                                  long a3, long a4) {
+    register long x0 __asm__("x0") = a0;
+    register long x1 __asm__("x1") = a1;
+    register long x2 __asm__("x2") = a2;
+    register long x3 __asm__("x3") = a3;
+    register long x4 __asm__("x4") = a4;
+    register long x8 __asm__("x8") = nr;
+    __asm__ volatile("svc #0" : "+r"(x0)
+                     : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x8)
+                     : "memory");
+    return x0;
+}
+
+/* Zero queries the break. Failure returns negative errno, not the old break. */
+static inline long sys_brk(uintptr_t requested_break) {
+    return genrt_syscall1(SYS_BRK, (long)requested_break);
+}

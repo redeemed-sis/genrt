@@ -9,12 +9,12 @@ static int finish(int uart, struct ym_packet *pkt) {
     int r = ym_put(uart, YM_ACK);
     for (unsigned attempt = 0; r == 0 && attempt < 4; ++attempt) {
         int c = ym_control(uart);
-        if (c == -GENRT_ETIMEDOUT) continue;
+        if (c == -ETIMEDOUT) continue;
         if (c < 0) return c;
         if (c != YM_SOH && c != YM_STX) continue;
         int n = ym_body(uart, pkt, c);
-        if (n < 0 && n != -GENRT_ETIMEDOUT) return n;
-        if (n > 0 && (pkt->bytes[1] || pkt->bytes[3])) return -GENRT_ENOTSUP;
+        if (n < 0 && n != -ETIMEDOUT) return n;
+        if (n > 0 && (pkt->bytes[1] || pkt->bytes[3])) return -ENOTSUP;
         r = ym_put(uart, n > 0 ? YM_ACK : YM_NAK);
     }
     return r;
@@ -39,21 +39,21 @@ static int receive(int uart, const char *path, int *out, struct ym_packet *pkt) 
         if (state == HEADER) {
             unsigned skipped = 0;
             while (c >= 0 && c != YM_SOH && c != YM_STX && c != YM_EOT) {
-                if (++skipped > YM_SHORT) return -GENRT_EINVAL;
+                if (++skipped > YM_SHORT) return -EINVAL;
                 c = ym_control(uart);
             }
         }
         prompt = state == DATA && !first ? YM_NAK : YM_CRC;
-        if (c == -GENRT_ETIMEDOUT) continue;
+        if (c == -ETIMEDOUT) continue;
         if (c < 0) return c;
         if (c == YM_EOT) {
-            if (state == HEADER || left) return -GENRT_EIO;
+            if (state == HEADER || left) return -EIO;
             if (state == DATA) {
                 int r = fsync(*out);
-                if (r < 0) return r;
+                if (r < 0) return -errno;
                 r = close(*out);
                 *out = -2; /* Created and closed, but final handshake is pending. */
-                if (r < 0) return r;
+                if (r < 0) return -errno;
                 state = END_HEADER;
                 failures = 0;
             }
@@ -68,17 +68,17 @@ static int receive(int uart, const char *path, int *out, struct ym_packet *pkt) 
             prompt = YM_NAK;
             continue;
         }
-        if (n == -GENRT_ETIMEDOUT) continue;
+        if (n == -ETIMEDOUT) continue;
         if (n < 0) return n;
         uint8_t id = pkt->bytes[1], *data = pkt->bytes + 3;
         if (state == HEADER) {
-            if (id || ym_size(data, (size_t)n, &left)) return -GENRT_EINVAL;
-            int fd = open(path, O_WRONLY | O_CREAT | O_EXCL);
-            if (fd < 0) return fd;
+            if (id || ym_size(data, (size_t)n, &left)) return -EINVAL;
+            int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+            if (fd < 0) return -errno;
             *out = fd;
             state = DATA;
         } else if (state == END_HEADER) {
-            if (id || data[0]) return -GENRT_ENOTSUP;
+            if (id || data[0]) return -ENOTSUP;
             return finish(uart, pkt);
         } else if (id == (uint8_t)(seq-1)) {
             int r = ym_put(uart, YM_ACK);
@@ -86,7 +86,7 @@ static int receive(int uart, const char *path, int *out, struct ym_packet *pkt) 
             prompt = first ? YM_CRC : 0;
             continue;
         } else {
-            if (id != seq || !left) return -GENRT_EIO;
+            if (id != seq || !left) return -EIO;
             unsigned used = left < (unsigned)n ? left : (unsigned)n;
             int r = ym_write(*out, data, used);
             if (r < 0) return r;
@@ -99,7 +99,7 @@ static int receive(int uart, const char *path, int *out, struct ym_packet *pkt) 
         prompt = first ? YM_CRC : 0;
         failures = 0;
     }
-    return -GENRT_ETIMEDOUT;
+    return -ETIMEDOUT;
 }
 
 int main(int argc, char **argv) {
@@ -111,7 +111,7 @@ int main(int argc, char **argv) {
     int out = -1;
     int r = receive(uart, argv[1], &out, pkt);
     if (r < 0) ym_cancel(uart);
-    int closed = close(uart);
+    int closed = close(uart) < 0 ? -errno : 0;
     free(pkt);
     if (!r) r = closed;
     /* Never unlink by name: it may no longer identify our file. */

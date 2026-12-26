@@ -19,20 +19,16 @@ const AARCH64_USER_CRT0: &str = "user/c/aarch64/crt0.S";
 const AARCH64_USER_INCLUDE_DIR: &str = "user/c/aarch64/include";
 const USER_COMMON_INCLUDE_DIR: &str = "user/c/include";
 const TLSF_SOURCE: &str = "user/c/third_party/tlsf/tlsf.c";
-const USER_SUPPORT_SOURCES: [&str; 10] = [
-    "user/c/common/string.c",
-    "user/c/common/stdio.c",
-    "user/c/common/getopt.c",
+const USER_SUPPORT_SOURCES: [&str; 7] = [
+    "user/c/common/start.c",
     "user/c/common/parse.c",
     "user/c/common/unistd.c",
-    "user/c/common/write.c",
     "user/c/common/time.c",
     "user/c/common/path.c",
     "user/c/common/malloc.c",
     TLSF_SOURCE,
 ];
-// Host tests omit syscall-backed modules and interpose write at link time.
-const USER_SUPPORT_HOST_TEST_SOURCES: [&str; 4] = ["string", "stdio", "getopt", "parse"];
+const USER_SUPPORT_HOST_TEST_SOURCES: [&str; 1] = ["parse"];
 const DEFAULT_INITRAMFS_ROOT: &str = "user/initramfs";
 
 /// Dispatch one parsed xtask command.
@@ -107,6 +103,9 @@ pub(crate) fn dispatch(cli: Cli) -> Result<()> {
             disk.as_deref(),
         )
         .map(|_| ()),
+        Commands::BuildUartTransferLoad => {
+            build_user_program(Profile::Release, "test_uart_transfer_load", true).map(|_| ())
+        }
         Commands::BuildFatBench => {
             build_user_program(Profile::Release, "test_fat_bench", true).map(|_| ())
         }
@@ -188,6 +187,10 @@ fn doctor() -> Result<()> {
         "clang",
         "ld.lld",
         "llvm-ar",
+        "cmake",
+        "ninja",
+        "patch",
+        "aarch64-linux-gnu-gcc",
         "llvm-objcopy",
         "llvm-nm",
         "llvm-objdump",
@@ -291,7 +294,7 @@ fn check_user_support() -> Result<()> {
     let directory = Path::new("target/user-support-host");
     fs::create_dir_all(directory)?;
     for (name, wrap_write) in [
-        ("support", true),
+        ("support", false),
         ("shell_input", false),
         ("shell", false),
         ("init", false),
@@ -316,6 +319,7 @@ fn check_user_host_program(directory: &Path, name: &str, wrap_write: bool) -> Re
     let mut compiler = Command::new("clang");
     compiler.args([
         "-std=c11",
+        "-D_GNU_SOURCE",
         "-ffreestanding",
         "-fno-builtin",
         "-Wall",
@@ -325,11 +329,25 @@ fn check_user_host_program(directory: &Path, name: &str, wrap_write: bool) -> Re
         USER_COMMON_INCLUDE_DIR,
     ]);
     if wrap_write {
-        compiler.arg("-Wl,--wrap=write");
+        compiler.args([
+            "-Wl,--wrap=write",
+            "-Wl,--wrap=printf",
+            "-Wl,--wrap=dprintf",
+        ]);
     }
     if name == "malloc" {
         // Keep host libc and sanitizer allocation separate from the mock break.
-        for symbol in ["malloc", "calloc", "realloc", "free", "brk", "sbrk"] {
+        for symbol in [
+            "malloc",
+            "calloc",
+            "realloc",
+            "free",
+            "brk",
+            "sbrk",
+            "posix_memalign",
+            "aligned_alloc",
+            "memalign",
+        ] {
             compiler.arg(format!("-D{symbol}=genrt_{symbol}"));
         }
         compiler.args([
@@ -1016,6 +1034,13 @@ struct UserProgram {
 
 const USER_PROGRAMS: &[UserProgram] = &[
     UserProgram {
+        name: "test_uart_transfer_load",
+        source: "tests/arch/uart_transfer_load.c",
+        checked: true,
+        defines: &[],
+        test_artifact: true,
+    },
+    UserProgram {
         name: "test_fat_bench",
         source: "tests/storage/fat_bench.c",
         checked: true,
@@ -1225,6 +1250,7 @@ fn build_aarch64_user_elf(
         .parent()
         .ok_or_else(|| anyhow::anyhow!("user ELF path has no parent: {}", elf.display()))?;
     fs::create_dir_all(parent).context("failed to create user ELF output directory")?;
+    let sysroot = crate::picolibc::prepare()?;
     let support = build_user_support(parent, profile)?;
 
     let crt_obj = parent.join(format!("{name}.crt0.o"));
@@ -1233,6 +1259,8 @@ fn build_aarch64_user_elf(
     let mut crt_compile = Command::new("clang");
     crt_compile
         .args(aarch64_user_compile_args(profile))
+        .arg("-isystem")
+        .arg(&sysroot.headers)
         .arg("-c")
         .arg(AARCH64_USER_CRT0)
         .arg("-o")
@@ -1250,6 +1278,8 @@ fn build_aarch64_user_elf(
     let mut source_compile = Command::new("clang");
     source_compile
         .args(aarch64_user_compile_args(profile))
+        .arg("-isystem")
+        .arg(&sysroot.headers)
         .arg("-c")
         .arg(source)
         .arg("-o")
@@ -1308,7 +1338,11 @@ fn build_aarch64_user_elf(
         .arg(&elf)
         .arg(&crt_obj)
         .arg(&obj)
+        .args(["--gc-sections", "--whole-archive"])
         .arg(&support)
+        .arg("--no-whole-archive")
+        .arg(&sysroot.libc)
+        .arg(&sysroot.builtins)
         .status()
         .with_context(|| format!("failed to invoke ld.lld for AArch64 user program {name}"))?;
     if !status.success() {
@@ -1361,6 +1395,7 @@ fn build_user_support(parent: &Path, profile: Profile) -> Result<PathBuf> {
     }
     fs::create_dir_all(&directory)?;
     let mut objects = Vec::new();
+    let sysroot = crate::picolibc::prepare()?;
     for source in USER_SUPPORT_SOURCES {
         let object = directory
             .join(Path::new(source).file_name().unwrap())
@@ -1368,6 +1403,8 @@ fn build_user_support(parent: &Path, profile: Profile) -> Result<PathBuf> {
         run_checked(
             Command::new("clang")
                 .args(aarch64_user_compile_args(profile))
+                .arg("-isystem")
+                .arg(&sysroot.headers)
                 .args(["-Werror", "-c"])
                 .arg(source)
                 .arg("-o")
@@ -1402,7 +1439,9 @@ fn verify_user_clock_fast_path(object: &Path) -> Result<()> {
         Command::new("llvm-nm").arg("--undefined-only").arg(object),
         "failed to inspect clock dependencies",
     )?;
-    if !undefined.trim().is_empty()
+    if undefined
+        .lines()
+        .any(|line| line.split_whitespace().last() != Some("errno"))
         || !code.contains("CNTPCT_EL0")
         || !code.contains("CNTFRQ_EL0")
         || code
@@ -1414,13 +1453,16 @@ fn verify_user_clock_fast_path(object: &Path) -> Result<()> {
     Ok(())
 }
 
-fn aarch64_user_compile_args(profile: Profile) -> [&'static str; 16] {
+fn aarch64_user_compile_args(profile: Profile) -> [&'static str; 19] {
     [
         "--target=aarch64-none-elf",
         match profile {
             Profile::Debug => "-O0",
             Profile::Release => "-O2",
         },
+        "-D_GNU_SOURCE",
+        "-ffunction-sections",
+        "-fdata-sections",
         "-ffreestanding",
         "-fno-builtin",
         "-fno-stack-protector",
