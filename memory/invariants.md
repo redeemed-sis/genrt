@@ -337,7 +337,7 @@ Changes that invalidate one require architecture review and an ADR.
   Existing locations remain pinned; fresh traversals observe published mounts.
   Persistent FAT handles,
   mutation and explicit sync share one logical volume lease, never a held
-  spinlock. One canonical file per node shares authoritative metadata across
+  spinlock. One canonical file per opened node shares metadata across
   independent descriptions; their positions remain VFS-owned. Report only
   confirmed FAT prefixes. Never replay a failed batch or assume it made no
   changes, even when only metadata publication failed. Library sync

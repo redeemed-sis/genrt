@@ -409,7 +409,7 @@ accepted ADRs remain authoritative when details differ.
   current-EL kernel faults stay fatal.
 - The syscall ABI supports `open`, `read`, `write`, `close`, `dup`, `dup2`,
   `fsync`, `lseek`, `genrt_uart_open`, `getdents64`, `mount`, `mkdir`, `unlink`, `rmdir`,
-  `chdir`, `getcwd`, `brk`, `fork`, `execve`, `waitpid`, `sched_setforkaffinity`,
+  `fstat`, `fstatat`, `faccessat`, `chdir`, `getcwd`, `brk`, `fork`, `execve`, `waitpid`, `sched_setforkaffinity`,
   `sched_getaffinity`, `clock_gettime`, `clock_getres`, `clock_nanosleep`,
   Linux-shaped `reboot`, and `exit` with negative errno returns. Restart and
   power off use PSCI on QEMU and the watchdog/firmware backend on Pi. Both
@@ -417,6 +417,11 @@ accepted ADRs remain authoritative when details differ.
   currently request them because credentials are not implemented.
 
 ## Filesystem and console
+
+- [File metadata and access](decisions/ADR-0099-file-metadata.md) support
+  descriptor and directory-relative queries, including covered locations.
+  Picolibc also exposes `stat`, `lstat` and `access`. Production `ls -l` uses
+  numeric IDs and UTC times; mode queries do not authorize execution.
 
 - QEMU loads a deterministic uncompressed `newc` initramfs into a reserved
   physical region. The kernel mounts it as a readonly ramfs index.
@@ -504,7 +509,7 @@ accepted ADRs remain authoritative when details differ.
   [ADR-0077](decisions/ADR-0077-directory-mutations-and-node-pins.md) and
   [ADR-0078](decisions/ADR-0078-vfs-removal-admission.md).
 - FAT uses pinned resident-fat 0.3.1 with one persistent filesystem and one
-  canonical file handle per stable node under an unlocked volume lease. OFDs
+  canonical file handle per opened node under an unlocked volume lease. OFDs
   share current file metadata but keep independent positions. Small library
   metadata allocations are permitted; generic reusable staging is unchanged.
   A private Send wrapper admits only the library's default epoch clock.
@@ -615,7 +620,7 @@ accepted ADRs remain authoritative when details differ.
 - EL0 supports FP32, FP64 and 128-bit NEON. No SVE, SME or kernel FP math.
 - No ASIDs, copy-on-write, demand paging, recoverable usercopy faults, signals,
   or multiple user threads within one process.
-- No GPT/extended partitions, page cache, file metadata syscall set,
+- No GPT/extended partitions, page cache, metadata mutation,
   dynamic unmount, or terminal line discipline. FAT is not crash-consistent.
 - Kernel TTBR1 mutation remains limited to the current mapping granularity.
 - Heap growth and comprehensive hardware latency certification are deferred.

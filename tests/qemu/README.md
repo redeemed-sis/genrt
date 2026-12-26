@@ -56,7 +56,8 @@ remain uninstrumented and reject diagnostic kernel markers.
   kernel sleeps. Backend assertions check IRQ-enabled, preemptible task context.
   Writing `stack` to `pending-control` after the workers finish checks at least
   4 KiB of remaining kernel stack space. Watermark logs are diagnostic only.
-  Host tests additionally exercise kernel-only mount/seek/sync/metadata APIs.
+  Metadata checks retain shared cursors after dup/fork and work at FD capacity.
+  Host tests also exercise mount/seek/sync/metadata errors.
   Runtime exec of a copied ELF suspends through controlled Open/Stat/Read
   callbacks, preserving inherited FD offsets and cwd; full FD tables do not
   consume the private executable OFD's storage.
@@ -68,6 +69,10 @@ remain uninstrumented and reject diagnostic kernel markers.
   I/O, independent append/truncate coherence, fsync, shared fork/dup offsets and
   cross-CPU append serialization with unaligned 4109-byte records. The persisted
   file spans two full 64 KiB batches and a 37-byte tail in a single syscall.
+  Metadata checks distinguish the pinned lower directory and separate FAT
+  devices. The long-listings case runs production /bin/ls on /, /bin, FAT,
+  regular files and mixed operands. It checks bounded stdout/stderr captures,
+  UTC formatting and exit status, without interpreting serial output.
   A synced production ELF copy executes from FAT on both boots, while a
   truncated ELF returns into the old process.
   Production mkdir/rm/rmdir run on FAT; the second boot checks persisted
@@ -110,6 +115,7 @@ remain uninstrumented and reject diagnostic kernel markers.
   wait/exit contracts, including verbose output and duplicate verbosity rejection.
   The exact production initializer executes two failing mount requests in a
   controlled diskless image and must still exec the shell and exit successfully.
+  API checks include raw and Picolibc metadata, access and UART descriptors.
   Descriptor cases exercise dup/dup2, replacement/reuse of stdio, shared offsets,
   exhaustion, invalid descriptors, and inheritance across fork/exec.
   `raw-descriptors` rejects invalid UART timeout arguments, then verifies

@@ -11,6 +11,9 @@ actual device/metadata failure latching remain accepted.
 [ADR-0096](ADR-0096-batched-fat-io.md) supersedes only the sector-fragment
 completion granularity for file payloads.
 
+[ADR-0099](ADR-0099-file-metadata.md) defers opening existing files until
+needed; lookup and enumeration may register identity alone.
+
 Partially supersedes [ADR-0064](ADR-0064-qemu-block-storage-and-fat32.md)
 for library selection, handle lifetime, metadata publication and FAT budget
 accounting. Relaxes [ADR-0063](ADR-0063-reusable-open-description-io-storage.md)

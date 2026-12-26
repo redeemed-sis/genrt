@@ -253,6 +253,10 @@ only the explicit `disk-create` command provisions a new one. Without `--disk`, 
 run/debug/release composition remains diskless. The standalone release launcher
 does not attach disks.
 
+Use `ls -l /mnt/disk` to see permissions, logical sizes and UTC modification
+times. A dash means no usable timestamp. FAT32 modes are synthesized; see
+[metadata and access](../kernel/src/fs/README.md#metadata-and-access).
+
 The shell can inspect mounted files with `ls` and `cat`, and redirect external
 commands' stdout. This example assumes the default DATA mount succeeded:
 
@@ -517,8 +521,9 @@ observations do not establish a timing bound or isolate CPU execution time.
   then volume, then disk. It resumes on its own kernel stack after contention.
   Mount returns the disk before walking the target path, which may need it too.
 - `resident-fat` 0.3.1 retains the FAT and parsed directories. Each stable node
-  owns a directory cluster or one canonical library file. All OFDs use that
-  same current file metadata, with separate VFS positions. Payload I/O does
+  holds a directory cluster or a file identity. Lookup does not open files.
+  All OFDs for one file share one canonical handle and fresh metadata, but
+  retain independent positions across distinct opens. Payload I/O does
   not remount or reopen by path. Append holds the logical lease across all
   fragments. The private transferable owner permits only the default epoch
   clock; no borrowed handle lifetime is extended.

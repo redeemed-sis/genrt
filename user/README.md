@@ -47,6 +47,23 @@ allocates a path when prefixing a bare command with `/bin/`. `send` and
 `recv` prepare one packet before opening the raw UART. The initializer frees
 its bounded fstab workspace before exec.
 
+## File listings
+
+`ls [-l] [path ...]` lists each directory (default: cwd) or prints the
+specified file. Plain listings still print one name per line. For example:
+
+```text
+> ls -l /mnt/disk/DATA
+-rw-r--r-- 1 0 0 14 2023-11-14 22:13:20 hello.txt
+```
+
+Columns are type and mode, link count, numeric uid and gid, logical bytes,
+UTC modification time and name. Zero or unavailable time prints as `-`.
+Errors go to stderr; a failed entry or operand does not suppress later
+operands and the command returns nonzero. Long listings use `fstatat` on
+the actual directory, not cwd plus reconstructed pathnames.
+See [metadata policies](../kernel/src/fs/README.md#metadata-and-access).
+
 ## Interactive shell
 
 `/init` is a separate initializer. It reads and validates the complete

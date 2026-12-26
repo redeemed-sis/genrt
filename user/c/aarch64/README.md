@@ -155,6 +155,21 @@ Conflicting ownership or recovery returns `-EBUSY` immediately. Duplicates
 share the session settings. Rebuild callers of the earlier no-argument
 prototype. See the [runtime transfer guide](../../../docs/uart-transfer.md).
 
+## Metadata and advisory access
+
+Use Picolibc's `<sys/stat.h>` for `stat`, `lstat`, `fstat`, `fstatat`,
+`struct stat` and the file-type/mode macros. Use `<unistd.h>` for `access`,
+`faccessat`, F_OK and R_OK/W_OK/X_OK. Include `<fcntl.h>` for AT_FDCWD,
+AT_SYMLINK_NOFOLLOW (fstatat) and AT_EACCESS (faccessat). There are no
+symlinks or distinct effective credentials yet. All six calls return 0
+or -1 with errno set. Access checks are advisory; X_OK does not parse ELF.
+
+[The port](../common/path.c) translates the signed directory sentinel and
+flags. It checks compatibility with the fixed output layout at build time.
+Raw operations 30 (FSTAT), 31 (FSTATAT) and 32 (FACCESSAT) use the
+[genrt ABI](../../../memory/decisions/ADR-0099-file-metadata.md), not
+Picolibc constant values. See [field policies](../../../kernel/src/fs/README.md#metadata-and-access).
+
 ## File synchronization and transfer lengths
 
 `mkdir(path, mode)` (24), `unlink(path)` (25) and `rmdir(path)` (26)

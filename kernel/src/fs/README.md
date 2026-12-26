@@ -98,6 +98,44 @@ retains its immutable indexes, rejects duplicate/conflicting archive paths,
 and enumerates immediate children in deterministic sorted order. File bytes
 continue to borrow the original archive, without copying them into VFS storage.
 
+## Metadata and access
+
+[Metadata calls](call/metadata.rs) share the normal component walk. Relative
+queries pin cwd or the actual open directory, even if a mount later covers
+it. Absolute paths ignore dirfd. Each directory searched needs execute
+permission. A pinned location sends `Operation::Stat` directly to its backend;
+it neither opens the object nor touches a shared offset or directory cursor.
+The namespace supplies the stable device number, the backend the node ID.
+FSTAT inspects the actual descriptor, including after redirection.
+
+Only the single real/effective identity (uid and gid zero) exists. Select
+owner, group or other bits in that order; no privilege bypass. Requesting
+write on a read-only filesystem returns EROFS, otherwise missing bits give
+EACCES. These are advisory checks, not authorization for later I/O or exec.
+
+- Ramfs keeps newc permissions, uid, gid, nlink and whole-second mtime.
+  Root and synthesized directories use 0755, uid/gid 0, one link, time zero.
+  The generated archive still has fixed ownership and zero mtime. All is
+  read-only regardless of mode. File size is payload length. Preferred I/O
+  is 4096 bytes; per-object allocation is unavailable (zero blocks).
+- FAT32 synthesizes uid/gid 0, one link, 0755 directories and 0644 files.
+  Read-only mounts/media clear write bits, as does a regular file's FAT
+  read-only attribute. Directory attributes, hidden, system and archive
+  bits do not otherwise change permissions. A regular file has no execute
+  bit, even if its contents are a valid ELF. Root has no timestamps. Treat
+  stored calendar fields as UTC: access date at midnight, modification time
+  to two seconds. Invalid dates, missing dates and the default clock's
+  1980-01-01 00:00:00 sentinel are reported as zero. Creation is not ctime.
+  Preferred I/O is one cluster. Count the allocated chain in 512-byte units,
+  including directories and preallocation, in constant space under the
+  volume lease. Bad or cyclic chains fail with EIO.
+- Text and raw UART are the same character device (device 0, inode and rdev
+  1, mode 0666, uid/gid 0, one link, byte I/O); no transport access occurs.
+
+Directories and UART have zero logical size. Other unavailable fields, all
+status-change times, nanoseconds and non-device rdev are zero. See
+[ADR-0099](../../../memory/decisions/ADR-0099-file-metadata.md) for wire details.
+
 ## Descriptors and lifetimes
 
 Each process retains a fixed 32-entry FD table. Entries refer either to VFS open
@@ -219,8 +257,10 @@ backend finishes. Success retires the identity; failure or cancellation
 releases the reservation. FAT sees the parent and child IDs, not reference
 counts. See [ADR-0078](../../../memory/decisions/ADR-0078-vfs-removal-admission.md).
 
-FAT retains one resident filesystem and one canonical library file per stable
-node under an unlocked logical volume lease. Independent OFDs share current
+FAT retains one resident filesystem. Discovery registers the stable identity
+and canonical local path without opening an existing file. First open or I/O
+replaces that path with the canonical file under the unlocked logical volume
+lease. New files receive their handle at creation. Independent OFDs share current
 file metadata, not positions; append selects EOF in that same lease. Payload
 I/O uses the retained handle instead of reopening by path. The adapter passes
 OFD buffer slices directly to the library: partial sectors at the edges and
@@ -247,8 +287,8 @@ Its backend, fixtures, and protocol markers are test-only. Ordinary userspace,
 shell, SMP, and release checks continue to exercise the production ramfs root.
 
 The Pi SDHOST backend uses these same interfaces without FAT/VFS special cases.
-Procfs, dynamic unmount, links, permissions, metadata
-syscalls, terminal integration, and a page cache remain separate work.
+Procfs, dynamic unmount, links, credential enforcement, metadata mutation,
+terminal integration, and a page cache remain separate work.
 
 See [ADR-0062](../../../memory/decisions/ADR-0062-mount-aware-vfs-and-shared-open-descriptions.md)
 for ownership and supersession of the earlier ramfs-only descriptor/cwd model.

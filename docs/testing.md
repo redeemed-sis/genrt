@@ -52,6 +52,16 @@ The test backend and fixtures are absent from production builds. Host tests
 cover mount registration, seeking, synchronization, metadata and failures.
 Production userspace and shell cases remain regression checks.
 
+[Metadata ABI](../memory/decisions/ADR-0099-file-metadata.md) coverage:
+`userspace-contract` calls all six public functions and raw operations,
+including invalid inputs, advisory checks, UART and redirected descriptors.
+`vfs-contract` checks full tables, dup/fork identity and unmodified cursors.
+`storage-contract` checks pinned locations across a covering mount, distinct
+volume IDs, allocation and truncate, and read-only access. It captures the
+production `ls` stdout/stderr in bounded files and checks child status for
+plain and long listings, including a FAT mtime seeded in UTC. Host tests use
+non-default newc permissions and a preallocated file with zero logical length.
+
 Allocation-count host tests measure read/write after open/setup, including
 first use, repeated calls, backend errors, zero-length requests, and growth
 failure. They check retained request/buffer identity and growth only beyond
