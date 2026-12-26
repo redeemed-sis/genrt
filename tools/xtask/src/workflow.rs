@@ -915,6 +915,7 @@ fn build_initramfs_with_provenance(
         .with_context(|| format!("failed to create {}", staging.display()))?;
 
     copy_initramfs_root(&root, &staging)?;
+    fs::create_dir_all(staging.join("dev"))?;
     fs::create_dir_all(staging.join("mnt/disk"))?;
     let staged_init = staging.join("init");
     if staged_init.exists() {

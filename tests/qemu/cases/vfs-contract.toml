@@ -18,6 +18,11 @@ subject = "mount-paths"
 [[steps]]
 action = "expect_case"
 producer = "vfs-supervisor"
+subject = "devfs"
+
+[[steps]]
+action = "expect_case"
+producer = "vfs-supervisor"
 subject = "generated-instances"
 
 [[steps]]

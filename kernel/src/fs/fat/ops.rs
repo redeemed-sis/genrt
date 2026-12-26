@@ -516,6 +516,7 @@ fn metadata(fs: &mut Mounted, inode: &Inode<Fat>, readonly: bool) -> Result<Stat
     }
     Ok(Stat {
         node: inode.node,
+        rdev: None,
         size: size.into(),
         attrs,
         readonly,

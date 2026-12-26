@@ -5,6 +5,7 @@ use super::{
     path_base, process, user,
 };
 use crate::{
+    device::DeviceKind,
     errno::Errno,
     fs::backend::Stat,
     syscall::{SYS_FACCESSAT, SYS_FSTAT},
@@ -15,6 +16,7 @@ const AT_EACCESS: usize = 0x200;
 const S_IFREG: u32 = 0o100000;
 const S_IFDIR: u32 = 0o040000;
 const S_IFCHR: u32 = 0o020000;
+const S_IFBLK: u32 = 0o060000;
 
 #[repr(C)]
 #[derive(Default)]
@@ -53,9 +55,17 @@ impl WireStat {
         let kind = match stat.node.kind {
             Kind::Directory => S_IFDIR,
             Kind::File => S_IFREG,
+            Kind::Device(DeviceKind::Character) => S_IFCHR,
+            Kind::Device(DeviceKind::Block) => S_IFBLK,
+        };
+        let rdev = match (stat.node.kind, stat.rdev) {
+            (Kind::Device(_), Some(id)) => u64::from(id.major) << 32 | u64::from(id.minor),
+            (Kind::Directory | Kind::File, None) => 0,
+            _ => return Err(errno::EIO),
         };
         Ok(Self {
             device,
+            rdev,
             inode: stat.node.id,
             mode: kind | (stat.attrs.permissions & 0o7777),
             links: stat.attrs.links.into(),

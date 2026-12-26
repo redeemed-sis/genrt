@@ -102,6 +102,13 @@ fn parse_newc(image: &'static [u8]) -> Result<MountedRamfs, InitramfsError> {
         return Err(InitramfsError::MissingInit);
     }
 
+    // Prebuilt archives may predate the mandatory mountpoint. Synthesize
+    // only the directory; the ramfs index still rejects a conflicting file.
+    if !dirs.iter().any(|(path, _)| path == b"/dev") {
+        dirs.try_reserve(1)
+            .map_err(|_| InitramfsError::OutOfMemory)?;
+        dirs.push((canonical_archive_path("dev")?, Attributes::synthetic(0o755)));
+    }
     MountedRamfs::new(files, dirs).map_err(mount_index_error)
 }
 
@@ -239,6 +246,10 @@ mod tests {
         assert_eq!(file.check_access(5), Err(errno::EACCES));
         assert_eq!(file.check_access(2), Err(errno::EROFS));
         assert_eq!(query(b"/bin").unwrap().attrs, Attributes::synthetic(0o755));
+        assert_eq!(
+            query(b"/dev").unwrap().node.kind,
+            crate::fs::backend::Kind::Directory
+        );
         assert_eq!(query(b"private").unwrap().attrs.permissions, 0o750);
         for path in ["private/file", "private/..", "private/"] {
             assert_eq!(query(path.as_bytes()), Err(errno::EACCES));

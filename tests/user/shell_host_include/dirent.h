@@ -4,6 +4,8 @@
  * the actual pinned headers. Keep every stream call out of the host libc. */
 #include <sys/types.h>
 
+#define DT_BLK 1
+#define DT_CHR 2
 #define DT_REG 6
 #define DT_DIR 3
 #define DT_UNKNOWN 0

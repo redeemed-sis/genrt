@@ -13,11 +13,10 @@ use super::{
 };
 #[cfg(test)]
 use crate::block::BlockDevice;
-use crate::sync::SpinLock;
 use crate::{
     block::{BlockError, PartitionEntry},
     errno::{self, Errno},
-    fs::slot::Slot,
+    sync::{Slot, SpinLock},
 };
 use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
 

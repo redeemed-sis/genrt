@@ -1,10 +1,13 @@
 //! Native genrt_dirent64 encoding into the leased open description's buffer.
 use super::backend::{Kind, NAME_MAX, Node, Progress};
+use crate::device::DeviceKind;
 use crate::errno::{self, Errno};
 
 const NAME_OFFSET: usize = 19;
 const ALIGN: usize = 8;
+const DT_CHR: u8 = 2;
 const DT_DIR: u8 = 4;
+const DT_BLK: u8 = 6;
 const DT_REG: u8 = 8;
 const _: () = assert!((NAME_OFFSET + NAME_MAX + 1).next_multiple_of(ALIGN) <= u16::MAX as usize);
 
@@ -42,6 +45,8 @@ pub(super) fn batch<'a, T>(
             record[18] = match node.kind {
                 Kind::Directory => DT_DIR,
                 Kind::File => DT_REG,
+                Kind::Device(DeviceKind::Character) => DT_CHR,
+                Kind::Device(DeviceKind::Block) => DT_BLK,
             };
             let end = NAME_OFFSET + name.len();
             record[NAME_OFFSET..end].copy_from_slice(name);

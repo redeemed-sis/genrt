@@ -528,7 +528,7 @@ pub(crate) fn joined_for_test() -> bool {
 /// * `id` - Live generation-bearing test worker.
 /// # Returns
 /// True only while blocked. Bounded and allocation-free.
-#[cfg(feature = "qemu-test-smp-boot")]
+#[cfg(any(feature = "qemu-test-smp-boot", feature = "qemu-test-vfs"))]
 pub(crate) fn blocked_for_test(id: ThreadId) -> bool {
     let owner = scheduler_mut();
     owner.thread_matches(id) && owner.thread_state(id.index()) == transition::ThreadState::Blocked

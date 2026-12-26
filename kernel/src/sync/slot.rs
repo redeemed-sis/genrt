@@ -1,4 +1,4 @@
-//! Movable resource shared by blocking filesystem calls.
+//! Movable resource shared by blocking task operations.
 
 use crate::sync::SpinLock;
 #[cfg(not(test))]
@@ -40,14 +40,18 @@ impl WaitQueue {
 }
 
 /// The spinlock covers only the ownership transfer, never the owner's work.
-pub(super) struct Slot<T> {
+pub(crate) struct Slot<T> {
     available: SpinLock<Option<T>>,
     waiters: WaitQueue,
 }
 
 impl<T> Slot<T> {
     /// Start with exclusive ownership available.
-    pub(super) fn new(value: T) -> Self {
+    /// # Arguments
+    /// * `value` - Resource to transfer between tasks.
+    /// # Returns
+    /// A ready slot without allocation or blocking.
+    pub(crate) fn new(value: T) -> Self {
         Self {
             available: SpinLock::new(Some(value)),
             waiters: WaitQueue::new(),
@@ -56,7 +60,9 @@ impl<T> Slot<T> {
 
     /// Take ownership, sleeping without a guard until the transfer succeeds.
     /// The caller must put the value back on all paths unless destroying the slot.
-    pub(super) fn take(&self) -> T {
+    /// # Returns
+    /// The leased value. No allocation; may sleep on contention.
+    pub(crate) fn take(&self) -> T {
         let mut value = None;
         self.waiters.wait_until(|| {
             value = self.available.lock().take();
@@ -66,7 +72,11 @@ impl<T> Slot<T> {
     }
 
     /// Run with exclusive logical ownership, never under the transfer lock.
-    pub(super) fn with<R>(&self, work: impl FnOnce(&mut T) -> R) -> R {
+    /// # Arguments
+    /// * `work` - Task callback, which may allocate or sleep but must not reenter this slot.
+    /// # Returns
+    /// Callback result after returning the lease. Acquisition can sleep.
+    pub(crate) fn with<R>(&self, work: impl FnOnce(&mut T) -> R) -> R {
         let mut value = self.take();
         let result = work(&mut value);
         self.put(value);
@@ -74,7 +84,12 @@ impl<T> Slot<T> {
     }
 
     #[cfg(test)]
-    pub(super) fn wait_for_contention(&self) {
+    /// Wait for a competing host thread to park.
+    /// # Returns
+    /// Once the host condition variable records a waiter.
+    /// # Panics
+    /// If no contender arrives in five seconds.
+    pub(crate) fn wait_for_contention(&self) {
         let q = &self.waiters;
         let (blocked, _) = q
             .parked
@@ -88,7 +103,13 @@ impl<T> Slot<T> {
     }
 
     /// Publish before notification so the waiter can immediately claim ownership.
-    pub(super) fn put(&self, value: T) {
+    /// # Arguments
+    /// * `value` - Resource taken by this owner.
+    /// # Returns
+    /// After notifying one waiter, without allocation or blocking.
+    /// # Panics
+    /// If the resource was not taken.
+    pub(crate) fn put(&self, value: T) {
         {
             let mut slot = self.available.lock();
             assert!(slot.is_none());

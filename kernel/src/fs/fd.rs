@@ -2,10 +2,12 @@
 use super::{
     backend::{Kind, OpenFlags},
     io::{Descriptor, OpenState},
-    slot::Slot,
     vfs::{Location, Namespace},
 };
-use crate::errno::{self, Errno};
+use crate::{
+    errno::{self, Errno},
+    sync::Slot,
+};
 use alloc::{boxed::Box, sync::Arc};
 
 pub(crate) const MAX_FDS: usize = 32;
@@ -263,8 +265,30 @@ pub(super) fn open(
         return Err(errno::EINVAL);
     }
     // Reserve staging before creating or truncating anything.
-    let mut state = OpenState::new()?;
+    let state = OpenState::new()?;
     let (location, created) = namespace.resolve_open(cwd, path, flags)?;
+    open_resolved(location, flags, state, created)
+}
+
+// Reject special files before opening them: a device open may consume a
+// resource or wait for hardware. Keep the same pin through executable capture.
+pub(super) fn open_executable(location: Location) -> Result<Arc<OpenDescription>, Errno> {
+    if location.node().kind != Kind::File {
+        return Err(errno::EACCES);
+    }
+    let flags = OpenFlags {
+        read: true,
+        ..OpenFlags::default()
+    };
+    open_resolved(location, flags, OpenState::new()?, false)
+}
+
+fn open_resolved(
+    location: Location,
+    flags: OpenFlags,
+    mut state: Box<OpenState>,
+    created: bool,
+) -> Result<Arc<OpenDescription>, Errno> {
     if flags.directory && location.node().kind != Kind::Directory {
         return Err(errno::ENOTDIR);
     }

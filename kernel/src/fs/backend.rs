@@ -24,6 +24,8 @@ pub(crate) struct Node {
 pub(crate) enum Kind {
     File,
     Directory,
+    /// Special node; the class is also available during directory enumeration.
+    Device(crate::device::DeviceKind),
 }
 
 /// File attributes shared by regular files and directories. No type bits.
@@ -71,6 +73,8 @@ impl Attributes {
 pub(crate) struct Stat {
     /// Stable node identity and kind.
     pub(crate) node: Node,
+    /// Underlying device, separate from the containing filesystem and inode.
+    pub(super) rdev: Option<crate::device::DeviceId>,
     /// Current byte size (zero is permitted for generated files).
     pub(crate) size: u64,
     /// Allocated storage in 512-byte units, zero if unavailable.
@@ -94,6 +98,7 @@ impl Stat {
     pub(super) fn generated(node: Node, size: u64) -> Self {
         Self {
             node,
+            rdev: None,
             size,
             blocks: 0,
             block_size: IO_CAPACITY as u32,

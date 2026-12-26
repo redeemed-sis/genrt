@@ -130,8 +130,10 @@ fn execute(context: &mut ActiveContext<'_>, request: SyscallRequest) -> Result<u
                     &path,
                     OpenFlags::default(),
                 )?;
-                if location.node().kind == Kind::Directory {
-                    return Err(errno::EISDIR);
+                match location.node().kind {
+                    Kind::Directory => return Err(errno::EISDIR),
+                    Kind::Device(_) => return Err(errno::EINVAL),
+                    Kind::File => {}
                 }
                 location
                     .open(OpenFlags {
@@ -184,18 +186,8 @@ fn execute(context: &mut ActiveContext<'_>, request: SyscallRequest) -> Result<u
                 process::set_current_cwd(location)?;
                 Ok(0)
             } else {
-                let file = open(
-                    namespace()?,
-                    cwd,
-                    &path,
-                    OpenFlags {
-                        read: true,
-                        ..OpenFlags::default()
-                    },
-                )?;
-                if file.location().node().kind == Kind::Directory {
-                    return Err(errno::EACCES);
-                }
+                let location = namespace()?.resolve(cwd, &path, OpenFlags::default())?;
+                let file = super::fd::open_executable(location)?;
                 // The opened image remains valid if its name disappears.
                 let executable = if request.arg(1) == 0 {
                     match file.location().path() {

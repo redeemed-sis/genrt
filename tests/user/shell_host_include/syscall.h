@@ -16,6 +16,8 @@ extern char **environ;
 #define O_DIRECTORY 0200000
 #define O_CLOEXEC 02000000
 #define GENRT_DT_UNKNOWN 0
+#define GENRT_DT_CHR 2
+#define GENRT_DT_BLK 6
 #define GENRT_DT_REG 8
 #define GENRT_DT_DIR 4
 

@@ -54,6 +54,12 @@ static int metadata(void) {
         || genrt_syscall4(SYS_FACCESSAT, -1, (long)path, R_OK, 2) != -GENRT_EINVAL
         || genrt_syscall2(SYS_FSTAT, 0, (long)path) != -GENRT_EFAULT
         || genrt_syscall2(SYS_FSTAT, 0, 0) != -GENRT_EFAULT) return 14;
+    /* Production kernel: a real mount, with no synthetic device nodes. */
+    int dev = open("/dev", O_RDONLY | O_DIRECTORY);
+    char records[128];
+    if (dev < 0 || fstat(dev, &other) || !S_ISDIR(other.st_mode)
+        || other.st_dev == file.st_dev || other.st_rdev != 0
+        || getdents64(dev, records, sizeof records) != 0 || close(dev)) return 15;
     return 0;
 }
 

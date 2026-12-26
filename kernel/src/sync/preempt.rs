@@ -250,6 +250,20 @@ impl Drop for PreemptGuard {
     }
 }
 
+/// Check that both IRQ delivery and thread preemption permit task work.
+/// # Returns
+/// True outside masked or guarded sections. Briefly masks local IRQs;
+/// does not block, allocate or acknowledge a pending checkpoint.
+/// # Panics
+/// If the executing CPU has no logical binding.
+#[cfg(not(test))]
+pub(crate) fn is_preemptible() -> bool {
+    let guard = LocalIrqGuard::save_and_disable();
+    // SAFETY: this opaque state was saved on this CPU by the live guard.
+    let enabled = unsafe { arch_irq_state_allows_preemption(guard.saved_state()) };
+    enabled && !with_state(current_cpu(), |state| state.is_disabled())
+}
+
 /// Return whether preemption is disabled on the executing CPU.
 ///
 /// This query takes a short local-IRQ guard, allocates nothing, and

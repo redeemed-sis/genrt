@@ -16,6 +16,7 @@ pub mod boot;
 mod config;
 pub mod console;
 pub mod cpu;
+pub mod device;
 pub mod dma;
 pub mod dtb;
 pub mod errno;

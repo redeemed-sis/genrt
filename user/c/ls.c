@@ -3,6 +3,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -16,6 +17,7 @@ static int print_long(const char *name, const struct stat *st) {
     char bits[] = "----------";
     if (S_ISDIR(mode)) bits[0] = 'd';
     if (S_ISCHR(mode)) bits[0] = 'c';
+    if (S_ISBLK(mode)) bits[0] = 'b';
     for (int i = 0; i < 9; i++) {
         if (mode & (0400 >> i)) bits[i + 1] = "rwx"[i % 3];
     }
@@ -30,8 +32,14 @@ static int print_long(const char *name, const struct stat *st) {
             || strftime(date, sizeof date, "%Y-%m-%d %H:%M:%S", &utc) == 0)
             return error(name, "invalid modification time");
     }
-    return printf("%s %llu %u %u %lld %s %s\n", bits, (unsigned long long)st->st_nlink,
-                  (unsigned)st->st_uid, (unsigned)st->st_gid, (long long)st->st_size,
+    char size[32];
+    if (S_ISCHR(mode) || S_ISBLK(mode))
+        snprintf(size, sizeof size, "%u,%u", (unsigned)major(st->st_rdev),
+                 (unsigned)minor(st->st_rdev));
+    else
+        snprintf(size, sizeof size, "%lld", (long long)st->st_size);
+    return printf("%s %llu %u %u %s %s %s\n", bits, (unsigned long long)st->st_nlink,
+                  (unsigned)st->st_uid, (unsigned)st->st_gid, size,
                   date, name) < 0 ? error(name, "cannot write") : 0;
 }
 
@@ -63,7 +71,7 @@ static int list_path(const char *path, int detailed) {
     DIR *dir = opendir(path);
     if (!dir) {
         /* Preserve plain directory listings without an extra metadata walk. */
-        if (!detailed && errno == ENOTDIR && lstat(path, &st) == 0 && S_ISREG(st.st_mode))
+        if (!detailed && errno == ENOTDIR && lstat(path, &st) == 0 && !S_ISDIR(st.st_mode))
             return printf("%s\n", path) < 0 ? error(path, "cannot write") : 0;
         return error(path, "cannot open");
     }

@@ -1,6 +1,6 @@
 //! One physical owner shared by all partition adapters.
 use crate::block::BlockDevice;
-use crate::fs::slot::Slot;
+use crate::sync::Slot;
 use alloc::boxed::Box;
 
 /// Device geometry remains available while a partition owns the driver.

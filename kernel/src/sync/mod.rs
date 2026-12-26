@@ -13,6 +13,8 @@ use core::{
 };
 
 pub(crate) mod preempt;
+mod slot;
+pub(crate) use slot::Slot;
 pub(crate) mod task;
 mod wait;
 pub use wait::{Completion, WaitQueue};

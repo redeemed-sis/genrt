@@ -2,16 +2,16 @@
 use super::{
     backend::{Backend, FileOps, Kind, NAME_MAX, Node, OpenFlags, Stat},
     inode::{Dentry, Link, Rename, build_path},
-    slot::Slot,
 };
 use crate::{
     config::GENRT_PATH_MAX,
     errno::{self, Errno},
-    sync::{OncePublication, SpinLock},
+    sync::{OncePublication, Slot, SpinLock},
 };
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 
-const MAX_MOUNTS: usize = 16;
+// One permanent /dev plus the existing sixteen additional mount slots.
+const MAX_MOUNTS: usize = 1 + 16;
 
 // Retain the backend allocation identity solely to reject duplicate attachment.
 trait Instance: Send + Sync {}
@@ -216,7 +216,6 @@ impl Namespace {
     /// # Errors
     /// Path/backend errors, `EINVAL` for relative/reused instances, `EBUSY`
     /// for conflicting/root/shadowing mounts, `ENOMEM` for bounded capacity.
-    #[cfg(any(test, feature = "qemu-test-vfs"))]
     pub(super) fn mount<B: Backend>(&mut self, path: &[u8], backend: Arc<B>) -> Result<(), Errno> {
         if !path.starts_with(b"/") {
             return Err(errno::EINVAL);

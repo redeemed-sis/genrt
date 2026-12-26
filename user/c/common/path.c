@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <unistd.h>
 #include <genrt/raw.h>
 #include "abi.h"
@@ -31,7 +32,10 @@ STAT_FIELD(st_atim.tv_nsec, 80, int64_t);
 STAT_FIELD(st_mtim, 88, struct timespec);
 STAT_FIELD(st_ctim, 104, struct timespec);
 #undef STAT_FIELD
-_Static_assert(S_IFREG == 0100000 && S_IFDIR == 0040000 && S_IFCHR == 0020000, "types");
+_Static_assert(S_IFREG == 0100000 && S_IFDIR == 0040000 && S_IFCHR == 0020000
+               && S_IFBLK == 0060000, "types");
+_Static_assert(major(makedev(UINT32_MAX, 7)) == UINT32_MAX
+               && minor(makedev(7, UINT32_MAX)) == UINT32_MAX, "device numbers");
 _Static_assert(F_OK == 0 && R_OK == 4 && W_OK == 2 && X_OK == 1, "access ABI");
 
 static long raw_dirfd(int fd) {

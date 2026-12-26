@@ -2,9 +2,11 @@
 use super::{
     backend::{FileOps, IO_CAPACITY, Kind, Progress},
     fd::OpenDescription,
-    slot::Slot,
 };
-use crate::errno::{self, Errno};
+use crate::{
+    errno::{self, Errno},
+    sync::Slot,
+};
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 
 /// Shared descriptor target. The outer Arc keeps every table slot one word.
@@ -117,6 +119,9 @@ impl OpenDescription {
         }
         if !self.flags.write {
             return Err(errno::EBADF);
+        }
+        if matches!(self.location().node().kind, Kind::Device(_)) {
+            return Err(errno::EINVAL);
         }
         self.state.with(|state| state.file().truncate(length))
     }
@@ -268,8 +273,12 @@ impl<'a> IoTransaction<'a> {
     }
 
     pub(super) fn consuming_read_len(&self) -> Option<usize> {
-        (matches!(self.target, Target::Endpoint(_)) && self.transfer == Transfer::Read)
-            .then_some(self.lease.as_ref()?.buffer.len())
+        // A failed copyout cannot put consumed stream bytes back.
+        let consuming = match self.target {
+            Target::Endpoint(_) => true,
+            Target::File(file) => matches!(file.location().node().kind, Kind::Device(_)),
+        };
+        (consuming && self.transfer == Transfer::Read).then_some(self.lease.as_ref()?.buffer.len())
     }
 
     /// Perform the selected transfer once with exclusive staging. May sleep.

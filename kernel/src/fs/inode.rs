@@ -1,11 +1,8 @@
 //! Filesystem-local publication of typed inodes and canonical name bindings.
-use super::{
-    backend::{Backend, Child, FileOps, Kind, NAME_MAX, Node, OpenFlags, Stat},
-    slot::Slot,
-};
+use super::backend::{Backend, Child, FileOps, Kind, NAME_MAX, Node, OpenFlags, Stat};
 use crate::{
     errno::{self, Errno},
-    sync::SpinLock,
+    sync::{Slot, SpinLock},
 };
 use alloc::{
     boxed::Box,

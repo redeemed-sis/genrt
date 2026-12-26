@@ -86,7 +86,9 @@ struct dirent *readdir(DIR *dir) {
     }
     if (size - HEADER - len > ALIGNMENT) goto malformed;
     switch (record.d_type) {
+    case GENRT_DT_CHR: dir->dirent.d_type = DT_CHR; break;
     case GENRT_DT_DIR: dir->dirent.d_type = DT_DIR; break;
+    case GENRT_DT_BLK: dir->dirent.d_type = DT_BLK; break;
     case GENRT_DT_REG: dir->dirent.d_type = DT_REG; break;
     case GENRT_DT_UNKNOWN: dir->dirent.d_type = DT_UNKNOWN; break;
     default: goto malformed;

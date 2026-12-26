@@ -1,12 +1,14 @@
 //! Feature-only fixture. Suspend after observable effects to test exactly-once calls.
+#[cfg(feature = "qemu-test-vfs")]
+mod devices;
+
 use super::backend::*;
 use super::inode::{Dentry, Inode};
-use super::slot::Slot;
 #[cfg(feature = "qemu-test-vfs")]
 use super::vfs::Namespace;
 use crate::{
     errno::{self, Errno},
-    sync::{SpinLock, WaitQueue},
+    sync::{Slot, SpinLock, WaitQueue},
 };
 use alloc::sync::Arc;
 use alloc::{format, vec, vec::Vec};
@@ -46,18 +48,9 @@ impl Write for Generated {
 
 #[cfg(not(test))]
 fn assert_task_callback() {
-    unsafe extern "C" {
-        fn arch_irq_state_allows_preemption(saved: u64) -> bool;
-    }
-    let guard = crate::sync::LocalIrqGuard::save_and_disable();
-    // SAFETY: classify the opaque state returned by the paired architecture
-    // IRQ hook; no architecture register encoding is interpreted here.
-    let enabled = unsafe { arch_irq_state_allows_preemption(guard.saved_state()) };
-    drop(guard);
-    assert!(enabled, "testfs: backend callback entered IRQ-masked");
     assert!(
-        !crate::sync::preempt::is_disabled(),
-        "testfs: preemption disabled in blocking callback"
+        crate::sync::preempt::is_preemptible(),
+        "testfs: blocking callback outside preemptible task context"
     );
 }
 
@@ -536,15 +529,16 @@ impl FileOps for TestFile {
     }
 }
 
-/// Install independent opt-in instances on archive-supplied existing directories.
+/// Register synthetic devices and mount the opt-in filesystem instances.
 /// # Arguments
 /// * `namespace` - Exclusively owned boot namespace, not yet published.
 /// # Returns
-/// Success after pinning both fixtures; allocates during bootstrap only.
+/// Success after publishing all fixtures; allocates in the init task.
 /// # Errors
-/// Mount/path errors, including missing fixture directories.
+/// Registration, mount or path errors, including missing fixture directories.
 #[cfg(feature = "qemu-test-vfs")]
 pub(crate) fn install(namespace: &mut Namespace) -> Result<(), Errno> {
+    devices::install()?;
     namespace.mount(b"/.__genrt_test__/mount-a", Arc::new(TestFs::new("a")))?;
     namespace.mount(b"/.__genrt_test__/mount-b", Arc::new(TestFs::new("b")))
 }

@@ -4,6 +4,8 @@
 #include <stddef.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
+#include <dirent.h>
 #include <unistd.h>
 #include <time.h>
 
@@ -141,6 +143,88 @@ static int paths(void) {
     for (unsigned i = 0; i < 7; i++) CHECK(entry(fd, names[i], i + 1, i == 6 ? GENRT_DT_DIR : GENRT_DT_REG) == 0);
     CHECK(getdents64(fd, cwd, sizeof(cwd)) == 0 && close(fd) == 0);
     return 0;
+}
+
+static int devfs(void) {
+    const char *ch = "/dev/test-char", *blk = "/dev/test-block";
+    struct stat root, c, b, st;
+    CHECK(stat("/dev", &root) == 0 && S_ISDIR(root.st_mode) && root.st_rdev == 0);
+    CHECK(stat(ch, &c) == 0 && S_ISCHR(c.st_mode) && (c.st_mode & 0777) == 0666);
+    CHECK(stat(blk, &b) == 0 && S_ISBLK(b.st_mode) && (b.st_mode & 0777) == 0444);
+    CHECK(c.st_dev == root.st_dev && b.st_dev == root.st_dev && c.st_ino != b.st_ino);
+    CHECK(c.st_rdev == makedev(240, 7) && major(b.st_rdev) == 241 && minor(b.st_rdev) == 9);
+    CHECK(access(ch, R_OK | W_OK) == 0 && FAILS(access(blk, W_OK), EACCES));
+    int dir = open("/dev", O_DIRECTORY);
+    char bytes[64];
+    CHECK(dir >= 3 && entry(dir, "test-char", 1, GENRT_DT_CHR) == 0);
+    CHECK(entry(dir, "test-block", 2, GENRT_DT_BLK) == 0);
+    CHECK(getdents64(dir, bytes, sizeof bytes) == 0 && close(dir) == 0);
+    DIR *stream = opendir("/dev");
+    CHECK(stream);
+    struct dirent *e = readdir(stream);
+    CHECK(e && e->d_ino == c.st_ino && e->d_type == DT_CHR);
+    e = readdir(stream);
+    CHECK(e && e->d_ino == b.st_ino && e->d_type == DT_BLK);
+    CHECK(!readdir(stream) && closedir(stream) == 0);
+
+    CHECK(FAILS(open("/dev/new", O_CREAT | O_WRONLY, 0600), EROFS));
+    CHECK(FAILS(mkdir("/dev/sub", 0700), EROFS) && FAILS(unlink(ch), EROFS));
+    CHECK(FAILS(rename(ch, "/dev/other"), EROFS) && FAILS(truncate(ch, 0), EINVAL));
+    CHECK(FAILS(open(ch, O_WRONLY | O_TRUNC), EINVAL) && FAILS(open(blk, O_RDWR), EACCES));
+    CHECK(FAILS(execve(ch, NULL, NULL), EACCES));
+
+    int fd = open(blk, O_RDONLY), independent = open(blk, O_RDONLY);
+    CHECK(fd >= 3 && independent >= 3 && fstat(fd, &st) == 0 && !memcmp(&b, &st, sizeof b));
+    CHECK(read(fd, bytes, 1) == 1 && bytes[0] == 'g');
+    CHECK(read(independent, bytes, 1) == 1 && bytes[0] == 'g');
+    int alias = dup(fd);
+    CHECK(alias >= 3 && read(alias, bytes, 1) == 1 && bytes[0] == 'e');
+    CHECK(dup2(alias, independent) == independent && close(alias) == 0);
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        CHECK(read(independent, bytes, 1) == 1 && bytes[0] == 'n');
+        return 0;
+    }
+    CHECK(wait_ok(child) == 0 && lseek(fd, 0, SEEK_CUR) == 3 && fsync(fd) == 0);
+    CHECK(lseek(fd, -1, SEEK_END) == 4 && read(independent, bytes, 1) == 1 && bytes[0] == 't');
+    CHECK(close(fd) == 0 && close(independent) == 0);
+
+    fd = open(ch, O_RDWR);
+    CHECK(fd >= 3 && FAILS(lseek(fd, 0, SEEK_SET), ESPIPE) && FAILS(fsync(fd), ENOTSUP));
+    CHECK(FAILS(ftruncate(fd, 1), EINVAL) && FAILS(read(fd, BAD, 1), EFAULT));
+    CHECK(sched_setforkaffinity(1) == 0);
+    child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        CHECK(read(fd, bytes, 1) == 1 && bytes[0] == 'X');
+        return 0;
+    }
+    /* No timing assumption: the writer succeeds only with a blocked reader. */
+    int sent = 0;
+    for (unsigned i = 0; i < 1000 && !sent; ++i) {
+        int writer = open(ch, O_WRONLY);
+        CHECK(writer >= 3);
+        ssize_t n = write(writer, "X", 1);
+        CHECK(n == 1 || (n == -1 && errno == EAGAIN));
+        CHECK(close(writer) == 0);
+        if (n == 1) sent = 1;
+        else CHECK(usleep(1000) == 0);
+    }
+    CHECK(sent && wait_ok(child) == 0 && close(fd) == 0);
+
+    child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        int output = open(A "/devices", O_CREAT | O_TRUNC | O_WRONLY, 0644);
+        CHECK(output >= 3 && dup2(output, STDOUT_FILENO) == STDOUT_FILENO && !close(output));
+        char *args[] = {"ls", "-l", "/dev", NULL};
+        execve("/bin/ls", args, NULL);
+        return 1;
+    }
+    CHECK(wait_ok(child) == 0);
+    return contents(A "/devices", "crw-rw-rw- 1 0 0 240,7 - test-char\n"
+                                "br--r--r-- 1 0 0 241,9 - test-block\n");
 }
 
 static int generated(void) {
@@ -603,6 +687,7 @@ static int pending(void) {
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
     if (!strcmp(argv[1], "mount-paths")) return paths();
+    if (!strcmp(argv[1], "devfs")) return devfs();
     if (!strcmp(argv[1], "generated-instances")) return generated();
     if (!strcmp(argv[1], "writable-io")) return writable();
     if (!strcmp(argv[1], "bounded-io")) return large_io();

@@ -470,9 +470,11 @@ impl Backend for MountedRamfs {
                 let file = &self.files[inode.data];
                 (file.data.len() as u64, file.attrs)
             }
+            Kind::Device(_) => return Err(errno::EIO),
         };
         Ok(Stat {
             node: inode.node,
+            rdev: None,
             size,
             attrs,
             readonly: true,
@@ -623,6 +625,7 @@ fn node_index(node: super::backend::Node) -> Option<usize> {
     let base = match node.kind {
         super::backend::Kind::File => file_ino(0),
         super::backend::Kind::Directory => dir_ino(0),
+        super::backend::Kind::Device(_) => return None,
     };
     usize::try_from(node.id.checked_sub(base)?).ok()
 }

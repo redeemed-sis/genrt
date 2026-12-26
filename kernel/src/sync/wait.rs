@@ -209,6 +209,15 @@ impl Completion {
         self.queue.len_for_test() != 0
     }
 
+    #[cfg(feature = "qemu-test-vfs")]
+    /// Distinguish the VFS fixture's sleeping reader from a prepared wait.
+    /// # Returns
+    /// True for a committed block. Bounded; no nested locks or allocation.
+    pub(crate) fn reader_blocked_for_test(&self) -> bool {
+        let reader = self.queue.waiters.lock().slots[0];
+        reader.is_some_and(|token| sched::blocked_for_test(token.thread()))
+    }
+
     /// Create an unsignalled operation in preallocated storage.
     /// # Returns
     /// An idle completion. No allocation, blocking or IRQ changes.
