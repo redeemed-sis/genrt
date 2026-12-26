@@ -37,6 +37,10 @@
 #define SYS_MKDIRAT 34
 #define SYS_UNLINKAT 35
 #define SYS_FCNTL 36
+#define SYS_RENAMEAT 37
+#define SYS_TRUNCATE 38
+#define SYS_FTRUNCATE 39
+#define SYS_SYNC 40
 
 #define GENRT_F_GETFD 1
 #define GENRT_F_SETFD 2

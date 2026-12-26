@@ -909,41 +909,157 @@ fn racing_alias_opens_share_an_inode_until_last_close_but_not_positions() {
         assert_eq!(read.buffer(), b"abc");
         read.commit();
     }
-    assert_eq!(mutate(&ns, &short, MutationKind::Unlink), Err(errno::EBUSY));
+    mutate(&ns, &short, MutationKind::Unlink).unwrap();
+    assert_eq!(b.location().stat().unwrap().attrs.links, 0);
     drop(b);
     assert!(inode.upgrade().is_none());
-    assert_eq!(lookup(&ns, &short).unwrap().node(), id);
-    assert_eq!(fs.with_volume(|v| v.identities.created.len()), 1);
+    assert!(matches!(lookup(&ns, &short), Err(errno::ENOENT)));
+    assert_eq!(fs.with_volume(|v| v.identities.created.len()), 0);
 }
 
 #[test]
-fn create_and_lookup_pins_block_unlink_through_both_names() {
-    let (fs, _) = fixture();
-    let fs = Arc::new(fs);
+fn unlink_pins_the_current_chain_not_the_reused_name_or_slot() {
+    let fs = Arc::new(fixture().0);
     let namespace = Namespace::new(fs.clone()).unwrap();
+    let free = || fs.with_volume(|v| v.filesystem.fat().free_clusters());
+    let initial = free();
     let name = b"Discard this file.bin";
     let created = resolve(&namespace, name, true);
     let old = created.node();
     let short = short_alias(&fs, root_cluster(&fs), core::str::from_utf8(name).unwrap());
-    assert_eq!(
-        mutate(&namespace, &short, MutationKind::Unlink),
-        Err(errno::EBUSY)
-    );
-    let looked_up = resolve(&namespace, &short, false);
-    assert_eq!(looked_up.node(), old);
-    drop(created);
-    assert_eq!(
-        mutate(&namespace, &name.to_ascii_uppercase(), MutationKind::Unlink),
-        Err(errno::EBUSY)
-    );
-    drop(looked_up);
-    assert_eq!(mutate(&namespace, &short, MutationKind::Unlink), Ok(()));
-    for gone in [name.to_vec(), short] {
-        assert!(matches!(lookup(&namespace, &gone), Err(errno::ENOENT)));
+    let pending = lookup(&namespace, &short).unwrap();
+    created.open(rw()).unwrap().write(0, false, b"old").unwrap();
+    mutate(&namespace, &short, MutationKind::Unlink).unwrap();
+    for gone in [name.as_slice(), short.as_slice()] {
+        assert!(matches!(lookup(&namespace, gone), Err(errno::ENOENT)));
     }
     let new = resolve(&namespace, name, true);
     assert_ne!(old, new.node());
-    assert!(lookup(&namespace, name).unwrap().same_binding(&new));
+    let mut other = new.open(rw()).unwrap();
+    other.write(0, false, b"new").unwrap();
+    let mut file = pending.open(rw()).unwrap();
+    let mut buf = [0; 3];
+    file.read(0, &mut buf).unwrap();
+    assert_eq!(&buf, b"old");
+    file.truncate(0).unwrap();
+    file.write(0, false, b"x").unwrap();
+    file.truncate(1025).unwrap();
+    file.sync().unwrap();
+    assert_eq!(created.stat().unwrap().attrs.links, 0);
+    assert_eq!(pending.stat().unwrap().size, 1025);
+    drop((pending, created));
+    namespace.sync().unwrap();
+    assert_eq!(free(), initial - 4);
+    drop(file);
+    namespace.sync().unwrap();
+    assert_eq!(free(), initial - 1);
+    other.read(0, &mut buf).unwrap();
+    assert_eq!(&buf, b"new");
+}
+
+#[test]
+fn inherited_description_and_active_transfer_outlive_the_last_name() {
+    use crate::fs::{
+        fd::{FdTable, open},
+        io::{Descriptor, IoTransaction, Transfer},
+    };
+    let fs = Arc::new(fixture().0);
+    let ns = Namespace::new(fs.clone()).unwrap();
+    let mut table = FdTable::new();
+    let file = open(
+        &ns,
+        ns.root(),
+        b"live",
+        OpenFlags {
+            create: true,
+            ..rw()
+        },
+    )
+    .unwrap();
+    let fd = table
+        .install(&mut Some(Arc::new(Descriptor::Vfs(file))))
+        .unwrap();
+    let other = table.dup(fd).unwrap();
+    let child = table.for_fork();
+    drop(table);
+    mutate(&ns, b"live", MutationKind::Unlink).unwrap();
+    let active = child.get(other).unwrap();
+    let mut tx = IoTransaction::new(&active, Transfer::Write, 4).unwrap();
+    drop(child);
+    tx.buffer_mut().copy_from_slice(b"data");
+    assert_eq!(tx.execute().unwrap().count, 4);
+    tx.commit();
+    drop(tx);
+    let Descriptor::Vfs(file) = &*active else {
+        unreachable!()
+    };
+    assert_eq!(file.seek(0, 1), Ok(4));
+    file.truncate(1).unwrap();
+    assert_eq!(file.seek(0, 1), Ok(4));
+    assert_eq!(file.location().stat().unwrap().attrs.links, 0);
+    drop(active);
+    ns.sync().unwrap();
+    assert!(fs.with_volume(|v| v.detached.is_empty()));
+}
+
+#[test]
+fn sync_visits_each_writable_mount_even_after_a_flush_fails() {
+    let (a, first, _) = traced_fixture();
+    let (b, second, _) = traced_fixture();
+    let mut ns = mounted(a);
+    mutate(&ns, b"M", MutationKind::Mkdir).unwrap();
+    ns.mount(b"/M", Arc::new(b)).unwrap();
+    let name = resolve(&ns, b"M/data", true);
+    let _a = name.open(rw()).unwrap();
+    let _b = name.open(rw()).unwrap();
+    first.lock().unwrap().sync = true;
+    assert_eq!(ns.sync(), Err(errno::EIO));
+    assert_eq!(first.lock().unwrap().sync_count, 1);
+    assert_eq!(second.lock().unwrap().sync_count, 1);
+}
+
+#[test]
+fn rename_replaces_open_destination_and_follows_moved_ancestry() {
+    let ns = mounted(fixture().0);
+    let mv = |a: &[u8], b: &[u8]| ns.rename(ns.root(), a, ns.root(), b);
+    for name in [b"FROM".as_slice(), b"TO", b"FROM/CHILD", b"TO/EMPTY"] {
+        mutate(&ns, name, MutationKind::Mkdir).unwrap();
+    }
+    let cwd = lookup(&ns, b"FROM/CHILD").unwrap();
+    let source = resolve(&ns, b"FROM/CHILD/Long source.txt", true);
+    let original = source.node();
+    let mut first = source.open(rw()).unwrap();
+    first.write(0, false, b"one").unwrap();
+    let old = resolve(&ns, b"TO/DST", true);
+    let mut second = old.open(rw()).unwrap();
+    second.write(0, false, b"two").unwrap();
+    assert_eq!(mv(b"FROM", b"FROM/CHILD/subdir"), Err(errno::EINVAL));
+    assert_eq!(mv(b"TO/EMPTY", b"FROM"), Err(errno::EBUSY));
+    mv(b"FROM/CHILD", b"TO/EMPTY").unwrap();
+    assert_eq!(cwd.path().unwrap(), b"/TO/EMPTY");
+    assert_eq!(
+        ns.resolve(cwd.clone(), b"..", read_only())
+            .unwrap()
+            .path()
+            .unwrap(),
+        b"/TO"
+    );
+    assert_eq!(source.path().unwrap(), b"/TO/EMPTY/Long source.txt");
+    ns.rename(cwd, b"Long source.txt", ns.root(), b"TO/DST")
+        .unwrap();
+    assert!(lookup(&ns, b"to/dst").unwrap().same_binding(&source));
+    assert_eq!(old.stat().unwrap().attrs.links, 0);
+    first.write(3, false, b"!").unwrap();
+    second.truncate(1).unwrap();
+    let mut buf = [0; 4];
+    assert_eq!(second.read(0, &mut buf).unwrap().count, 1);
+    assert_eq!(buf[0], b't');
+    drop((first, second, source, old));
+    mv(b"TO/DST", b"FROM/Another long name.txt").unwrap();
+    let fresh = lookup(&ns, b"FROM/Another long name.txt").unwrap();
+    assert_eq!(fresh.node(), original);
+    fresh.open(read_only()).unwrap().read(0, &mut buf).unwrap();
+    assert_eq!(&buf, b"one!");
 }
 
 #[test]
@@ -975,10 +1091,6 @@ fn create_pins_use_the_stored_short_name_even_when_spelling_changes() {
             assert_eq!(
                 resolve(&namespace, spelling.as_bytes(), false).node(),
                 created.node()
-            );
-            assert_eq!(
-                mutate(&namespace, spelling.as_bytes(), MutationKind::Unlink),
-                Err(errno::EBUSY)
             );
         }
         drop(created);
@@ -1069,6 +1181,7 @@ fn nested_mutations_reclaim_clusters_and_survive_sync() {
         Err(errno::ENOTEMPTY)
     );
     mutate(&ns, payload, MutationKind::Unlink).unwrap();
+    ns.sync().unwrap();
     assert_eq!(free_clusters(&fs), initial_free - 2);
     let empty = lookup(&ns, child)
         .unwrap()
@@ -1146,12 +1259,73 @@ fn namespace_mutations_reject_invalid_components_and_missing_entries() {
 }
 
 #[test]
+fn readonly_file_on_writable_volume_rejects_write_open() {
+    let (fs, bytes) = fixture();
+    let ns = mounted(fs);
+    resolve(&ns, b"READ.BIN", true);
+    ns.sync().unwrap();
+    drop(ns);
+    {
+        let mut image = bytes.lock().unwrap();
+        let entry = image
+            .windows(11)
+            .position(|name| name == b"READ    BIN")
+            .unwrap();
+        image[entry + 11] |= 1; // FAT ATTR_READ_ONLY
+    }
+    let ns = mounted(Fat::new(Box::new(Memory { bytes })).unwrap());
+    let file = lookup(&ns, b"READ.BIN").unwrap();
+    assert!(matches!(file.open(rw()), Err(errno::EACCES)));
+    file.open(read_only()).unwrap();
+}
+
+#[test]
+fn moving_an_ancestor_does_not_strand_a_deep_cwd() {
+    let ns = mounted(fixture().0);
+    mutate(&ns, b"A", MutationKind::Mkdir).unwrap();
+    let mut path = b"A".to_vec();
+    for _ in 0..16 {
+        path.push(b'/');
+        path.extend_from_slice(&[b'x'; 245]);
+        mutate(&ns, &path, MutationKind::Mkdir).unwrap();
+    }
+    let cwd = lookup(&ns, &path).unwrap();
+    let child = ns
+        .resolve(
+            cwd.clone(),
+            b"FILE",
+            OpenFlags {
+                create: true,
+                ..rw()
+            },
+        )
+        .unwrap();
+    let prefix = [b'y'; 240];
+    mutate(&ns, &prefix, MutationKind::Mkdir).unwrap();
+    let destination = lookup(&ns, &prefix).unwrap();
+    ns.rename(ns.root(), b"A", destination, b"A").unwrap();
+    let expected = [b"/".as_slice(), &prefix, b"/", &path].concat();
+    assert!(expected.len() > crate::config::GENRT_PATH_MAX);
+    assert_eq!(cwd.path().unwrap(), expected);
+    assert!(
+        ns.resolve(cwd.clone(), b"FILE", read_only())
+            .unwrap()
+            .same_binding(&child)
+    );
+    ns.mutate(cwd, b"FILE", MutationKind::Unlink).unwrap();
+}
+
+#[test]
 fn file_growth_zero_fills_gaps_and_close_does_no_device_work() {
     let (fs, bytes) = fixture();
     let ns = mounted(fs);
     let node = resolve(&ns, b"GAP.BIN", true);
     let mut file = node.open(rw()).unwrap();
     assert_eq!(file.write(16 << 20, false, &[0x55; 2]), Err(errno::ENOTSUP));
+    file.truncate(16 << 20).unwrap();
+    assert_eq!(file.truncate(u32::MAX as u64), Err(errno::ENOSPC));
+    assert_eq!(node.stat().unwrap().size, 16 << 20);
+    file.truncate(0).unwrap();
     assert_eq!(
         file.write(513, false, &[0x55; 2]).unwrap(),
         Progress {

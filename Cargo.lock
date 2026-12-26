@@ -412,8 +412,6 @@ dependencies = [
 [[package]]
 name = "resident-fat"
 version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "679d076043b55081e90cf41a3599da145ab5b75fc8162ae13711b1fb75ecc477"
 dependencies = [
  "thiserror",
 ]

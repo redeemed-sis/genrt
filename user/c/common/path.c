@@ -1,6 +1,7 @@
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <genrt/raw.h>
@@ -114,6 +115,27 @@ ssize_t write(int fd, const void *buf, size_t count) {
 
 int close(int fd) {
     return genrt_result(genrt_syscall1(SYS_CLOSE, fd));
+}
+
+int renameat(int oldfd, const char *oldpath, int newfd, const char *newpath) {
+    return genrt_result(genrt_syscall4(SYS_RENAMEAT, raw_dirfd(oldfd), (long)oldpath,
+                                      raw_dirfd(newfd), (long)newpath));
+}
+
+int rename(const char *oldpath, const char *newpath) {
+    return renameat(AT_FDCWD, oldpath, AT_FDCWD, newpath);
+}
+
+int truncate(const char *path, off_t length) {
+    return genrt_result(genrt_syscall2(SYS_TRUNCATE, (long)path, length));
+}
+
+int ftruncate(int fd, off_t length) {
+    return genrt_result(genrt_syscall2(SYS_FTRUNCATE, fd, length));
+}
+
+void sync(void) {
+    (void)genrt_result(genrt_syscall0(SYS_SYNC));
 }
 
 int fsync(int fd) {

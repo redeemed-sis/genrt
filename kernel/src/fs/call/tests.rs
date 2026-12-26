@@ -172,14 +172,17 @@ fn open_reader(namespace: &Namespace) -> Arc<OpenDescription> {
 }
 
 #[test]
-fn removal_excludes_new_pins_and_rolls_back_on_backend_error() {
+fn unlink_changes_links_only_on_success_and_preserves_open_readers() {
     for fault in [Fault::None, Fault::RemoveError] {
-        let (ns, source) = fixture(0, 0, fault);
+        let (ns, source) = fixture(17, 7, fault);
         let remove = || ns.mutate(ns.root(), b"/IMAGE", MutationKind::Unlink);
         let fd = open_reader(&ns);
-        assert_eq!(remove(), Err(errno::EBUSY));
-        drop(fd);
         let result = remove();
+        assert_eq!(read_file(&fd).unwrap(), source.data);
+        assert_eq!(
+            fd.location().stat().unwrap().attrs.links,
+            u32::from(result.is_err())
+        );
         let lookup = ns.resolve(ns.root(), b"/image", Default::default());
         if matches!(fault, Fault::RemoveError) {
             assert_eq!(result, Err(errno::EIO));

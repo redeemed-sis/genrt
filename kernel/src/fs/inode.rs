@@ -3,7 +3,10 @@ use super::{
     backend::{Backend, Child, FileOps, Kind, NAME_MAX, Node, OpenFlags, Stat},
     slot::Slot,
 };
-use crate::errno::{self, Errno};
+use crate::{
+    errno::{self, Errno},
+    sync::SpinLock,
+};
 use alloc::{
     boxed::Box,
     sync::{Arc, Weak},
@@ -24,6 +27,7 @@ pub(super) struct Inode<B: Backend> {
     // One admission per live binding. Parent chains, cwd, mountpoints and
     // descriptions all retain their binding; the cache itself has no vote.
     pins: AtomicUsize,
+    links: AtomicUsize,
 }
 
 impl<B: Backend> Inode<B> {
@@ -36,7 +40,11 @@ impl<B: Backend> Inode<B> {
 /// Mount crossings are represented by Location, not by links between trees.
 pub(super) struct Dentry {
     pub(super) inode: Arc<dyn InodeOps>,
-    parent: Option<Arc<Dentry>>,
+    link: SpinLock<Option<Arc<Link>>>,
+}
+
+pub(super) struct Link {
+    pub(super) parent: Arc<Dentry>,
     pub(super) name: Vec<u8>,
 }
 
@@ -58,48 +66,48 @@ impl Dentry {
             node,
             data,
             pins: AtomicUsize::new(1),
+            links: AtomicUsize::new(1),
         });
         fs.namespace
             .with(|cache| cache.inodes.push(Arc::downgrade(&inode)));
         Ok(Arc::new(Self {
             inode,
-            parent: None,
-            name: Vec::new(),
+            link: SpinLock::new(None),
         }))
     }
 
-    pub(super) fn parent(&self) -> Option<&Arc<Self>> {
-        self.parent.as_ref()
+    pub(super) fn link(&self) -> Option<Arc<Link>> {
+        self.link.lock().clone()
     }
 
-    /// Build a backend-local relative path for pathname-only library calls.
+    /// The namespace owner serializes these walks with rename.
     pub(super) fn local_path(&self) -> Result<Vec<u8>, Errno> {
-        let components = core::iter::successors(Some(self), |d| d.parent.as_deref())
-            .take_while(|d| d.parent.is_some())
-            .map(|d| d.name.as_slice());
-        build_path(components, false)
+        build_path(
+            core::iter::successors(self.link(), |l| l.parent.link()),
+            false,
+        )
     }
 }
 
-/// Input components are leaf first. Fill backwards without a stack of ancestors.
-pub(super) fn build_path<'a>(
-    components: impl Iterator<Item = &'a [u8]> + Clone,
+/// Append reversed bytes in a single ancestry walk. No recursive traversal,
+/// and no references into a binding survive a replacement.
+pub(super) fn build_path(
+    components: impl Iterator<Item = Arc<Link>>,
     absolute: bool,
 ) -> Result<Vec<u8>, Errno> {
-    let len = components.clone().map(|name| name.len() + 1).sum::<usize>();
-    let len = if absolute {
-        len.max(1)
-    } else {
-        len.saturating_sub(1)
-    };
     let mut path = Vec::new();
-    path.try_reserve_exact(len).map_err(|_| errno::ENOMEM)?;
-    path.resize(len, b'/');
-    let mut end = len;
-    for name in components {
-        path[end - name.len()..end].copy_from_slice(name);
-        end = end.saturating_sub(name.len() + 1);
+    for link in components {
+        path.try_reserve(link.name.len() + 1)
+            .map_err(|_| errno::ENOMEM)?;
+        path.extend(link.name.iter().rev());
+        path.push(b'/');
     }
+    if !absolute {
+        path.pop();
+    } else if path.is_empty() {
+        path.push(b'/');
+    }
+    path.reverse();
     Ok(path)
 }
 
@@ -107,10 +115,12 @@ impl Drop for Dentry {
     fn drop(&mut self) {
         self.inode.unpin();
         // Drain the uniquely owned suffix iteratively on the bounded EL1 stack.
-        let mut parent = self.parent.take();
-        while let Some(d) = parent.and_then(Arc::into_inner) {
-            let mut d = d;
-            parent = d.parent.take();
+        let mut link = self.link.lock().take();
+        while let Some(d) = link
+            .and_then(Arc::into_inner)
+            .and_then(|l| Arc::into_inner(l.parent))
+        {
+            link = d.link.lock().take();
         }
     }
 }
@@ -137,10 +147,25 @@ impl<B: Backend> Cache<B> {
     }
 
     fn binding(&self, parent: Node, name: &[u8]) -> Option<Arc<Dentry>> {
+        self.bindings.iter().filter_map(Weak::upgrade).find(|d| {
+            d.link()
+                .is_some_and(|l| l.name == name && l.parent.inode.node() == parent)
+        })
+    }
+
+    fn binding_for(&self, node: Node) -> Option<Arc<Dentry>> {
         self.bindings
             .iter()
             .filter_map(Weak::upgrade)
-            .find(|d| d.name == name && d.parent().is_some_and(|p| p.inode.node() == parent))
+            .find(|d| d.inode.node() == node)
+    }
+
+    fn detach(&self, target: &Inode<B>) {
+        target.links.store(0, Ordering::Release);
+        if let Some(binding) = self.binding_for(target.node) {
+            let old = binding.link.lock().take();
+            drop(old);
+        }
     }
 
     fn intern(
@@ -160,16 +185,28 @@ impl<B: Backend> Cache<B> {
             node,
             data,
             pins: AtomicUsize::new(0),
+            links: AtomicUsize::new(1),
         });
         self.inodes.push(Arc::downgrade(&inode));
         Ok(inode)
     }
 }
 
+pub(super) struct Rename<'a> {
+    pub(super) from: &'a Arc<Dentry>,
+    pub(super) old: &'a [u8],
+    pub(super) to: &'a Arc<Dentry>,
+    pub(super) new: &'a [u8],
+    pub(super) directory: bool,
+    pub(super) covered: &'a dyn Fn(Node) -> bool,
+}
+
 /// Erase the backend only at the namespace boundary. Multi-inode operations
 /// recover the other typed participant from this same filesystem's cache.
 pub(super) trait InodeOps: Send + Sync {
     fn node(&self) -> Node;
+    fn rename(&self, op: Rename<'_>) -> Result<(), Errno>;
+    fn sync_volume(&self) -> Result<(), Errno>;
     fn unpin(&self);
     fn child(
         &self,
@@ -243,8 +280,10 @@ impl<B: Backend> InodeOps for Inode<B> {
             inode.pins.fetch_add(1, Ordering::Relaxed);
             let dentry = Arc::new(Dentry {
                 inode,
-                parent: Some(dir.clone()),
-                name,
+                link: SpinLock::new(Some(Arc::new(Link {
+                    parent: dir.clone(),
+                    name,
+                }))),
             });
             cache.bindings.push(Arc::downgrade(&dentry));
             Ok((dentry, created))
@@ -286,18 +325,105 @@ impl<B: Backend> InodeOps for Inode<B> {
             }
             cache.inodes.try_reserve(1).map_err(|_| errno::ENOMEM)?;
             let target = cache.intern(&self.fs, node, data)?;
-            if target.pins.load(Ordering::Acquire) != 0 {
+            if directory && target.pins.load(Ordering::Acquire) != 0 {
                 return Err(errno::EBUSY);
             }
             // No new pin can be admitted until the backend commits or fails.
-            self.backend().remove(self, dir, &name, &target)
+            self.backend().remove(self, dir, &name, &target)?;
+            cache.detach(&target);
+            Ok(())
         })
     }
+    fn rename(&self, op: Rename<'_>) -> Result<(), Errno> {
+        self.fs.namespace.with(|cache| {
+            cache.sweep();
+            let to = cache.inode(op.to.inode.node().id).ok_or(errno::EIO)?;
+            let child = self.backend().lookup(self, op.old)?;
+            let node = child.node;
+            let directory = node.kind == Kind::Directory;
+            if (op.covered)(node) {
+                return Err(errno::EBUSY);
+            }
+            if op.directory && !directory {
+                return Err(errno::ENOTDIR);
+            }
+            if self.backend().readonly() {
+                return Err(errno::EROFS);
+            }
+            if directory {
+                let mut ancestor = Some(op.to.clone());
+                while let Some(d) = ancestor {
+                    if d.inode.node() == node {
+                        return Err(errno::EINVAL);
+                    }
+                    ancestor = d.link().map(|l| l.parent.clone());
+                }
+            }
+
+            cache.inodes.try_reserve(2).map_err(|_| errno::ENOMEM)?;
+            let source = cache.intern(&self.fs, node, child.data)?;
+            let target = match self.backend().lookup(&to, op.new) {
+                Err(errno::ENOENT) => None,
+                Err(error) => return Err(error),
+                Ok(dst) => {
+                    if (op.covered)(dst.node) {
+                        return Err(errno::EBUSY);
+                    }
+                    if dst.node == node {
+                        return Ok(());
+                    }
+                    if directory != (dst.node.kind == Kind::Directory) {
+                        return Err(if directory {
+                            errno::ENOTDIR
+                        } else {
+                            errno::EISDIR
+                        });
+                    }
+                    let target = cache.intern(&self.fs, dst.node, dst.data)?;
+                    if directory && target.pins.load(Ordering::Acquire) != 0 {
+                        return Err(errno::EBUSY);
+                    }
+                    Some(target)
+                }
+            };
+            let name = self.backend().rename(
+                &source,
+                (op.from, &child.name),
+                &to,
+                (op.to, op.new),
+                target.as_deref(),
+            )?;
+            if let Some(target) = target {
+                cache.detach(&target);
+            }
+            if let Some(binding) = cache.binding_for(node) {
+                let link = Arc::new(Link {
+                    parent: op.to.clone(),
+                    name,
+                });
+                let old = binding.link.lock().replace(link);
+                drop(old);
+            }
+            Ok(())
+        })
+    }
+
+    fn sync_volume(&self) -> Result<(), Errno> {
+        if self.backend().readonly() {
+            Ok(())
+        } else {
+            self.backend().sync_volume()
+        }
+    }
+
     fn check_search(&self) -> Result<(), Errno> {
         self.backend().check_search(self)
     }
     fn stat(&self) -> Result<Stat, Errno> {
-        let stat = self.backend().stat(self)?;
+        let mut stat = self.backend().stat(self)?;
+        if self.links.load(Ordering::Acquire) == 0 {
+            stat.attrs.links = 0;
+        }
         if stat.node != self.node {
             return Err(errno::EIO);
         }

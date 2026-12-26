@@ -21,16 +21,13 @@ use crate::{
 };
 use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
 
-const MAX_PATH: usize = 1024;
-const MAX_DEPTH: usize = 32;
 const ROOT: Node = Node {
     id: 1,
     kind: Kind::Directory,
 };
 
-// The library returns the short name on create and the cluster on mkdir,
-// but neither returns a directory slot. Track only live additions since
-// mount. Visiting existing entries requires no identity allocation.
+// Only creations and moves require a placement override. A move keeps the
+// source ID even when it outlives all cached VFS references.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum CreatedKey {
     File { parent: u32, short: [u8; 11] },
@@ -101,38 +98,35 @@ impl Identities {
     }
 }
 
+#[derive(Clone, Copy)]
 enum Entry {
     Root,
-    Slot {
-        parent: u32,
-        index: u32,
-    },
-    Created {
-        parent: u32,
-        short: resident_fat::ShortName,
-    },
+    Slot { parent: u32, index: u32 },
+    Detached(Attributes),
 }
 
 #[derive(Clone, Copy)]
 struct Directory {
     cluster: u32,
-    depth: usize,
-    length: usize,
 }
+
+type FileSlot = Arc<SpinLock<Option<resident_fat::File>>>;
 
 enum Handle {
     Directory(Directory),
-    // Moved out only by the volume owner. No library or device call under
-    // this lock; the surrounding volume lease excludes competing borrowers.
-    File(SpinLock<Option<resident_fat::File>>),
+    File(FileSlot),
 }
 
 pub(super) struct FatData {
-    entry: Entry,
+    write_protected: bool,
+    entry: SpinLock<Entry>,
     handle: Handle,
 }
 
 struct Volume {
+    // No reference back to an inode or its filesystem. Drop never takes
+    // the volume or issues I/O; the next volume owner collects sole slots.
+    detached: Vec<FileSlot>,
     filesystem: resident_fat::FileSystem<io::Disk>,
     identities: Identities,
     failed: Option<Errno>,
@@ -203,6 +197,7 @@ impl Fat {
             volume: Slot::new(Box::new(Volume {
                 filesystem,
                 identities: Identities::default(),
+                detached: Vec::new(),
                 failed: None,
             })),
         })
@@ -224,7 +219,7 @@ impl Fat {
             if let Some(error) = volume.failed {
                 return Err(error);
             }
-            let result = work(volume);
+            let result = volume.reclaim().and_then(|_| work(volume));
             if let Some(error) = volume.filesystem.device().failure {
                 volume.failed = Some(error);
                 // Only transfer() can convert a device failure to a confirmed
@@ -268,10 +263,21 @@ fn validate_geometry(boot: &[u8; 512]) -> Result<(), Errno> {
     Ok(())
 }
 
-impl Directory {
-    fn child_length(&self, name: &str) -> Result<usize, Errno> {
-        let length = self.length + usize::from(self.length != 0) + name.len();
-        if name.is_empty()
+impl Volume {
+    fn reclaim(&mut self) -> Result<(), Errno> {
+        for i in (0..self.detached.len()).rev() {
+            if let Some(slot) = Arc::get_mut(&mut self.detached[i]) {
+                let file = slot.lock().take().ok_or(errno::EIO)?;
+                self.detached.swap_remove(i);
+                self.filesystem.reclaim(file).map_err(|_| errno::EIO)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn validate_name(name: &str) -> Result<(), Errno> {
+    if name.is_empty()
             || name.len() > NAME_MAX
             // The VFAT decoder treats 0xffff as padding, not a character.
             || name.contains('\u{ffff}')
@@ -279,27 +285,23 @@ impl Directory {
             || name.ends_with([' ', '.'])
             || name.contains(['"', '*', '/', ':', '<', '>', '?', '\\', '|'])
             || name.bytes().any(|byte| byte < 0x20)
-        {
-            return Err(errno::EINVAL);
-        }
-        if length > MAX_PATH || self.depth >= MAX_DEPTH {
-            return Err(errno::ENAMETOOLONG);
-        }
-        Ok(length)
+    {
+        return Err(errno::EINVAL);
     }
+    Ok(())
+}
 
-    fn child_path(&self, dir: &Dentry, name: &[u8]) -> Result<String, Errno> {
-        let name = component(name)?;
-        let len = self.child_length(name)?;
-        let mut path = String::from_utf8(dir.local_path()?).map_err(|_| errno::EINVAL)?;
-        path.try_reserve_exact(len.saturating_sub(path.len()))
-            .map_err(|_| errno::ENOMEM)?;
-        if !path.is_empty() {
-            path.push('/');
-        }
-        path.push_str(name);
-        Ok(path)
+fn child_path(dir: &Dentry, name: &[u8]) -> Result<String, Errno> {
+    let name = component(name)?;
+    validate_name(name)?;
+    let mut path = String::from_utf8(dir.local_path()?).map_err(|_| errno::EINVAL)?;
+    path.try_reserve_exact(name.len() + 1)
+        .map_err(|_| errno::ENOMEM)?;
+    if !path.is_empty() {
+        path.push('/');
     }
+    path.push_str(name);
+    Ok(path)
 }
 
 fn component(name: &[u8]) -> Result<&str, Errno> {
@@ -311,6 +313,7 @@ fn fat_errno(error: resident_fat::Error<BlockError>) -> Errno {
     match error {
         Error::Device(error) => block_errno(error),
         Error::NotFound { .. } => errno::ENOENT,
+        Error::MoveIntoItself { .. } => errno::EINVAL,
         Error::NotADirectory { .. } => errno::ENOTDIR,
         Error::IsADirectory { .. } => errno::EISDIR,
         Error::AlreadyExists { .. } => errno::EEXIST,
@@ -318,7 +321,7 @@ fn fat_errno(error: resident_fat::Error<BlockError>) -> Errno {
         Error::Fat(FatError::DiskFull { .. })
         | Error::DirectoryFull
         | Error::NoAliasAvailable { .. } => errno::ENOSPC,
-        Error::OutOfMemory { .. } => errno::ENOMEM,
+        Error::OutOfMemory { .. } | Error::Fat(FatError::RunAllocation) => errno::ENOMEM,
         Error::Boot(BootError::UnsupportedFormat(_))
         | Error::Boot(BootError::BadGeometry(Geometry::SectorSize(_))) => errno::ENOTSUP,
         Error::BadName { .. } | Error::Boot(_) => errno::EINVAL,

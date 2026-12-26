@@ -37,24 +37,23 @@ fn child(
     entry: &resident_fat::DirEntry,
 ) -> Result<Child<FatData>, Errno> {
     let node = identity(ids, dir.cluster, entry)?;
-    let length = dir.child_length(entry.name())?;
+    validate_name(entry.name())?;
     let handle = if entry.is_directory() {
         Handle::Directory(Directory {
             cluster: entry.first_cluster(),
-            depth: dir.depth + 1,
-            length,
         })
     } else {
-        Handle::File(SpinLock::new(None))
+        Handle::File(Arc::new(SpinLock::new(None)))
     };
     Ok(Child {
         node,
         name: entry.name().as_bytes().to_vec(),
         data: FatData {
-            entry: Entry::Slot {
+            write_protected: write_protected(entry),
+            entry: SpinLock::new(Entry::Slot {
                 parent: dir.cluster,
                 index: entry.index(),
-            },
+            }),
             handle,
         },
     })
@@ -68,12 +67,9 @@ impl Backend for Fat {
         (
             ROOT,
             FatData {
-                entry: Entry::Root,
-                handle: Handle::Directory(Directory {
-                    cluster: self.root,
-                    length: 0,
-                    depth: 0,
-                }),
+                write_protected: false,
+                entry: SpinLock::new(Entry::Root),
+                handle: Handle::Directory(Directory { cluster: self.root }),
             },
         )
     }
@@ -85,7 +81,7 @@ impl Backend for Fat {
     fn exists(&self, parent: &Inode<Self>, name: &[u8]) -> Result<bool, Errno> {
         let dir = parent.data.directory()?;
         let name = component(name)?;
-        dir.child_length(name)?;
+        validate_name(name)?;
         self.checked(|vol| {
             Ok(vol
                 .filesystem
@@ -99,11 +95,11 @@ impl Backend for Fat {
     fn lookup(&self, parent: &Inode<Self>, name: &[u8]) -> Result<Child<FatData>, Errno> {
         let dir = parent.data.directory()?;
         let name = component(name)?;
-        dir.child_length(name)?;
+        validate_name(name)?;
         self.checked(|vol| {
             let entries = vol.filesystem.read_dir(dir.cluster).map_err(fat_errno)?;
             let found = entries.get(name).ok_or(errno::ENOENT)?;
-            // resident-fat opens by path. Never publish an alias whose stored
+            // resident-fat mutates by path. Never publish an alias whose stored
             // spelling would reopen a different slot (including ancestors).
             if entries.get(found.name()).map(|e| e.index()) != Some(found.index()) {
                 return Err(errno::ENOTSUP);
@@ -122,7 +118,7 @@ impl Backend for Fat {
             return Err(errno::EROFS);
         }
         let dir = parent.data.directory()?;
-        let path = dir.child_path(binding, name)?;
+        let path = child_path(binding, name)?;
         // With the default ASCII codepage, only pure 8.3 names can change
         // spelling on storage. LFN entries preserve the original UTF-8.
         let name = match resident_fat::ShortName::from_8_3(component(name)?) {
@@ -146,11 +142,12 @@ impl Backend for Fat {
                 },
                 name,
                 data: FatData {
-                    entry: Entry::Created {
+                    write_protected: false,
+                    entry: SpinLock::new(Entry::Slot {
                         parent,
-                        short: *file.short_name(),
-                    },
-                    handle: Handle::File(SpinLock::new(Some(file))),
+                        index: file.index(),
+                    }),
+                    handle: Handle::File(Arc::new(SpinLock::new(Some(file)))),
                 },
             })
         })
@@ -161,7 +158,7 @@ impl Backend for Fat {
             return Err(errno::EROFS);
         }
         let dir = parent.data.directory()?;
-        let path = dir.child_path(binding, name)?;
+        let path = child_path(binding, name)?;
         self.checked(|vol| {
             vol.identities.create(|| {
                 let cluster = vol.filesystem.create_dir(&path).map_err(fat_errno)?;
@@ -185,7 +182,7 @@ impl Backend for Fat {
         target: &Inode<Self>,
     ) -> Result<(), Errno> {
         let dir = parent.data.directory()?;
-        let path = dir.child_path(binding, name)?;
+        let path = child_path(binding, name)?;
         self.checked(|vol| {
             let fs = &mut vol.filesystem;
             let found = fs
@@ -201,17 +198,119 @@ impl Backend for Fat {
                 return Err(errno::EIO);
             }
             let key = CreatedKey::of(dir.cluster, found);
-            let result = if directory {
-                fs.remove_dir(&path)
+            if directory {
+                fs.remove_dir(&path).map_err(fat_errno)?;
             } else {
-                fs.remove(&path)
-            };
-            result.map_err(|error| match error {
-                resident_fat::Error::DirectoryFull => errno::EIO,
-                error => fat_errno(error),
-            })?;
+                vol.detached.try_reserve(1).map_err(|_| errno::ENOMEM)?;
+                let attrs = attributes(found, false);
+                let file = fs.detach(&path).map_err(fat_errno)?;
+                vol.retain_detached(target, attrs, file)?;
+            }
             vol.identities.remove(key);
             Ok(())
+        })
+    }
+
+    fn rename(
+        &self,
+        source: &Inode<Self>,
+        (from, old): (&Dentry, &[u8]),
+        parent: &Inode<Self>,
+        (to, new): (&Dentry, &[u8]),
+        target: Option<&Inode<Self>>,
+    ) -> Result<Vec<u8>, Errno> {
+        let dir = parent.data.directory()?;
+        let old_path = child_path(from, old)?;
+        let new_path = child_path(to, new)?;
+        let name = component(new)?;
+        let destination = dir.cluster;
+        self.checked(|vol| {
+            let fs = &mut vol.filesystem;
+            let Entry::Slot { parent, index } = *source.data.entry.lock() else {
+                return Err(errno::EIO);
+            };
+            let entry = fs
+                .read_dir(parent)
+                .map_err(fat_errno)?
+                .at(index)
+                .ok_or(errno::EIO)?;
+            if entry.is_directory() && entry.first_cluster() == self.root {
+                return Err(errno::EIO);
+            }
+            let old_key = CreatedKey::of(parent, entry);
+            let replaced = if let Some(target) = target {
+                let found = fs
+                    .read_dir(destination)
+                    .map_err(fat_errno)?
+                    .get(name)
+                    .ok_or(errno::EIO)?;
+                if identity(&vol.identities, destination, found)? != target.node
+                    || found.first_cluster() == self.root
+                {
+                    return Err(errno::EIO);
+                }
+                vol.detached.try_reserve(1).map_err(|_| errno::ENOMEM)?;
+                Some((
+                    target,
+                    CreatedKey::of(destination, found),
+                    attributes(found, false),
+                ))
+            } else {
+                None
+            };
+            vol.identities
+                .created
+                .try_reserve(1)
+                .map_err(|_| errno::ENOMEM)?;
+
+            let displaced = fs
+                .rename_preserving(&old_path, &new_path)
+                .map_err(fat_errno)?;
+            if let Some((target, key, attrs)) = replaced {
+                if let Some(file) = displaced {
+                    vol.retain_detached(target, attrs, file)?;
+                }
+                vol.identities.remove(key);
+            }
+            // Mutation committed. Any failure to refresh placement must latch
+            // the volume rather than allow I/O through stale slot handles.
+            let fs = &mut vol.filesystem;
+            let stored = fs
+                .read_dir(destination)
+                .map_err(|_| errno::EIO)?
+                .get(name)
+                .ok_or(errno::EIO)?;
+            let index = stored.index();
+            let key = CreatedKey::of(destination, stored);
+            let canonical = stored.name().as_bytes().to_vec();
+            vol.identities.remove(old_key);
+            let pos = vol
+                .identities
+                .created
+                .binary_search_by_key(&key, |e| e.0)
+                .err()
+                .ok_or(errno::EIO)?;
+            vol.identities.created.insert(pos, (key, source.node.id));
+            *source.data.entry.lock() = Entry::Slot {
+                parent: destination,
+                index,
+            };
+            if let Handle::File(slot) = &source.data.handle {
+                let file = fs.open_slot(destination, index).map_err(|_| errno::EIO)?;
+                *slot.lock() = Some(file);
+            }
+            Ok(canonical)
+        })
+    }
+
+    fn sync_volume(&self) -> Result<(), Errno> {
+        self.checked(|vol| {
+            let fs = &mut vol.filesystem;
+            if fs.device().is_read_only() {
+                return Ok(());
+            }
+            fs.sync().map_err(fat_errno)?;
+            fs.device_mut().sync().map_err(block_errno)
         })
     }
 
@@ -222,24 +321,48 @@ impl Backend for Fat {
     fn open(
         &self,
         inode: Arc<Inode<Self>>,
-        binding: &Dentry,
+        _binding: &Dentry,
         flags: OpenFlags,
     ) -> Result<Self::Open, Errno> {
-        if self.readonly && flags.write {
-            return Err(errno::EROFS);
+        if flags.write {
+            if self.readonly {
+                return Err(errno::EROFS);
+            }
+            if inode.data.write_protected {
+                return Err(errno::EACCES);
+            }
         }
         self.checked(|vol| {
             if let Handle::File(slot) = &inode.data.handle {
                 if slot.lock().is_some() {
                     return Ok(());
                 }
-                let path = binding.local_path()?;
-                let file = vol.filesystem.open(component(&path)?).map_err(fat_errno)?;
+                let Entry::Slot { parent, index } = *inode.data.entry.lock() else {
+                    return Err(errno::EIO);
+                };
+                let file = vol.filesystem.open_slot(parent, index).map_err(fat_errno)?;
                 *slot.lock() = Some(file);
             }
             Ok(())
         })?;
         Ok(inode)
+    }
+}
+
+impl Volume {
+    fn retain_detached(
+        &mut self,
+        inode: &Inode<Fat>,
+        attrs: Attributes,
+        file: resident_fat::File,
+    ) -> Result<(), Errno> {
+        let Handle::File(slot) = &inode.data.handle else {
+            return Err(errno::EIO);
+        };
+        *slot.lock() = Some(file);
+        *inode.data.entry.lock() = Entry::Detached(attrs);
+        self.detached.push(slot.clone());
+        Ok(())
     }
 }
 
@@ -288,9 +411,7 @@ impl FileOps for Arc<Inode<Fat>> {
                 .ok_or(errno::EOVERFLOW)?;
             // FAT has no sparse extents: write_at zero-fills every byte of a
             // gap synchronously. Bound the work hidden behind a small write.
-            if !bytes.is_empty()
-                && offset.saturating_sub(size) > crate::fs::backend::IO_CAPACITY as u64
-            {
+            if !bytes.is_empty() && offset.saturating_sub(size) > IO_CAPACITY as u64 {
                 return Err(errno::ENOTSUP);
             }
             let count = writable_prefix(fs, file, offset, end)?;
@@ -317,14 +438,7 @@ impl FileOps for Arc<Inode<Fat>> {
     }
 
     fn sync(&mut self) -> Result<(), Errno> {
-        self.backend().checked(|vol| {
-            let fs = &mut vol.filesystem;
-            if fs.device().is_read_only() {
-                return Ok(());
-            }
-            fs.sync().map_err(fat_errno)?;
-            fs.device_mut().sync().map_err(block_errno)
-        })
+        self.backend().sync_volume()
     }
 
     fn readdir(&mut self, offset: u64, out: &mut [u8]) -> Result<Progress, Errno> {
@@ -344,50 +458,52 @@ impl FileOps for Arc<Inode<Fat>> {
     }
 }
 
-fn metadata(fs: &mut Mounted, inode: &Inode<Fat>, readonly: bool) -> Result<Stat, Errno> {
-    let directory = inode.node.kind == Kind::Directory;
-    let mut attrs = Attributes::synthetic(if directory { 0o755 } else { 0o644 });
-    if readonly {
+fn write_protected(entry: &resident_fat::DirEntry) -> bool {
+    !entry.is_directory()
+        && entry
+            .attributes()
+            .contains(resident_fat::Attributes::READ_ONLY)
+}
+
+fn attributes(entry: &resident_fat::DirEntry, readonly: bool) -> Attributes {
+    let mut attrs = Attributes::synthetic(if entry.is_directory() { 0o755 } else { 0o644 });
+    if readonly || write_protected(entry) {
         attrs.permissions &= !0o222;
     }
-    let entry = match &inode.data.entry {
-        Entry::Root => None,
-        Entry::Slot { parent, index } => Some(
-            fs.read_dir(*parent)
-                .map_err(fat_errno)?
-                .at(*index)
-                .ok_or(errno::EIO)?,
+    attrs.accessed = timestamp(entry.accessed());
+    attrs.modified = timestamp(entry.modified());
+    attrs
+}
+
+fn metadata(fs: &mut Mounted, inode: &Inode<Fat>, readonly: bool) -> Result<Stat, Errno> {
+    let directory = inode.node.kind == Kind::Directory;
+    let entry = *inode.data.entry.lock();
+    let (attrs, mut size, mut first) = match entry {
+        Entry::Root => (
+            Attributes::synthetic(if readonly { 0o555 } else { 0o755 }),
+            0,
+            fs.root_cluster(),
         ),
-        Entry::Created { parent, short } => {
-            let entries = fs.read_dir(*parent).map_err(fat_errno)?;
-            let entry = entries
-                .get(&short.to_display_string())
-                .filter(|e| e.short_name() == short)
+        Entry::Slot { parent, index } => {
+            let found = fs
+                .read_dir(parent)
+                .map_err(fat_errno)?
+                .at(index)
                 .ok_or(errno::EIO)?;
-            Some(entry)
+            (
+                attributes(found, readonly),
+                found.len(),
+                found.first_cluster(),
+            )
         }
+        Entry::Detached(attrs) => (attrs, 0, 0),
     };
-    let (size, first) = if let Some(found) = entry {
-        if !directory
-            && found
-                .attributes()
-                .contains(resident_fat::Attributes::READ_ONLY)
-        {
-            attrs.permissions &= !0o222;
-        }
-        attrs.accessed = timestamp(found.accessed());
-        attrs.modified = timestamp(found.modified());
-        // The volume lease also excludes a concurrent handle checkout.
-        if let Handle::File(slot) = &inode.data.handle
-            && let Some(file) = *slot.lock()
-        {
-            (file.len(), file.first_cluster())
-        } else {
-            (found.len(), found.first_cluster())
-        }
-    } else {
-        (0, fs.root_cluster())
-    };
+    if let Handle::File(slot) = &inode.data.handle
+        && let Some(file) = slot.lock().as_ref()
+    {
+        size = file.len();
+        first = file.first_cluster();
+    }
     let size = if directory { 0 } else { size };
     let block_size = fs.boot_sector().cluster_bytes();
     if first == 0 && directory {

@@ -169,6 +169,7 @@ pub(super) fn verify(directory: &Path) -> Result<()> {
     let image = directory.join("storage-test.raw");
     let spec = format!("{}@@{OFFSET}", image.canonicalize()?.display());
     for (name, expected) in [
+        ("LIFE.BIN", b"new\0\0\0\0\0".as_slice()),
         ("REDIRECT.TXT", b"first\nsecond\n".as_slice()),
         ("COPY.TXT", b"first\nsecond\nrecovered\n".as_slice()),
         ("COMPLETED.TXT", b"completed\n".as_slice()),
@@ -181,7 +182,7 @@ pub(super) fn verify(directory: &Path) -> Result<()> {
             Some(&extracted),
         )?;
         if fs::read(&extracted)? != expected {
-            bail!("host extraction differs from production shell output in {name}");
+            bail!("host extraction differs from expected content in {name}");
         }
     }
     let output = directory.join("persist.host.bin");

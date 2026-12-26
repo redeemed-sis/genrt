@@ -1,7 +1,8 @@
 //! Bounded mount topology. Locations pair a filesystem-local binding with its mount.
 use super::{
     backend::{Backend, FileOps, Kind, NAME_MAX, Node, OpenFlags, Stat},
-    inode::{Dentry, build_path},
+    inode::{Dentry, Link, Rename, build_path},
+    slot::Slot,
 };
 use crate::{
     config::GENRT_PATH_MAX,
@@ -21,6 +22,7 @@ struct Mount {
     root: Arc<Dentry>,
     covered: Option<Location>,
     device: u64,
+    topology: Arc<Slot<()>>,
 }
 
 /// Pinned filesystem binding and the namespace attachment used to reach it.
@@ -49,43 +51,48 @@ impl Location {
     }
 
     fn parent(&self) -> Option<Location> {
-        let binding = if self.dentry.parent().is_none() {
+        let binding = if Arc::ptr_eq(&self.dentry, &self.mount.root) {
             self.mount.covered.as_ref()?
         } else {
             self
         };
         Some(Location {
             mount: binding.mount.clone(),
-            dentry: binding.dentry.parent()?.clone(),
+            dentry: binding.dentry.link()?.parent.clone(),
         })
     }
 
-    fn components(&self) -> impl Iterator<Item = &[u8]> + Clone {
-        let mut mount = self.mount.as_ref();
-        let mut entry = self.dentry.as_ref();
+    fn components(&self) -> impl Iterator<Item = Arc<Link>> {
+        let mut current = self.clone();
         core::iter::from_fn(move || {
-            if entry.parent().is_none() {
-                let covered = mount.covered.as_ref()?;
-                mount = &covered.mount;
-                entry = &covered.dentry;
+            if Arc::ptr_eq(&current.dentry, &current.mount.root) {
+                current = current.mount.covered.clone()?;
             }
-            let name = &entry.name;
-            entry = entry.parent()?;
-            Some(name.as_slice())
+            let link = current.dentry.link()?;
+            current.dentry = link.parent.clone();
+            Some(link)
         })
     }
 
     /// Reconstruct the namespace path from pinned ancestry in task context.
     /// # Returns
-    /// Owned absolute path including covering mountpoints. No backend I/O.
+    /// Owned absolute path. May sleep for a concurrent rename; no backend I/O.
     /// # Errors
-    /// ENOMEM if the bounded path allocation fails.
+    /// ENOMEM for path allocation failure; ENOENT after unlink.
     pub(crate) fn path(&self) -> Result<Vec<u8>, Errno> {
-        build_path(self.components(), true)
+        self.mount.topology.with(|_| {
+            let mut links = self.components().peekable();
+            if !Arc::ptr_eq(&self.dentry, &self.mount.root) && links.peek().is_none() {
+                return Err(errno::ENOENT);
+            }
+            build_path(links, true)
+        })
     }
 
+    // Called under topology ownership only when publishing a new name.
+    // Moving an ancestor can lengthen existing paths beyond the input limit.
     fn child_length(&self, name: &[u8]) -> Result<(), Errno> {
-        let len = self.components().map(|n| n.len() + 1).sum::<usize>();
+        let len = self.components().map(|l| l.name.len() + 1).sum::<usize>();
         if name.len() > NAME_MAX || len + 1 + name.len() > GENRT_PATH_MAX {
             return Err(errno::ENAMETOOLONG);
         }
@@ -103,24 +110,10 @@ impl Location {
             && Arc::ptr_eq(&self.dentry.inode, &other.dentry.inode)
     }
 
-    // Only borrowed pointer comparisons run under the mount table spinlock.
-    // Skip covered nodes at crossings: a nested mount is not a stale walk.
+    // Topology ownership pins every traversed parent until publication.
     fn is_ancestor_of(&self, location: &Location) -> bool {
-        let mut mount = &location.mount;
-        let mut entry = &location.dentry;
-        loop {
-            if Arc::ptr_eq(&self.mount, mount) && Arc::ptr_eq(&self.dentry, entry) {
-                return true;
-            }
-            if let Some(parent) = entry.parent() {
-                entry = parent;
-            } else if let Some(covered) = &mount.covered {
-                mount = &covered.mount;
-                entry = covered.dentry.parent().expect("non-root mountpoint");
-            } else {
-                return false;
-            }
-        }
+        core::iter::successors(Some(location.clone()), Location::parent)
+            .any(|l| Arc::ptr_eq(&self.mount, &l.mount) && Arc::ptr_eq(&self.dentry, &l.dentry))
     }
 }
 
@@ -193,6 +186,7 @@ impl Namespace {
             instance: backend,
             covered: None,
             device: 1,
+            topology: Arc::new(Slot::new(())),
         });
         let root = Location { mount, dentry };
         Ok(Self {
@@ -274,7 +268,7 @@ impl Namespace {
         if location.node().kind != Kind::Directory {
             return Err(errno::ENOTDIR);
         }
-        if location.mount.covered.is_none() && location.dentry.parent().is_none() {
+        if location.mount.covered.is_none() && Arc::ptr_eq(&location.dentry, &location.mount.root) {
             return Err(errno::EBUSY);
         }
         let root = Dentry::root(backend).map_err(|_| errno::EINVAL)?;
@@ -283,8 +277,13 @@ impl Namespace {
             root,
             covered: Some(location),
             device: 0,
+            topology: self.root.mount.topology.clone(),
         }));
-        let result = self.mounts.lock().attach(&mut point);
+        let result = self
+            .root
+            .mount
+            .topology
+            .with(|_| self.mounts.lock().attach(&mut point));
         drop(point);
         result
     }
@@ -396,17 +395,25 @@ impl Namespace {
                 }
                 _ => {}
             }
-            current.child_length(name)?;
+            if name.len() > NAME_MAX {
+                return Err(errno::ENAMETOOLONG);
+            }
             let create = flags.create && !require_directory && parts.peek().is_none();
-            let (dentry, new_file) =
+            let lookup = || {
                 current
                     .dentry
                     .inode
-                    .child(&current.dentry, name, create, flags.exclusive)?;
+                    .child(&current.dentry, name, create, flags.exclusive)
+            };
+            let (dentry, new_file) = if create {
+                current.mount.topology.with(|_| {
+                    current.child_length(name)?;
+                    lookup()
+                })?
+            } else {
+                lookup()?
+            };
             created = new_file;
-            if dentry.name != name {
-                current.child_length(&dentry.name)?;
-            }
             current = if let Some(mount) = snapshot.covering(&current, dentry.inode.node()) {
                 Location {
                     mount: mount.clone(),
@@ -433,13 +440,12 @@ impl Namespace {
         Ok((current, created))
     }
 
-    /// Reserve a removable node through backend completion, rolling back on error.
-    pub(super) fn mutate(
+    fn parent_of<'a>(
         &self,
         cwd: Location,
-        path: &[u8],
-        kind: MutationKind,
-    ) -> Result<(), Errno> {
+        path: &'a [u8],
+        mkdir: bool,
+    ) -> Result<(Location, &'a [u8]), Errno> {
         if path.is_empty() {
             return Err(errno::ENOENT);
         }
@@ -447,11 +453,7 @@ impl Namespace {
             return Err(errno::ENAMETOOLONG);
         }
         let Some(end) = path.iter().rposition(|b| *b != b'/') else {
-            return Err(if kind == MutationKind::Mkdir {
-                errno::EEXIST
-            } else {
-                errno::EBUSY
-            });
+            return Err(if mkdir { errno::EEXIST } else { errno::EBUSY });
         };
         let trimmed = &path[..=end];
         let split = trimmed
@@ -471,9 +473,58 @@ impl Namespace {
             if split == 0 { b"." } else { &path[..split] },
             OpenFlags::default(),
         )?;
-        parent.child_length(name)?;
+        Ok((parent, name))
+    }
+
+    pub(super) fn rename(
+        &self,
+        old_base: Location,
+        old_path: &[u8],
+        new_base: Location,
+        new_path: &[u8],
+    ) -> Result<(), Errno> {
+        // Resolve both parents in one topology epoch. Otherwise a concurrent
+        // move could make even rename(path, path) target two different objects.
+        self.root.mount.topology.with(|_| {
+            let (from, old) = self.parent_of(old_base, old_path, false)?;
+            let (to, new) = self.parent_of(new_base, new_path, false)?;
+            if !Arc::ptr_eq(&from.mount, &to.mount) {
+                return Err(errno::EXDEV);
+            }
+            to.child_length(new)?;
+            from.dentry.inode.rename(Rename {
+                from: &from.dentry,
+                old,
+                to: &to.dentry,
+                new,
+                directory: old_path.ends_with(b"/") || new_path.ends_with(b"/"),
+                covered: &|node| self.mounts.lock().covering(&from, node).is_some(),
+            })
+        })
+    }
+
+    /// Flush each instance once. Continue after failure, returning the first error.
+    pub(super) fn sync(&self) -> Result<(), Errno> {
+        let mounts = self.snapshot();
+        let mut result = self.root.mount.root.inode.sync_volume();
+        for mount in mounts.points.iter().flatten() {
+            result = result.and(mount.root.inode.sync_volume());
+        }
+        result
+    }
+
+    pub(super) fn mutate(
+        &self,
+        cwd: Location,
+        path: &[u8],
+        kind: MutationKind,
+    ) -> Result<(), Errno> {
+        let (parent, name) = self.parent_of(cwd, path, kind == MutationKind::Mkdir)?;
         if kind == MutationKind::Mkdir {
-            parent.dentry.inode.mkdir(&parent.dentry, name)
+            parent.mount.topology.with(|_| {
+                parent.child_length(name)?;
+                parent.dentry.inode.mkdir(&parent.dentry, name)
+            })
         } else {
             parent.dentry.inode.remove(
                 &parent.dentry,

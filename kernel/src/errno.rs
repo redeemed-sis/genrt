@@ -17,6 +17,8 @@ pub const EFAULT: Errno = 14;
 pub const EBUSY: Errno = 16;
 /// A filesystem entry already exists.
 pub const EEXIST: Errno = 17;
+/// A namespace operation cannot span mounts.
+pub const EXDEV: Errno = 18;
 pub const ENOTDIR: Errno = 20;
 pub const EISDIR: Errno = 21;
 pub const EINVAL: Errno = 22;

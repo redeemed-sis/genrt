@@ -105,6 +105,47 @@ fn execute(context: &mut ActiveContext<'_>, request: SyscallRequest) -> Result<u
                 raw & O_CLOEXEC != 0,
             )
         }
+        SYS_RENAMEAT => {
+            let old = copy_path(request.arg(1))?;
+            let new = copy_path(request.arg(3))?;
+            namespace()?.rename(
+                path_base(request.arg(0) as isize, &old)?,
+                &old,
+                path_base(request.arg(2) as isize, &new)?,
+                &new,
+            )?;
+            Ok(0)
+        }
+        SYS_TRUNCATE | SYS_FTRUNCATE => {
+            let length = u64::try_from(request.arg(1) as i64).map_err(|_| errno::EINVAL)?;
+            if request.number() == SYS_FTRUNCATE {
+                match &*process::current_fd(request.arg(0))? {
+                    Descriptor::Vfs(file) => file.truncate(length)?,
+                    Descriptor::Endpoint(_) => return Err(errno::EINVAL),
+                }
+            } else {
+                let path = copy_path(request.arg(0))?;
+                let location = namespace()?.resolve(
+                    path_base(AT_FDCWD, &path)?,
+                    &path,
+                    OpenFlags::default(),
+                )?;
+                if location.node().kind == Kind::Directory {
+                    return Err(errno::EISDIR);
+                }
+                location
+                    .open(OpenFlags {
+                        write: true,
+                        ..OpenFlags::default()
+                    })?
+                    .truncate(length)?;
+            }
+            Ok(0)
+        }
+        SYS_SYNC => {
+            namespace()?.sync()?;
+            Ok(0)
+        }
         SYS_MKDIRAT | SYS_UNLINKAT => {
             let operation = match (request.number(), request.arg(2)) {
                 (SYS_MKDIRAT, _) => MutationKind::Mkdir,
@@ -155,7 +196,15 @@ fn execute(context: &mut ActiveContext<'_>, request: SyscallRequest) -> Result<u
                 if file.location().node().kind == Kind::Directory {
                     return Err(errno::EACCES);
                 }
-                let executable = file.location().path()?;
+                // The opened image remains valid if its name disappears.
+                let executable = if request.arg(1) == 0 {
+                    match file.location().path() {
+                        Err(errno::ENOENT) => path,
+                        result => result?,
+                    }
+                } else {
+                    path
+                };
                 let args = {
                     let _copy = PreemptGuard::enter();
                     process::copy_exec_args_from_user(&executable, request.arg(1), request.arg(2))?

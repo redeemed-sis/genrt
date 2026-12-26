@@ -77,6 +77,11 @@ subject = "namespace-mutations"
 [[steps]]
 action = "expect_case"
 producer = "storage-supervisor"
+subject = "file-lifecycle"
+
+[[steps]]
+action = "expect_case"
+producer = "storage-supervisor"
 subject = "persistence"
 
 [[steps]]

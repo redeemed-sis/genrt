@@ -27,7 +27,8 @@ struct StagedProcessImage {
 
 /// Capture argv/envp into owned task-context storage before image replacement.
 /// # Arguments
-/// * `path` - Canonical path used as `argv[0]` when `argv_ptr` is null.
+/// * `path` - Fallback `argv[0]` when `argv_ptr` is null: canonical path, or
+///   the original spelling if the image was unlinked after open.
 /// * `argv_ptr` - User string-vector address, or zero for the fallback path.
 /// * `envp_ptr` - User environment-vector address, or zero for an empty vector.
 /// # Returns

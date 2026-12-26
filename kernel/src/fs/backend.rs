@@ -215,6 +215,21 @@ pub(super) trait Backend: Send + Sync + Sized + 'static {
     ) -> Result<(), Errno> {
         Err(errno::EROFS)
     }
+    /// Called within this filesystem's namespace lease. Return the actual
+    /// stored spelling (which may differ from the requested spelling).
+    fn rename(
+        &self,
+        _source: &Inode<Self>,
+        _from: (&Dentry, &[u8]),
+        _parent: &Inode<Self>,
+        _to: (&Dentry, &[u8]),
+        _target: Option<&Inode<Self>>,
+    ) -> Result<Vec<u8>, Errno> {
+        Err(errno::EROFS)
+    }
+    fn sync_volume(&self) -> Result<(), Errno> {
+        Ok(())
+    }
     fn check_search(&self, _directory: &Inode<Self>) -> Result<(), Errno> {
         Ok(())
     }

@@ -205,3 +205,9 @@
 +        bf->pos = ret;
 +        bf->len = bf->off = 0;
 +    }
+--- a/libc/include/stdio.h
++++ b/libc/include/stdio.h
+@@ -494,1 +494,2 @@
+-int   rename(const char *oldpath, const char *newpath) __picolibc_export;
++int   rename(const char *oldpath, const char *newpath) __picolibc_export;
++int   renameat(int, const char *, int, const char *) __picolibc_export;

@@ -1,6 +1,7 @@
 #include "protocol.h"
 #include "directory_case.h"
 #include <limits.h>
+#include <stdio.h>
 #include <genrt/errno.h>
 #include <string.h>
 #include <sys/mount.h>
@@ -600,7 +601,7 @@ static void relative_operations(void) {
     for (unsigned i = 0; i < 3; i++) {
         int out = openat(fd, names[i], O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
         check(out >= 3 && fcntl(out, F_GETFD) == FD_CLOEXEC
-              && unlinkat(fd, names[i], 0) == -1 && errno == EBUSY && close(out) == 0, subject);
+              && close(out) == 0, subject);
     }
     check(directory_batch(parent, "BATCH") == 0, subject);
     check(openat(fd, "A", O_CREAT | O_EXCL | O_RDWR, 0644) == -1 && errno == EEXIST
@@ -649,7 +650,7 @@ static void namespace_mutations(int writing) {
         run_path_tool("/bin/mkdir", "nested", subject);
         int fd = open("nested/long test name.txt", O_WRONLY | O_CREAT, 0644);
         check(fd >= 3 && write(fd, "abc", 3) == 3, subject);
-        check((unlink("nested/long test name.txt") == -1 && errno == EBUSY) && close(fd) == 0, subject);
+        check(close(fd) == 0, subject);
         check((rmdir("nested") == -1 && errno == ENOTEMPTY) && (unlink("nested") == -1 && errno == EISDIR), subject);
         run_path_tool("/bin/rm", "nested/long test name.txt", subject);
         run_path_tool("/bin/rmdir", "nested", subject);
@@ -713,6 +714,93 @@ static void scale_traversal(int writing) {
     gtrt_pass(PRODUCER, subject);
 }
 
+static void file_lifecycle(int writing) {
+    const char *subject = "file-lifecycle";
+    gtrt_case_start(PRODUCER, subject);
+    int base = open("/mnt/disk", O_DIRECTORY);
+    int ro = openat(base, "EXTRA", O_DIRECTORY);
+    struct stat a, b;
+    char data[8], cwd[64];
+    check(base >= 3 && ro >= 3
+          && truncate("/mnt/disk/EXTRA/seed.txt", 0) == -1 && errno == EROFS
+          && unlinkat(ro, "seed.txt", 0) == -1 && errno == EROFS
+          && renameat(ro, "seed.txt", ro, "other") == -1 && errno == EROFS
+          && renameat(ro, "seed.txt", base, "other") == -1 && errno == EXDEV
+          && renameat(base, "extra", base, "other") == -1 && errno == EBUSY
+          && close(ro) == 0, subject);
+
+    if (writing) {
+        int fd = openat(base, "LIFE.BIN", O_CREAT | O_EXCL | O_RDWR, 0600);
+        int alias = dup(fd);
+        check(fd >= 3 && alias >= 3 && write(fd, "old", 3) == 3 && fstat(fd, &a) == 0
+              && a.st_nlink == 1 && unlinkat(base, "life.bin", 0) == 0
+              && fstatat(base, "LIFE.BIN", &b, 0) == -1 && errno == ENOENT
+              && close(fd) == 0 && fstat(alias, &b) == 0 && b.st_nlink == 0
+              && b.st_ino == a.st_ino && ftruncate(alias, -1) == -1 && errno == EINVAL
+              && ftruncate(alias, 1LL << 32) == -1 && errno == EOVERFLOW
+              && ftruncate(alias, 1) == 0 && lseek(alias, 0, SEEK_CUR) == 3
+              && write(alias, "!", 1) == 1 && fsync(alias) == 0, subject);
+        int replaced = openat(base, "LIFE.BIN", O_CREAT | O_EXCL | O_RDWR, 0600);
+        check(replaced >= 3 && fstat(replaced, &b) == 0 && a.st_ino != b.st_ino
+              && write(replaced, "two", 3) == 3, subject);
+
+        check(mkdirat(base, "HERE", 0755) == 0 && mkdirat(base, "THERE", 0755) == 0
+              && mkdirat(base, "THERE/EMPTY", 0755) == 0
+              && chdir("/mnt/disk/HERE") == 0, subject);
+        int dir = open(".", O_DIRECTORY);
+        fd = open("Long source name.txt", O_CREAT | O_RDWR, 0600);
+        check(dir >= 3 && fd >= 3 && write(fd, "new", 3) == 3 && fstat(fd, &a) == 0
+              && renameat(base, "HERE", base, "HERE/loop") == -1 && errno == EINVAL
+              && renameat(base, "HERE", base, "THERE/EMPTY") == 0
+              && getcwd(cwd, sizeof(cwd)) && !strcmp(cwd, "/mnt/disk/THERE/EMPTY")
+              && fstatat(dir, "..", &a, 0) == 0 && fstatat(base, "THERE", &b, 0) == 0
+              && a.st_ino == b.st_ino && fstat(fd, &a) == 0
+              && renameat(dir, "Long source name.txt", base, "LIFE.BIN") == 0
+              && fstatat(base, "LIFE.BIN", &b, 0) == 0 && a.st_ino == b.st_ino
+              && fstat(replaced, &b) == 0 && b.st_nlink == 0
+              && lseek(replaced, 0, SEEK_SET) == 0 && read(replaced, data, 3) == 3
+              && !memcmp(data, "two", 3) && close(replaced) == 0
+              && chdir("/") == 0 && close(dir) == 0 && close(fd) == 0, subject);
+
+        check(sched_setforkaffinity(2) == 0, subject);
+        pid_t child = fork();
+        check(child >= 0, subject);
+        if (!child) {
+            if (lseek(alias, 0, SEEK_SET) || read(alias, data, 4) != 4
+                || memcmp(data, "o\0\0!", 4)) _exit(1);
+            for (int i = 0; i < 32; ++i) {
+                int input = openat(base, "LIFE.BIN", O_RDONLY);
+                if (input < 0 || read(input, data, 3) != 3 || memcmp(data, "new", 3)
+                    || close(input)) _exit(2);
+            }
+            _exit(0);
+        }
+        check(close(alias) == 0, subject);
+        for (int i = 0; i < 16; ++i) {
+            fd = openat(base, "TMP", O_CREAT | O_EXCL | O_RDWR, 0600);
+            check(fd >= 3 && write(fd, "new", 3) == 3
+                  && rename("/mnt/disk/TMP", "/mnt/disk/LIFE.BIN") == 0
+                  && close(fd) == 0, subject);
+            fd = openat(base, "TMP", O_CREAT | O_EXCL | O_RDWR, 0600);
+            check(fd >= 3 && unlinkat(base, "TMP", 0) == 0
+                  && ftruncate(fd, 8193) == 0 && close(fd) == 0, subject);
+        }
+        int status = -1;
+        check(waitpid(child, &status, 0) == child && status == 0
+              && truncate("/mnt/disk/LIFE.BIN", 8) == 0, subject);
+        errno = 0;
+        sync();
+        check(errno == 0 && genrt_syscall0(SYS_SYNC) == 0, subject);
+    }
+    int input = openat(base, "LIFE.BIN", O_RDONLY);
+    check(input >= 3 && read(input, data, 8) == 8 && !memcmp(data, "new\0\0\0\0\0", 8)
+          && ftruncate(input, 0) == -1 && errno == EBADF && close(input) == 0
+          && fstatat(base, "THERE/EMPTY", &a, 0) == 0 && S_ISDIR(a.st_mode)
+          && fstatat(base, "HERE", &a, 0) == -1 && errno == ENOENT
+          && close(base) == 0, subject);
+    gtrt_pass(PRODUCER, subject);
+}
+
 int main(void) {
     gtrt_ready(PRODUCER, SUITE);
     char phase[8] = {0};
@@ -732,6 +820,7 @@ int main(void) {
     file_exec(writing);
     relative_operations();
     namespace_mutations(writing);
+    file_lifecycle(writing);
     const char *subject = "persistence";
     gtrt_case_start(PRODUCER, subject);
     int fd = open("/mnt/disk/PERSIST.BIN", writing ? O_CREAT | O_TRUNC | O_WRONLY : O_RDONLY, 0644);

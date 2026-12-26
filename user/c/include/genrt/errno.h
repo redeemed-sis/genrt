@@ -10,6 +10,7 @@
 #define GENRT_EFAULT 14
 #define GENRT_EBUSY 16
 #define GENRT_EEXIST 17
+#define GENRT_EXDEV 18
 #define GENRT_ENOTDIR 20
 #define GENRT_EISDIR 21
 #define GENRT_EINVAL 22

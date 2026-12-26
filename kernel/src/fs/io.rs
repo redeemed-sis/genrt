@@ -111,6 +111,16 @@ impl OpenDescription {
         })
     }
 
+    pub(super) fn truncate(&self, length: u64) -> Result<(), Errno> {
+        if self.location().node().kind == Kind::Directory {
+            return Err(errno::EISDIR);
+        }
+        if !self.flags.write {
+            return Err(errno::EBADF);
+        }
+        self.state.with(|state| state.file().truncate(length))
+    }
+
     pub(super) fn sync(&self) -> Result<(), Errno> {
         self.state.with(|state| state.file().sync())
     }

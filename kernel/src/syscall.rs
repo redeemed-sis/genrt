@@ -63,6 +63,14 @@ pub const SYS_MKDIRAT: usize = 34;
 pub const SYS_UNLINKAT: usize = 35;
 /// Query or update descriptor-local close-on-exec flags.
 pub const SYS_FCNTL: usize = 36;
+/// Move or replace a binding relative to two directory descriptors.
+pub const SYS_RENAMEAT: usize = 37;
+/// Set regular-file length by path.
+pub const SYS_TRUNCATE: usize = 38;
+/// Set regular-file length through a writable descriptor.
+pub const SYS_FTRUNCATE: usize = 39;
+/// Flush all writable volumes, returning the first error.
+pub const SYS_SYNC: usize = 40;
 
 const CLOCK_MONOTONIC: isize = 1;
 const TIMER_ABSTIME: usize = 1;
@@ -170,8 +178,9 @@ fn dispatch_other(
             sys_getdents64(context, request);
             Ok(())
         }
-        SYS_FSYNC | SYS_MOUNT | SYS_OPENAT | SYS_MKDIRAT | SYS_UNLINKAT | SYS_FCNTL | SYS_LSEEK
-        | SYS_UART_RAW_OPEN | SYS_FSTAT | SYS_FSTATAT | SYS_FACCESSAT => {
+        SYS_RENAMEAT | SYS_TRUNCATE | SYS_FTRUNCATE | SYS_SYNC | SYS_FSYNC | SYS_MOUNT
+        | SYS_OPENAT | SYS_MKDIRAT | SYS_UNLINKAT | SYS_FCNTL | SYS_LSEEK | SYS_UART_RAW_OPEN
+        | SYS_FSTAT | SYS_FSTATAT | SYS_FACCESSAT => {
             fs::call::dispatch(context, request);
             Ok(())
         }
@@ -480,8 +489,7 @@ fn sys_getcwd(context: &mut ActiveContext<'_>, request: SyscallRequest) {
             return Err(errno::ERANGE);
         }
 
-        user::copy_cstr_to_user(ptr, &cwd, crate::config::GENRT_PATH_MAX + 1)
-            .map_err(user_copy_errno)?;
+        user::copy_cstr_to_user(ptr, &cwd, size).map_err(user_copy_errno)?;
         Ok(required)
     })();
     context.set_syscall_result(errno::syscall_ret(result));
