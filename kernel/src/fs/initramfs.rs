@@ -4,6 +4,7 @@ use cpio_reader::Mode;
 
 use crate::memory::vm;
 
+use super::backend::Attributes;
 use super::ramfs::{self, MountedRamfs, RamFile};
 
 const NEWC_MAGIC: &[u8] = b"070701";
@@ -42,6 +43,13 @@ pub fn mount_from_loader_region() -> Result<(), InitramfsError> {
 }
 
 pub fn mount_from_cpio_newc(image: &'static [u8]) -> Result<(), InitramfsError> {
+    ramfs::mount(parse_newc(image)?).map_err(mount_index_error)?;
+    let (file_count, dir_count) = ramfs::counts();
+    crate::info!("initramfs: mounted {file_count} files, {dir_count} directories");
+    Ok(())
+}
+
+fn parse_newc(image: &'static [u8]) -> Result<MountedRamfs, InitramfsError> {
     validate_newc_image(image)?;
 
     let mut files = Vec::new();
@@ -59,12 +67,21 @@ pub fn mount_from_cpio_newc(image: &'static [u8]) -> Result<(), InitramfsError> 
             return Err(InitramfsError::DuplicatePath);
         }
 
+        let attrs = Attributes {
+            permissions: entry.mode().bits() & 0o7777,
+            uid: entry.uid(),
+            gid: entry.gid(),
+            links: entry.nlink(),
+            accessed: 0,
+            modified: entry.mtime() as i64, // newc stores unsigned 32-bit seconds.
+        };
         match file_type(entry.mode()) {
             MODE_REGULAR_FILE => {
                 files
                     .try_reserve_exact(1)
                     .map_err(|_| InitramfsError::OutOfMemory)?;
                 files.push(RamFile {
+                    attrs,
                     path,
                     data: entry.file(),
                 });
@@ -72,7 +89,7 @@ pub fn mount_from_cpio_newc(image: &'static [u8]) -> Result<(), InitramfsError> 
             MODE_DIRECTORY => {
                 dirs.try_reserve_exact(1)
                     .map_err(|_| InitramfsError::OutOfMemory)?;
-                dirs.push(path);
+                dirs.push((path, attrs));
             }
             _ => return Err(InitramfsError::UnsupportedFileType),
         }
@@ -85,11 +102,7 @@ pub fn mount_from_cpio_newc(image: &'static [u8]) -> Result<(), InitramfsError> 
         return Err(InitramfsError::MissingInit);
     }
 
-    let fs = MountedRamfs::new(files, dirs).map_err(mount_index_error)?;
-    ramfs::mount(fs).map_err(mount_index_error)?;
-    let (file_count, dir_count) = ramfs::counts();
-    crate::info!("initramfs: mounted {file_count} files, {dir_count} directories");
-    Ok(())
+    MountedRamfs::new(files, dirs).map_err(mount_index_error)
 }
 
 pub fn init_file() -> Result<&'static [u8], InitramfsError> {
@@ -137,9 +150,9 @@ fn canonical_archive_path(name: &str) -> Result<Vec<u8>, InitramfsError> {
     Ok(out)
 }
 
-fn path_exists(files: &[RamFile], dirs: &[Vec<u8>], path: &[u8]) -> bool {
+fn path_exists(files: &[RamFile], dirs: &[(Vec<u8>, Attributes)], path: &[u8]) -> bool {
     files.iter().any(|file| file.path.as_slice() == path)
-        || dirs.iter().any(|dir| dir.as_slice() == path)
+        || dirs.iter().any(|(dir, _)| dir.as_slice() == path)
 }
 
 fn file_type(mode: Mode) -> u32 {
@@ -161,5 +174,74 @@ fn mount_index_error(err: ramfs::MountError) -> InitramfsError {
         ramfs::MountError::DuplicatePath => InitramfsError::DuplicatePath,
         ramfs::MountError::InvalidPath => InitramfsError::InvalidPath,
         ramfs::MountError::OutOfMemory => InitramfsError::OutOfMemory,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{errno, fs::vfs::Namespace};
+    use alloc::sync::Arc;
+
+    #[test]
+    fn newc_keeps_attributes_and_search_permissions_on_explicit_parents() {
+        let mut archive = Vec::new();
+        for (ino, (name, mode, data)) in [
+            ("init", 0o100755, "elf"),
+            ("bin/tool", 0o100751, "data"),
+            ("private", 0o040750, ""),
+            ("private/file", 0o100644, "secret"),
+            ("TRAILER!!!", 0, ""),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            archive.extend_from_slice(b"070701");
+            for value in [
+                ino,
+                mode,
+                11,
+                12,
+                1,
+                12345,
+                data.len(),
+                0,
+                0,
+                0,
+                0,
+                name.len() + 1,
+                0,
+            ] {
+                archive.extend_from_slice(alloc::format!("{value:08x}").as_bytes());
+            }
+            archive.extend_from_slice(name.as_bytes());
+            archive.push(0);
+            archive.resize(archive.len().next_multiple_of(4), 0);
+            archive.extend_from_slice(data.as_bytes());
+            archive.resize(archive.len().next_multiple_of(4), 0);
+        }
+        let ns = Namespace::new(Arc::new(parse_newc(archive.leak()).unwrap())).unwrap();
+        let query = |path: &[u8]| ns.resolve_query(ns.root(), path)?.stat();
+        let file = query(b"bin/tool").unwrap();
+        assert_eq!(file.size, 4);
+        assert_eq!(
+            file.attrs,
+            Attributes {
+                permissions: 0o751,
+                uid: 11,
+                gid: 12,
+                links: 1,
+                modified: 12345,
+                accessed: 0,
+            }
+        );
+        assert_eq!(file.check_access(1), Ok(()));
+        assert_eq!(file.check_access(5), Err(errno::EACCES));
+        assert_eq!(file.check_access(2), Err(errno::EROFS));
+        assert_eq!(query(b"/bin").unwrap().attrs, Attributes::synthetic(0o755));
+        assert_eq!(query(b"private").unwrap().attrs.permissions, 0o750);
+        for path in ["private/file", "private/..", "private/"] {
+            assert_eq!(query(path.as_bytes()), Err(errno::EACCES));
+        }
     }
 }

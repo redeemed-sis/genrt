@@ -59,6 +59,12 @@ pub const SYS_LSEEK: usize = 27;
 pub const SYS_UART_RAW_OPEN: usize = 28;
 /// Query or set the current image's absolute program break.
 pub const SYS_BRK: usize = 29;
+/// Read metadata from a pinned descriptor without advancing its position.
+pub const SYS_FSTAT: usize = 30;
+/// Query metadata relative to a directory descriptor or cwd.
+pub const SYS_FSTATAT: usize = 31;
+/// Check advisory access relative to a directory descriptor or cwd.
+pub const SYS_FACCESSAT: usize = 32;
 
 const CLOCK_MONOTONIC: isize = 1;
 const TIMER_ABSTIME: usize = 1;
@@ -190,7 +196,7 @@ fn dispatch_other(
             Ok(())
         }
         SYS_FSYNC | SYS_MOUNT | SYS_MKDIR | SYS_UNLINK | SYS_RMDIR | SYS_LSEEK
-        | SYS_UART_RAW_OPEN => {
+        | SYS_UART_RAW_OPEN | SYS_FSTAT | SYS_FSTATAT | SYS_FACCESSAT => {
             fs::call::dispatch(context, request);
             Ok(())
         }

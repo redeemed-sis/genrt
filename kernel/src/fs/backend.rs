@@ -27,13 +27,85 @@ pub(crate) enum Kind {
     Directory,
 }
 
-/// Basic node metadata, not a userspace ABI structure.
+/// File attributes shared by regular files and directories. No type bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Attributes {
+    pub(super) permissions: u32,
+    pub(super) uid: u32,
+    pub(super) gid: u32,
+    pub(super) links: u32,
+    pub(super) accessed: i64,
+    pub(super) modified: i64,
+}
+
+impl Attributes {
+    pub(super) const fn synthetic(permissions: u32) -> Self {
+        Self {
+            permissions,
+            uid: 0,
+            gid: 0,
+            links: 1,
+            accessed: 0,
+            modified: 0,
+        }
+    }
+
+    // The single identity has uid=gid=0 and no permission bypass.
+    pub(super) fn check(&self, requested: u32) -> Result<(), Errno> {
+        let shift = if self.uid == 0 {
+            6
+        } else if self.gid == 0 {
+            3
+        } else {
+            0
+        };
+        if (self.permissions >> shift) & requested == requested {
+            Ok(())
+        } else {
+            Err(errno::EACCES)
+        }
+    }
+}
+
+/// Backend metadata, independent of the syscall wire format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Stat {
     /// Stable node identity and kind.
     pub(crate) node: Node,
     /// Current byte size (zero is permitted for generated files).
     pub(crate) size: u64,
+    /// Allocated storage in 512-byte units, zero if unavailable.
+    pub(super) blocks: u64,
+    /// Preferred transfer size, in bytes.
+    pub(super) block_size: u32,
+    pub(super) attrs: Attributes,
+    /// Mount or media restriction, independent of the file's write bits.
+    pub(super) readonly: bool,
+}
+
+impl Stat {
+    pub(super) fn check_access(&self, mode: u32) -> Result<(), Errno> {
+        if mode & 2 != 0 && self.readonly {
+            return Err(errno::EROFS);
+        }
+        self.attrs.check(mode)
+    }
+
+    #[cfg(any(test, feature = "qemu-test-vfs"))]
+    pub(super) fn generated(node: Node, size: u64) -> Self {
+        Self {
+            node,
+            size,
+            blocks: 0,
+            block_size: IO_CAPACITY as u32,
+            readonly: false,
+            attrs: Attributes::synthetic(if node.kind == Kind::Directory {
+                0o755
+            } else {
+                0o644
+            }),
+        }
+    }
 }
 
 /// Owned immediate-child directory metadata.
@@ -180,6 +252,18 @@ impl Request {
 /// no process, scheduler or descriptor lock spans a callback. Bootstrap only
 /// uses operations known to complete without sleeping.
 pub(crate) trait Backend: Send + Sync {
+    /// Check advisory traversal permission. Synthetic directories are searchable.
+    /// # Arguments
+    /// * `directory` - Pinned directory within this instance.
+    /// # Returns
+    /// Success when searchable; the default does no I/O or allocation.
+    /// # Errors
+    /// EACCES for missing search permission or a backend lookup error.
+    fn check_search(&self, directory: Node) -> Result<(), Errno> {
+        let _ = directory;
+        Ok(())
+    }
+
     /// Return the immutable instance root.
     /// # Returns
     /// A pinned directory node, without allocation or blocking.

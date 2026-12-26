@@ -1,17 +1,20 @@
 use alloc::{sync::Arc, vec::Vec};
 
+use super::backend::Attributes;
 use crate::sync::OncePublication;
 
 /// File entry discovered in the mounted readonly ramfs.
 ///
 /// `data` borrows from the permanently reserved initramfs image; it is not
 /// copied into heap-owned storage.
-pub struct RamFile {
+pub(super) struct RamFile {
+    pub(super) attrs: Attributes,
     pub path: Vec<u8>,
     pub data: &'static [u8],
 }
 
 struct RamDir {
+    attrs: Attributes,
     path: Vec<u8>,
     entries: Vec<RamDirEntry>,
 }
@@ -80,23 +83,22 @@ impl MountedRamfs {
     /// sibling entries, or file/directory conflicts; `MountError::InvalidPath`
     /// for malformed paths; and `MountError::OutOfMemory` if boot-time index
     /// allocation fails.
-    pub fn new(
+    pub(super) fn new(
         mut files: Vec<RamFile>,
-        mut explicit_dirs: Vec<Vec<u8>>,
+        mut explicit_dirs: Vec<(Vec<u8>, Attributes)>,
     ) -> Result<Self, MountError> {
         files.sort_by(|lhs, rhs| lhs.path.cmp(&rhs.path));
         reject_duplicate_files(&files)?;
 
-        for dir in &explicit_dirs {
-            validate_absolute_path(dir)?;
+        explicit_dirs.sort_by(|a, b| a.0.cmp(&b.0));
+        if explicit_dirs.windows(2).any(|p| p[0].0 == p[1].0) {
+            return Err(MountError::DuplicatePath);
         }
-        explicit_dirs.sort();
-        reject_duplicate_paths(&explicit_dirs)?;
 
         let mut dir_paths = Vec::new();
         push_dir_path(&mut dir_paths, b"/")?;
-        for dir in explicit_dirs {
-            push_dir_with_parents(&mut dir_paths, &dir)?;
+        for (dir, _) in &explicit_dirs {
+            push_dir_with_parents(&mut dir_paths, dir)?;
         }
         for file in &files {
             push_parent_dirs(&mut dir_paths, &file.path)?;
@@ -113,7 +115,12 @@ impl MountedRamfs {
         dirs.try_reserve_exact(dir_paths.len())
             .map_err(|_| MountError::OutOfMemory)?;
         for path in dir_paths {
+            let attrs = explicit_dirs
+                .binary_search_by(|(p, _)| p.cmp(&path))
+                .map(|index| explicit_dirs[index].1)
+                .unwrap_or(Attributes::synthetic(0o755));
             dirs.push(RamDir {
+                attrs,
                 path,
                 entries: Vec::new(),
             });
@@ -403,6 +410,14 @@ impl super::backend::Backend for MountedRamfs {
         }
     }
 
+    fn check_search(&self, directory: super::backend::Node) -> Result<(), crate::errno::Errno> {
+        node_index(directory)
+            .and_then(|i| self.dirs.get(i))
+            .ok_or(crate::errno::ENOTDIR)?
+            .attrs
+            .check(1)
+    }
+
     fn execute(
         &self,
         target: super::backend::Node,
@@ -515,7 +530,17 @@ impl super::backend::Backend for MountedRamfs {
                 displacement,
                 whence,
             } => seek_position(*current, size, *displacement, *whence),
-            Operation::Stat => Ok(Reply::Stat(Stat { node, size })),
+            Operation::Stat => Ok(Reply::Stat(Stat {
+                node,
+                size,
+                readonly: true,
+                blocks: 0,
+                block_size: super::backend::IO_CAPACITY as u32,
+                attrs: match node.kind {
+                    Kind::File => self.files[index].attrs,
+                    Kind::Directory => self.dirs[index].attrs,
+                },
+            })),
             Operation::Sync => Ok(Reply::Done),
         }
     }
@@ -566,15 +591,6 @@ fn try_copy_bytes(bytes: &[u8]) -> Result<Vec<u8>, MountError> {
 fn reject_duplicate_files(files: &[RamFile]) -> Result<(), MountError> {
     for pair in files.windows(2) {
         if pair[0].path == pair[1].path {
-            return Err(MountError::DuplicatePath);
-        }
-    }
-    Ok(())
-}
-
-fn reject_duplicate_paths(paths: &[Vec<u8>]) -> Result<(), MountError> {
-    for pair in paths.windows(2) {
-        if pair[0] == pair[1] {
             return Err(MountError::DuplicatePath);
         }
     }

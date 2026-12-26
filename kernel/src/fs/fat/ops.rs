@@ -9,7 +9,7 @@ type Mounted = resident_fat::FileSystem<io::Disk>;
 /// Complete an operation under exclusive logical volume ownership, unlocked.
 /// # Arguments
 /// * `fs` - Persistent filesystem; only its default epoch clock is permitted.
-/// * `nodes` - Stable registry owning one authoritative file per node.
+/// * `nodes` - Stable registry owning one authoritative file per opened node.
 /// * `target` - Instance-local identity from the caller's pinned location.
 /// * `request` - Reusable OFD staging and operation; positions remain VFS-owned.
 /// # Returns
@@ -45,6 +45,7 @@ pub(super) fn execute(
         return Err(errno::EINVAL);
     }
     match &request.operation {
+        Operation::Stat => metadata(fs, entry, readonly).map(Reply::Stat),
         Operation::Lookup(component)
         | Operation::Create(component)
         | Operation::CreateExclusive(component)
@@ -70,8 +71,7 @@ pub(super) fn execute(
                 }
                 let key = entry_key(cluster, found)?;
                 let canonical = child_path(parent_path, found.name())?;
-                let found = found.clone();
-                let entry = register_found(fs, nodes, key, canonical, &found)?;
+                let entry = register_found(nodes, key, canonical, found)?;
                 // This mount cannot become writable, so these IDs never retire.
                 return if readonly {
                     Ok(Reply::Node(entry.node()))
@@ -94,12 +94,6 @@ pub(super) fn execute(
             };
             nodes.insert(slot, key, Handle::File(file)).pinned()
         }
-        Operation::Open(flags) => {
-            if flags.write && readonly {
-                return Err(errno::EROFS);
-            }
-            Ok(Reply::Done)
-        }
         Operation::Sync => {
             // Readonly mounts never publish FAT/FSInfo or dirty-state metadata.
             if readonly {
@@ -119,18 +113,92 @@ pub(super) fn execute(
                 .map_err(fat_errno)?
                 .iter()
                 .filter(|entry| !matches!(entry.name(), "." | ".."))
-                .nth(offset)
-                .cloned();
+                .nth(offset);
             let Some(found) = found else {
                 return Ok(Reply::Entry(None));
             };
             let name = found.name().as_bytes().to_vec();
-            let key = entry_key(*cluster, &found)?;
+            let key = entry_key(*cluster, found)?;
             let path = child_path(path, found.name())?;
-            let node = register_found(fs, nodes, key, path, &found)?.node();
+            let node = register_found(nodes, key, path, found)?.node();
             Ok(Reply::Entry(Some(DirEntry { name, node })))
         }
-        _ => file_io(fs, target, &mut entry.handle, request, readonly),
+        _ => file_io(fs, &mut entry.handle, request, readonly),
+    }
+}
+
+// The volume lease pins the directory slot and the authoritative mutable
+// handle. Read timestamps by stable short key, never by resolving a pathname.
+fn metadata(fs: &mut Mounted, entry: &Entry, readonly: bool) -> Result<Stat, Errno> {
+    let directory = entry.kind() == Kind::Directory;
+    let mut attrs = Attributes::synthetic(if directory { 0o755 } else { 0o644 });
+    if readonly {
+        attrs.permissions &= !0o222;
+    }
+    let record = if let Some(key) = entry.key {
+        let found = fs
+            .read_dir(key.parent)
+            .map_err(fat_errno)?
+            .iter()
+            .find(|candidate| candidate.short_name().as_bytes() == &key.short)
+            .ok_or(errno::EIO)?;
+        if !directory
+            && found
+                .attributes()
+                .contains(resident_fat::Attributes::READ_ONLY)
+        {
+            attrs.permissions &= !0o222;
+        }
+        attrs.accessed = timestamp(found.accessed());
+        attrs.modified = timestamp(found.modified());
+        Some(found)
+    } else {
+        None // The volume root has no parent directory entry.
+    };
+    let (size, first) = match &entry.handle {
+        Handle::Directory { cluster, .. } => (0, *cluster),
+        Handle::File(file) => (file.len(), file.first_cluster()),
+        Handle::Unopened(_) => {
+            let found = record.ok_or(errno::EIO)?;
+            (found.len(), found.first_cluster())
+        }
+    };
+    let block_size = fs.boot_sector().cluster_bytes();
+    if first == 0 && directory {
+        return Err(errno::EIO);
+    }
+    let clusters = allocated_clusters(fs, first)?;
+    let allocated = u64::from(clusters) * u64::from(block_size);
+    if allocated < u64::from(size) {
+        return Err(errno::EIO);
+    }
+    Ok(Stat {
+        node: entry.node(),
+        size: size.into(),
+        attrs,
+        readonly,
+        block_size,
+        blocks: allocated / SECTOR_SIZE as u64,
+    })
+}
+
+fn timestamp(date: resident_fat::DateTime) -> i64 {
+    // EpochClock writes this sentinel when wall time is unavailable.
+    if date == resident_fat::DateTime::EPOCH
+        || resident_fat::DateTime::new(
+            date.year,
+            date.month,
+            date.day,
+            date.hour,
+            date.minute,
+            date.second,
+            0,
+        )
+        .is_none()
+    {
+        0
+    } else {
+        date.to_unix_seconds()
     }
 }
 
@@ -143,7 +211,6 @@ fn entry_key(parent: u32, found: &resident_fat::DirEntry) -> Result<EntryKey, Er
 }
 
 fn register_found<'a>(
-    fs: &mut Mounted,
     nodes: &'a mut Registry,
     key: EntryKey,
     path: String,
@@ -160,7 +227,7 @@ fn register_found<'a>(
             path,
         }
     } else {
-        Handle::File(fs.open(&path).map_err(fat_errno)?)
+        Handle::Unopened(path)
     };
     Ok(nodes.insert(slot, key, handle))
 }
@@ -231,11 +298,19 @@ fn remove(
 
 fn file_io(
     fs: &mut Mounted,
-    target: Node,
     handle: &mut Handle,
     request: &mut Request,
     readonly: bool,
 ) -> Result<Reply, Errno> {
+    if readonly && matches!(&request.operation, Operation::Open(flags) if flags.write) {
+        return Err(errno::EROFS);
+    }
+    if let Handle::Unopened(path) = handle {
+        *handle = Handle::File(fs.open(path).map_err(fat_errno)?);
+    }
+    if matches!(request.operation, Operation::Open(_)) {
+        return Ok(Reply::Done);
+    }
     let Handle::File(file) = handle else {
         return Err(errno::EISDIR);
     };
@@ -280,7 +355,6 @@ fn file_io(
             fs.truncate(file, size).map_err(fat_errno)?;
             Ok(Reply::Done)
         }
-        Operation::Stat => Ok(Reply::Stat(Stat { node: target, size })),
         Operation::Seek {
             current,
             displacement,
@@ -288,6 +362,23 @@ fn file_io(
         } => super::super::backend::seek_position(*current, size, *displacement, *whence),
         _ => Err(errno::ENOTSUP),
     }
+}
+
+// resident-fat's chain_length collects all physical runs. Count in constant
+// space instead, bounding even a corrupt loop by the resident FAT geometry.
+fn allocated_clusters(fs: &Mounted, first: u32) -> Result<u32, Errno> {
+    if first == 0 {
+        return Ok(0);
+    }
+    let fat = fs.fat();
+    let mut cluster = first;
+    for count in 1..=fat.cluster_count() {
+        let Some(next) = fat.next(cluster).map_err(|_| errno::EIO)? else {
+            return Ok(count);
+        };
+        cluster = next;
+    }
+    Err(errno::EIO)
 }
 
 // reserve() requires room for the entire call. Clip before submitting anything
@@ -308,13 +399,7 @@ fn writable_prefix(
     if end.div_ceil(cluster) <= size.div_ceil(cluster) + free {
         return Ok((end - offset) as usize);
     }
-    let allocated = if file.first_cluster() == 0 {
-        0
-    } else {
-        fs.fat()
-            .chain_length(file.first_cluster())
-            .map_err(|_| errno::EIO)?
-    };
+    let allocated = allocated_clusters(fs, file.first_cluster())?;
     let capacity = (u64::from(allocated) + free) * cluster;
     if capacity <= offset {
         return Err(errno::ENOSPC);

@@ -15,10 +15,14 @@ fn root(directories: Vec<Vec<u8>>) -> Arc<dyn Backend> {
     Arc::new(
         MountedRamfs::new(
             vec![RamFile {
+                attrs: crate::fs::backend::Attributes::synthetic(0o644),
                 path: b"/hello".to_vec(),
                 data: b"hello",
             }],
-            directories,
+            directories
+                .into_iter()
+                .map(|p| (p, crate::fs::backend::Attributes::synthetic(0o755)))
+                .collect(),
         )
         .unwrap(),
     )
@@ -191,10 +195,13 @@ fn runtime_mount_keeps_old_locations_and_rejects_stale_publication() {
     let ns = Namespace::new(Arc::new(
         MountedRamfs::new(
             vec![RamFile {
+                attrs: crate::fs::backend::Attributes::synthetic(0o644),
                 path: b"/m/old".to_vec(),
                 data: b"old",
             }],
-            vec![b"/m/sub".to_vec(), b"/n".to_vec()],
+            [b"/m/sub".to_vec(), b"/n".to_vec()]
+                .map(|p| (p, crate::fs::backend::Attributes::synthetic(0o755)))
+                .into(),
         )
         .unwrap(),
     ))
@@ -303,6 +310,7 @@ fn traversal_retains_one_topology_snapshot_across_concurrent_mount() {
         inner: Arc::new(
             MountedRamfs::new(
                 vec![RamFile {
+                    attrs: crate::fs::backend::Attributes::synthetic(0o644),
                     path: b"/gate/m/old".to_vec(),
                     data: b"old",
                 }],
@@ -625,6 +633,7 @@ fn ramfs_validates_components_and_preserves_nonzero_inode_identity() {
     assert!(matches!(
         MountedRamfs::new(
             vec![RamFile {
+                attrs: crate::fs::backend::Attributes::synthetic(0o644),
                 path: path.clone(),
                 data: b"x"
             }],
@@ -633,7 +642,10 @@ fn ramfs_validates_components_and_preserves_nonzero_inode_identity() {
         Err(super::ramfs::MountError::InvalidPath)
     ));
     assert!(matches!(
-        MountedRamfs::new(vec![], vec![path]),
+        MountedRamfs::new(
+            vec![],
+            vec![(path, crate::fs::backend::Attributes::synthetic(0o755))]
+        ),
         Err(super::ramfs::MountError::InvalidPath)
     ));
     let ns = Namespace::new(root(vec![])).unwrap();

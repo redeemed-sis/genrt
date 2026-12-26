@@ -269,6 +269,7 @@ fn mountpoints_follow_fat_case_and_short_name_aliases() {
         Arc::new(
             MountedRamfs::new(
                 vec![RamFile {
+                    attrs: crate::fs::backend::Attributes::synthetic(0o644),
                     path: b"/visible".to_vec(),
                     data: b"mounted partition",
                 }],
@@ -386,7 +387,31 @@ fn multicluster_reopen_append_truncate_and_small_library_allocations() {
     else {
         panic!("stat");
     };
-    assert_eq!(stat.size, 8197);
+    assert_eq!((stat.size, stat.block_size, stat.blocks), (8197, 512, 17));
+    // Metadata alone must not open the file, even after reloading the volume.
+    reopened.with_volume(|volume| {
+        let index = volume.nodes.index_of(node.id).unwrap();
+        assert!(matches!(
+            volume.nodes.entries[index].as_ref().unwrap().handle,
+            Handle::Unopened(_)
+        ));
+    });
+}
+
+#[test]
+fn allocation_includes_reserved_clusters_beyond_eof() {
+    let (fs, _) = fixture();
+    fs.with_volume(|volume| {
+        volume
+            .filesystem
+            .create_with_size("reserved.bin", 1536)
+            .unwrap();
+    });
+    let node = lookup(&fs, ROOT, b"RESERVED.BIN").unwrap();
+    let Reply::Stat(stat) = perform(&fs, node, Operation::Stat).unwrap() else {
+        panic!("stat");
+    };
+    assert_eq!((stat.size, stat.blocks), (0, 3));
 }
 
 #[test]
@@ -673,6 +698,10 @@ fn readonly_mount_errors_sync_failure_and_geometry_are_explicit() {
     ));
     assert_eq!(faults.lock().unwrap().sync_count, 1);
     faults.lock().unwrap().sync = false;
+    assert!(matches!(
+        perform(&fs, node, Operation::Stat),
+        Err(errno::EIO)
+    ));
     assert!(matches!(
         execute(&fs, node, &mut Request::new(Operation::Sync)),
         Err(errno::EIO)

@@ -273,7 +273,9 @@ mod tests {
         Namespace::new(Arc::new(
             MountedRamfs::new(
                 Vec::new(),
-                vec![b"/mnt/disk/EXTRA".to_vec(), b"/mnt/other".to_vec()],
+                [b"/mnt/disk/EXTRA".to_vec(), b"/mnt/other".to_vec()]
+                    .map(|p| (p, crate::fs::backend::Attributes::synthetic(0o755)))
+                    .into(),
             )
             .unwrap(),
         ))

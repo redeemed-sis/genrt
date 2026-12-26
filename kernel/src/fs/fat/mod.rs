@@ -28,6 +28,8 @@ const ROOT: Node = Node {
 
 enum Handle {
     Directory { cluster: u32, path: String },
+    // Lookup and enumeration need identity, not an open file.
+    Unopened(String),
     File(resident_fat::File),
 }
 
@@ -50,7 +52,7 @@ impl Entry {
     fn kind(&self) -> Kind {
         match self.handle {
             Handle::Directory { .. } => Kind::Directory,
-            Handle::File(_) => Kind::File,
+            Handle::Unopened(_) | Handle::File(_) => Kind::File,
         }
     }
 

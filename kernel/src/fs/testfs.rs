@@ -474,7 +474,7 @@ impl Backend for TestFs {
                 {
                     seek_position(current, size, displacement, whence)
                 } else {
-                    Ok(Reply::Stat(Stat { node: target, size }))
+                    Ok(Reply::Stat(Stat::generated(target, size)))
                 }
             }
             Operation::Sync => {

@@ -258,8 +258,11 @@ static int inheritance(void) {
     CHECK(put(A "/shared", "abcdef") == 0);
     int fd = open(A "/shared", O_RDONLY), independent = open(A "/shared", O_RDONLY);
     CHECK(fd >= 3 && independent >= 3 && read(fd, bytes, 2) == 2 && memcmp(bytes, "ab", 2) == 0);
+    struct stat before, after;
+    CHECK(stat(A "/shared", &before) == 0 && before.st_size == 6);
     pid_t child = fork(); CHECK(child >= 0);
     if (child == 0) {
+        CHECK(fstat(fd, &after) == 0 && before.st_ino == after.st_ino && before.st_dev == after.st_dev);
         CHECK(read(fd, bytes, 2) == 2 && memcmp(bytes, "cd", 2) == 0);
         CHECK(close(fd) == 0 && chdir(B "/sub") == 0); return 0;
     }
@@ -270,7 +273,14 @@ static int inheritance(void) {
     fd = open("/.__genrt_test__/fixtures/directory", O_DIRECTORY);
     CHECK(fd >= 3 && entry(fd, "a", 1, DT_REG) == 0);
     child = fork(); CHECK(child >= 0);
-    if (child == 0) { CHECK(entry(fd, "b", 2, DT_REG) == 0); return 0; }
+    if (child == 0) {
+        int alias = dup(fd);
+        CHECK(alias >= 0 && fstat(alias, &before) == 0 && S_ISDIR(before.st_mode));
+        CHECK(fstatat(fd, ".", &after, 0) == 0 && before.st_dev == after.st_dev
+              && before.st_ino == after.st_ino && fstatat(alias, "a", &after, 0) == 0);
+        CHECK(entry(fd, "b", 2, DT_REG) == 0);
+        return 0;
+    }
     CHECK(wait_ok(child) == 0 && getdents64(fd, bytes, sizeof(bytes)) == 0 && close(fd) == 0);
     CHECK(chdir(A "/sub") == 0);
     fd = open("seed", O_RDONLY); CHECK(fd == 3 && read(fd, bytes, 2) == 2);
@@ -299,6 +309,8 @@ static int capacity(void) {
     int fds[29]; char byte;
     CHECK(put(A "/write", "preserved") == 0);
     for (int i = 0; i < 29; i++) { fds[i] = open(A "/dynamic", O_RDONLY); CHECK(fds[i] == i + 3); }
+    struct stat info;
+    CHECK(stat(A "/write", &info) == 0 && fstat(fds[0], &info) == 0 && access("/bin", X_OK) == 0);
     pid_t child = fork(); CHECK(child >= 0);
     if (child == 0) {
         char *args[] = {"sleep", "0", NULL};

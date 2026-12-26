@@ -88,14 +88,8 @@ impl Backend for Source {
                 self.counts.lock().unwrap().stats += 1;
                 match self.fault {
                     Fault::StatReply => Ok(Reply::Done),
-                    Fault::StatNode => Ok(Reply::Stat(Stat {
-                        node: ROOT,
-                        size: self.size,
-                    })),
-                    _ => Ok(Reply::Stat(Stat {
-                        node: target,
-                        size: self.size,
-                    })),
+                    Fault::StatNode => Ok(Reply::Stat(Stat::generated(ROOT, self.size))),
+                    _ => Ok(Reply::Stat(Stat::generated(target, self.size))),
                 }
             }
             Operation::Read { offset, limit } => {

@@ -20,6 +20,7 @@ use alloc::{sync::Arc, vec::Vec};
 
 const DIRENT_BUFFER_BYTES: usize = (19 + NAME_MAX + 1).next_multiple_of(8);
 
+mod metadata;
 #[cfg(test)]
 mod tests;
 
@@ -50,6 +51,7 @@ fn copy_path(ptr: usize) -> Result<Vec<u8>, Errno> {
 /// Execute on the preemptible syscall stack, keeping the original EL0 frame.
 fn execute(context: &mut ActiveContext<'_>, request: SyscallRequest) -> Result<usize, Errno> {
     match request.number() {
+        SYS_FSTAT | SYS_FSTATAT | SYS_FACCESSAT => metadata::query(request),
         SYS_UART_RAW_OPEN => {
             process::current_next_fd()?;
             let endpoint = console::open_raw(request.arg(0), request.arg(1), request.arg(2))?;

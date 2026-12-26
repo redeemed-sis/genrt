@@ -3,7 +3,7 @@
 mod lifetime;
 pub(crate) use lifetime::{NodeLife, NodePin};
 
-use super::backend::{Backend, Kind, NAME_MAX, Node, OpenFlags, Operation, Reply, Request};
+use super::backend::{Backend, Kind, NAME_MAX, Node, OpenFlags, Operation, Reply, Request, Stat};
 use crate::{
     config::GENRT_PATH_MAX,
     errno::{self, Errno},
@@ -17,6 +17,7 @@ const MAX_MOUNTS: usize = 16;
 pub(crate) struct Mount {
     pub(super) backend: Arc<dyn Backend>,
     root: Node,
+    device: u64,
 }
 
 /// Pinned mount/node reference with immutable canonical namespace ancestry.
@@ -47,6 +48,18 @@ impl Drop for LocationInner {
 }
 
 impl Location {
+    pub(super) fn device(&self) -> u64 {
+        self.0.mount.device
+    }
+
+    /// Query the pinned node without opening it or leasing an OFD.
+    pub(super) fn stat(&self) -> Result<Stat, Errno> {
+        match self.execute(&mut Request::new(Operation::Stat))? {
+            Reply::Stat(stat) if stat.node == self.node() => Ok(stat),
+            _ => Err(errno::EIO),
+        }
+    }
+
     /// Query stable node identity and type.
     /// # Returns
     /// Instance-local identity; no allocation or blocking.
@@ -141,6 +154,10 @@ impl MountTable {
         if self.len == MAX_MOUNTS {
             return Err(errno::ENOMEM);
         }
+        // Mounts are append-only. Assign the stable ID just before publication;
+        // both Arcs still belong exclusively to the attaching caller.
+        let point = Arc::get_mut(prepared.as_mut().unwrap()).unwrap();
+        Arc::get_mut(&mut point.mounted).unwrap().device = self.len as u64 + 2;
         self.points[self.len] = prepared.take();
         self.len += 1;
         Ok(true)
@@ -165,6 +182,7 @@ impl Namespace {
         let mount = Arc::new(Mount {
             backend,
             root: node,
+            device: 1,
         });
         let root = Location(Arc::new(LocationInner {
             mount,
@@ -263,6 +281,7 @@ impl Namespace {
             mounted: Arc::new(Mount {
                 backend,
                 root: node,
+                device: 0,
             }),
         }));
         let result = self.mounts.lock().attach(&mut point);
@@ -355,6 +374,22 @@ impl Namespace {
         input: &[u8],
         flags: OpenFlags,
     ) -> Result<Location, Errno> {
+        self.walk(cwd, input, flags, false)
+    }
+
+    /// Advisory queries check each visited directory, including before '..'.
+    /// Do not turn these checks into authorization for ordinary operations.
+    pub(super) fn resolve_query(&self, base: Location, path: &[u8]) -> Result<Location, Errno> {
+        self.walk(base, path, OpenFlags::default(), true)
+    }
+
+    fn walk(
+        &self,
+        cwd: Location,
+        input: &[u8],
+        flags: OpenFlags,
+        check_search: bool,
+    ) -> Result<Location, Errno> {
         if input.is_empty() {
             return Err(errno::ENOENT);
         }
@@ -384,6 +419,9 @@ impl Namespace {
         while let Some(name) = parts.next() {
             if current.node().kind != Kind::Directory {
                 return Err(errno::ENOTDIR);
+            }
+            if check_search {
+                current.backend().check_search(current.node())?;
             }
             match name {
                 b"." => continue,
@@ -419,6 +457,9 @@ impl Namespace {
         if require_directory {
             if current.node().kind != Kind::Directory {
                 return Err(errno::ENOTDIR);
+            }
+            if check_search && input.ends_with(b"/") {
+                current.backend().check_search(current.node())?;
             }
             if flags.exclusive {
                 return Err(errno::EEXIST);

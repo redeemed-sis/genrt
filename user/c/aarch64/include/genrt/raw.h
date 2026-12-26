@@ -34,6 +34,13 @@
 #define SYS_LSEEK 27
 #define SYS_UART_OPEN 28
 #define SYS_BRK 29
+#define SYS_FSTAT 30
+#define SYS_FSTATAT 31
+#define SYS_FACCESSAT 32
+
+#define GENRT_AT_FDCWD (-100L)
+#define GENRT_AT_SYMLINK_NOFOLLOW 0x100
+#define GENRT_AT_EACCESS 0x200
 
 static inline long genrt_syscall0(long nr) {
     register long x0 __asm__("x0");

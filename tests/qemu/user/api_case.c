@@ -1,6 +1,7 @@
 #include "artifact_marker.h"
 #include "affinity.h"
 #include "syscall.h"
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 #include "support_case.h"
@@ -13,7 +14,51 @@
 
 #include <string.h>
 
+static int metadata(void) {
+    const char *path = "/.__genrt_test__/fixtures/known-content";
+    struct stat file, other;
+    if (stat(path, &file) || !S_ISREG(file.st_mode) || (file.st_mode & 0777) != 0644
+        || file.st_size != 19 || file.st_nlink != 1 || file.st_blocks || file.st_rdev
+        || file.st_atime || file.st_mtime || file.st_ctime || file.st_mtim.tv_nsec
+        || file.st_uid || file.st_gid || !file.st_dev || !file.st_ino
+        || lstat(path, &other) || memcmp(&file, &other, sizeof(file))) return 10;
+    int dir = open("/.__genrt_test__/fixtures", O_DIRECTORY);
+    if (dir < 0 || fstatat(dir, "./directory/../known-content", &other, AT_SYMLINK_NOFOLLOW)
+        || other.st_ino != file.st_ino || other.st_dev != file.st_dev
+        || faccessat(dir, "known-content", R_OK, AT_EACCESS)
+        || fstatat(-1, path, &other, 0) || faccessat(-1, path, F_OK, 0)
+        || close(dir) || stat("bin/ls", &other) || access("/bin/ls", X_OK | R_OK)) return 11;
+    char component[300];
+    memset(component, 'x', sizeof component - 1);
+    component[sizeof component - 1] = 0;
+    if (access(path, R_OK | X_OK) != -1 || errno != EACCES
+        || access(path, W_OK) != -1 || errno != EROFS
+        || access("no-such", F_OK) != -1 || errno != ENOENT
+        || stat("", &other) != -1 || errno != ENOENT
+        || stat("bin/ls/", &other) != -1 || errno != ENOTDIR
+        || stat(component, &other) != -1 || errno != ENAMETOOLONG
+        || fstat(-1, &other) != -1 || errno != EBADF
+        || fstatat(-100, ".", &other, 0) != -1 || errno != EBADF
+        || faccessat(dir, ".", R_OK, 0) != -1 || errno != EBADF
+        || fstatat(1, ".", &other, 0) != -1 || errno != ENOTDIR) return 12;
+    if (fstatat(AT_FDCWD, path, &other, AT_EACCESS) != -1 || errno != EINVAL
+        || faccessat(dir, path, R_OK, AT_SYMLINK_NOFOLLOW) != -1 || errno != EINVAL
+        || access(path, 8) != -1 || errno != EINVAL
+        || fstat(1, (void *)0x6000000000UL) != -1 || errno != EFAULT
+        || access((const char *)0x6000000000UL, F_OK) != -1 || errno != EFAULT) return 13;
+    memset(&other, 0xa5, sizeof other);
+    if (genrt_syscall4(SYS_FSTATAT, GENRT_AT_FDCWD, (long)"bin/ls", (long)&other,
+                       GENRT_AT_SYMLINK_NOFOLLOW) || !S_ISREG(other.st_mode)
+        || genrt_syscall4(SYS_FSTATAT, -1, (long)path, (long)&other, 1) != -GENRT_EINVAL
+        || genrt_syscall4(SYS_FACCESSAT, -1, (long)path, R_OK, 2) != -GENRT_EINVAL
+        || genrt_syscall2(SYS_FSTAT, 0, (long)path) != -GENRT_EFAULT
+        || genrt_syscall2(SYS_FSTAT, 0, 0) != -GENRT_EFAULT) return 14;
+    return 0;
+}
+
 static int file_io(void) {
+    int result = metadata();
+    if (result) return result;
     static const char expected[] = "fixture-content-41\n";
     char data[sizeof(expected)];
     int fd = open("/.__genrt_test__/fixtures/known-content", O_RDONLY);
@@ -58,6 +103,9 @@ static int raw_descriptors(void) {
     if (fd < 0 || alias < 0 || open_test_uart() != -GENRT_EBUSY
         || !(write(1, "!", 1) == -1 && errno == EBUSY) || !(read(0, &byte, 1) == -1 && errno == EBUSY))
         return 1;
+    struct stat console, raw;
+    if (fstat(1, &console) || !S_ISCHR(console.st_mode) || fstat(alias, &raw)
+        || !S_ISCHR(raw.st_mode) || raw.st_rdev != console.st_rdev || !raw.st_rdev) return 10;
     /* No serial input in this contract. A timeout must not revoke the session. */
     if (!(read(fd, &byte, 1) == -1 && errno == ETIMEDOUT)
         || !(read(alias, &byte, 1) == -1 && errno == ETIMEDOUT)) return 9;
@@ -101,6 +149,10 @@ static int descriptors(void) {
         || read(fd, bytes, 4) != 4 || memcmp(bytes, "fixt", 4) != 0
         || read(alias, bytes, 4) != 4 || memcmp(bytes, "ure-", 4) != 0
         || dup2(alias, 1) != 1) return 1;
+    struct stat redirected, original;
+    if (fstat(1, &redirected) || !S_ISREG(redirected.st_mode) || fstat(fd, &original)
+        || redirected.st_dev != original.st_dev || redirected.st_ino != original.st_ino
+        || fstatat(fd, ".", &original, 0) != -1 || errno != ENOTDIR) return 8;
     pid_t child = fork();
     if (child < 0) return 2;
     if (child == 0) {
