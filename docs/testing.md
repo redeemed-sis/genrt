@@ -66,6 +66,25 @@ reports the instruction abort. This is a throwaway guest, not a change to
 the production kernel. Verify [Pi recovery](../arch/aarch64/platform/raspberrypi-3b-plus/README.md#panic-recovery)
 on hardware separately.
 
+### Raspberry Pi 3B+ watchdog recovery
+
+On 2026-12-28 three RAM-only FITs, each with a single injected panic,
+returned to U-Boot without manual reset. The Pi policy was `reboot` with
+`timeout_ms = 3000`. UART timestamps measure time to the first U-Boot
+banner, including firmware startup, not the watchdog countdown alone.
+
+| Start of observation | FIT SHA-256 prefix | Time to banner |
+| --- | --- | ---: |
+| Ordinary `reboot` command | `fe0cebafe3` | 2.632 s |
+| `Starting kernel`, panic after PM publication but before UART setup | `fa3f6d5a1e` | 5.766 s |
+| CPU0 fatal diagnostic at `kernel_init_thread` entry | `d123d3edb1` | 5.755 s |
+| CPU3 fatal diagnostic at `kernel_secondary_main` entry | `d4a6df1ceb` | 5.756 s |
+
+The early case produced no kernel output. Both later runs reported the
+expected hardware CPU, source location and policy. The ordinary FIT then
+booted to a working shell with both microSD partitions mounted. The
+physical `halt` policy was not tested.
+
 ## Test layers
 
 `vfs-contract` uses a four-CPU kernel with the `qemu-test-vfs` feature and a
