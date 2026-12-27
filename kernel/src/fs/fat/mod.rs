@@ -2,19 +2,18 @@
 
 mod io;
 mod ops;
-mod shared;
-pub(super) use shared::SharedDisk;
 #[cfg(test)]
 mod tests;
 
 use super::{
     backend::*,
+    block_errno,
     inode::{Dentry, Inode},
 };
 #[cfg(test)]
-use crate::block::BlockDevice;
+use crate::block::{BlockDevice, view::BlockView};
 use crate::{
-    block::{BlockError, PartitionEntry},
+    block::{BlockError, view::Claim},
     errno::{self, Errno},
     sync::{Slot, SpinLock},
 };
@@ -159,30 +158,20 @@ impl Fat {
     /// Never formats the device.
     #[cfg(test)]
     pub(crate) fn new(device: Box<dyn BlockDevice>) -> Result<Self, Errno> {
-        Self::mount(io::Disk::new(device))
+        Self::mount(BlockView::whole(device).claim().unwrap(), false)
     }
 
-    /// Mount a primary partition sharing a physical disk with other volumes.
-    /// Allocates and performs bounded I/O in ordinary IRQ-enabled task context.
+    /// Build a resident filesystem over an exclusively claimed sector view.
+    /// Sleeps for disk ownership, allocates caches and reads media in task context.
     /// # Arguments
-    /// * `parent` - Physical reservation; no driver reference escapes its lease.
-    /// * `entry` - Primary partition extent, revalidated before access.
-    /// * `readonly` - Mount-level protection in addition to media protection.
+    /// * `claim` - Held until the filesystem or failed construction drops.
+    /// * `readonly` - Mount-level write prohibition in addition to media policy.
     /// # Returns
-    /// Resident filesystem with the physical owner returned to its reservation.
+    /// Resident filesystem with the driver returned before target traversal.
     /// # Errors
-    /// Geometry/media errors as for mount. May sleep for the physical driver.
-    /// Failed mounting returns the physical owner through adapter RAII.
-    pub(crate) fn from_partition(
-        parent: Arc<SharedDisk>,
-        entry: PartitionEntry,
-        readonly: bool,
-    ) -> Result<Self, Errno> {
-        Self::mount(io::Disk::partition(parent, entry, readonly)?)
-    }
-
-    fn mount(mut disk: io::Disk) -> Result<Self, Errno> {
-        disk.acquire();
+    /// Geometry, unsupported format, allocation or device errors.
+    pub(super) fn mount(claim: Claim, readonly: bool) -> Result<Self, Errno> {
+        let mut disk = io::Disk::new(claim, readonly);
         let mut boot = [0; 512];
         resident_fat::BlockDevice::read(&mut disk, 0, &mut boot).map_err(block_errno)?;
         validate_geometry(&boot)?;
@@ -324,23 +313,6 @@ fn fat_errno(error: resident_fat::Error<BlockError>) -> Errno {
         Error::Boot(BootError::UnsupportedFormat(_))
         | Error::Boot(BootError::BadGeometry(Geometry::SectorSize(_))) => errno::ENOTSUP,
         Error::BadName { .. } | Error::Boot(_) => errno::EINVAL,
-        _ => errno::EIO,
-    }
-}
-
-/// Translate transport failures without exposing architecture details to VFS.
-/// # Arguments
-/// * `error` - Block operation failure.
-/// # Returns
-/// Stable positive errno; no allocation, I/O, locks or IRQ changes.
-pub(super) fn block_errno(error: BlockError) -> Errno {
-    match error {
-        BlockError::ReadOnly => errno::EROFS,
-        BlockError::Unsupported => errno::ENOTSUP,
-        BlockError::Timeout => errno::ETIMEDOUT,
-        BlockError::OutOfBounds | BlockError::InvalidBuffer | BlockError::TransferTooLarge => {
-            errno::EINVAL
-        }
         _ => errno::EIO,
     }
 }

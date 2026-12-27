@@ -17,8 +17,8 @@ pub(crate) mod testfs;
 mod tests;
 pub mod vfs;
 
-/// Mount devfs and procfs on the initramfs root and retain disks in the init task.
-/// Discovery runs with IRQs enabled outside shared locks. No partition I/O,
+/// Mount devfs and procfs on the initramfs root and register disks in the init task.
+/// Discovery runs with IRQs enabled outside shared locks. No
 /// disk filesystem construction or mount configuration parsing occurs here.
 /// # Returns
 /// Success with initramfs, devfs and procfs (plus feature-gated test fixtures).
@@ -36,9 +36,28 @@ pub(crate) fn initialize_namespace() -> Result<(), crate::errno::Errno> {
     procfs::initialize(&mut namespace)?;
     // SAFETY: called once in ordinary initialization task context, after the
     // allocator, runtime mappings, CPU registry and local IRQ setup are live.
-    let count = usize::try_from(unsafe { arch_storage_init() }).map_err(|_| errno::EIO)?;
-    mounts::register(count)?;
+    if unsafe { arch_storage_init() } < 0 {
+        return Err(errno::EIO);
+    }
     #[cfg(feature = "qemu-test-vfs")]
     testfs::install(&mut namespace)?;
     namespace.publish()
+}
+
+/// Translate transport failures without exposing architecture details to VFS.
+/// # Arguments
+/// * `error` - Block operation failure.
+/// # Returns
+/// Stable positive errno; no allocation, I/O, locks or IRQ changes.
+fn block_errno(error: crate::block::BlockError) -> crate::errno::Errno {
+    use crate::{block::BlockError, errno};
+    match error {
+        BlockError::ReadOnly => errno::EROFS,
+        BlockError::Unsupported => errno::ENOTSUP,
+        BlockError::Timeout => errno::ETIMEDOUT,
+        BlockError::OutOfBounds | BlockError::InvalidBuffer | BlockError::TransferTooLarge => {
+            errno::EINVAL
+        }
+        _ => errno::EIO,
+    }
 }

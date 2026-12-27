@@ -451,7 +451,7 @@ pub extern "C" fn arch_counter_now() -> u64 {
     timer::counter()
 }
 
-/// Discover storage and transfer a driver to the generic boot-device registry.
+/// Discover storage and publish drivers through the kernel device registry.
 ///
 /// Call once on CPU0 from the ordinary kernel init thread, after runtime VM and
 /// heap initialization and before namespace publication. May allocate/map during

@@ -2,6 +2,9 @@
 //! Only slot transfers hold a spinlock. Published entries keep their identity
 //! and remain available throughout this boot.
 
+mod disk;
+pub use disk::register_disk;
+
 use crate::{
     errno::{self, Errno},
     sync::{OncePublication, Slot},
@@ -116,7 +119,13 @@ pub(crate) struct Registration {
     pub(crate) id: DeviceId,
     pub(crate) kind: DeviceKind,
     pub(crate) access: Access,
-    pub(crate) driver: Arc<dyn Device>,
+    pub(crate) driver: Driver,
+}
+
+/// A block class alone does not grant filesystem access to a sector device.
+pub(crate) enum Driver {
+    Device(Arc<dyn Device>),
+    Storage(Arc<crate::block::view::BlockView>),
 }
 
 /// A consistent prefix of publication order is visible to each reader.
@@ -198,6 +207,17 @@ impl Registry {
         kind: DeviceKind,
         access: Access,
         driver: Arc<dyn Device>,
+    ) -> Result<(), Errno> {
+        self.publish(name, id, kind, access, Driver::Device(driver))
+    }
+
+    fn publish(
+        &self,
+        name: &str,
+        id: DeviceId,
+        kind: DeviceKind,
+        access: Access,
+        driver: Driver,
     ) -> Result<(), Errno> {
         // Host threads have no kernel CPU binding or IRQ state.
         #[cfg(not(test))]

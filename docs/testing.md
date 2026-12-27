@@ -52,12 +52,13 @@ The test backend and fixtures are absent from production builds. Host tests
 cover mount registration, seeking, synchronization, metadata and failures.
 Production userspace and shell cases remain regression checks.
 
-[devfs](../kernel/src/fs/README.md#device-nodes) has two QEMU checks.
-`userspace-contract` uses the production kernel and checks that `/dev` is a
+[devfs](../kernel/src/fs/README.md#device-nodes) is covered by three QEMU contracts.
+`userspace-contract` boots diskless and checks that `/dev` is a
 distinct empty filesystem. The `devfs` step of `vfs-contract` exercises
 `/dev/test-char` and `/dev/test-block`, including a blocked reader and peer
 writer on different CPUs, raw and libc directory types, stat and device
 numbers, dup/dup2/fork offsets, rejected mutations and captured `ls -l`.
+The `raw-devices` step of `storage-contract` exercises production block nodes.
 Host tests cover registration races, session release and staging reuse.
 
 [procfs](../kernel/src/fs/README.md#generated-files) is checked without a
@@ -105,7 +106,10 @@ cargo xtask test-aarch64 --case vfs-contract
 ```
 
 `storage-contract` uses production block/FAT code and a four-CPU topology.
-Its supervisor, configuration/phase inputs and newly formatted disk are test fixtures.
+Its supervisor, configuration and two disks are test fixtures. The guest
+compares mounted and raw views of the first disk and reads a known pattern
+from `/dev/disk1p3`, including unaligned multi-batch reads, copyout failure
+and EOF. The host verifies that the entire second image remains unchanged.
 It checks mount traversal, host-seeded content, create/read/write/append/truncate,
 multi-batch I/O, fsync, shared fork/dup offsets and concurrent independent append.
 See [FAT measurements](storage.md#sequential-io-measurements) for the opt-in

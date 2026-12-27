@@ -5,12 +5,9 @@
 //! both request size and completion waits. Errors may follow partial transfers;
 //! callers must not assume failed writes were rolled back.
 
-use alloc::boxed::Box;
-
-use crate::sync::SpinLock;
-
 mod mbr;
-pub use mbr::{Mbr, PartitionDevice, PartitionEntry};
+pub(crate) mod view;
+pub use mbr::{Mbr, PartitionEntry};
 
 /// Fixed logical sector size of this interface, in bytes.
 pub const SECTOR_SIZE: usize = 512;
@@ -132,42 +129,6 @@ pub fn validate_transfer(capacity: u64, sector: u64, bytes: usize) -> Result<usi
 
 /// Maximum number of boot-discovered disks, in firmware discovery order.
 pub const MAX_BOOT_DEVICES: usize = 32;
-
-static BOOT_DEVICES: SpinLock<[Option<Box<dyn BlockDevice>>; MAX_BOOT_DEVICES]> =
-    SpinLock::new([const { None }; MAX_BOOT_DEVICES]);
-
-/// Transfer a boot device into the staging registry, with no I/O or allocation.
-///
-/// Call only from ordinary initialization thread context, before namespace
-/// publication. The short lock moves ownership only and preserves IRQ state.
-/// # Arguments
-/// * `device` - Exclusive driver owner with all request storage preallocated.
-/// # Returns
-/// Success after ownership transfers to the registry.
-/// # Errors
-/// Returns the original `device` unchanged when the registry is full; it
-/// is neither destroyed nor used under the registry lock.
-pub fn install_boot_device(device: Box<dyn BlockDevice>) -> Result<(), Box<dyn BlockDevice>> {
-    let mut slots = BOOT_DEVICES.lock();
-    let Some(slot) = slots.iter_mut().find(|slot| slot.is_none()) else {
-        return Err(device);
-    };
-    *slot = Some(device);
-    Ok(())
-}
-
-/// Extract all staged disks for filesystem initialization outside all locks.
-///
-/// Ordinary-thread only; does not allocate, perform I/O, or change IRQ state.
-/// # Returns
-/// Firmware-ordered owners, with empty trailing slots (all empty if consumed
-/// or diskless). The lock releases before any owner can be used or destroyed.
-pub(crate) fn take_boot_devices() -> [Option<Box<dyn BlockDevice>>; MAX_BOOT_DEVICES] {
-    core::mem::replace(
-        &mut *BOOT_DEVICES.lock(),
-        [const { None }; MAX_BOOT_DEVICES],
-    )
-}
 
 #[cfg(test)]
 mod tests;

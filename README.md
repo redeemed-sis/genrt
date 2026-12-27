@@ -171,7 +171,7 @@ and [docs/releases.md](docs/releases.md).
   and partition 2 read-write at `/mnt/disk/DATA`. No dynamic unmount.
 - The kernel mounts [devfs](kernel/src/fs/README.md#device-nodes) and
   [procfs](kernel/src/fs/README.md#generated-files) before userspace starts.
-  Production disks and UART do not yet expose device nodes.
+  Disks and primary MBR partitions support read-only raw access via `/dev`.
 - Raw UART stdin rather than a terminal/TTY subsystem.
 - Fixed bootstrap heap and limited kernel VM mapping granularity.
 - x86_64 and RISC-V ports are structural placeholders, not active targets.

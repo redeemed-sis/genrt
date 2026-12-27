@@ -64,6 +64,6 @@ pub(super) fn init(r: pi::Resources, clocks: firmware::ClockLimits) -> Result<i3
         device.is_read_only(),
         bus_hz
     );
-    kernel::block::install_boot_device(device).map_err(|_| BlockError::Io)?;
+    kernel::device::register_disk(0, 0, device).map_err(|_| BlockError::Io)?;
     Ok(1)
 }

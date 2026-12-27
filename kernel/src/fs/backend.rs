@@ -238,6 +238,9 @@ pub(super) trait Backend: Send + Sync + Sized + 'static {
     fn check_search(&self, _directory: &Inode<Self>) -> Result<(), Errno> {
         Ok(())
     }
+    fn block_view(&self, _inode: &Inode<Self>) -> Option<Arc<crate::block::view::BlockView>> {
+        None
+    }
     fn stat(&self, inode: &Inode<Self>) -> Result<Stat, Errno>;
     fn open(
         &self,
@@ -252,8 +255,12 @@ pub(super) trait Backend: Send + Sync + Sized + 'static {
 pub(super) trait FileOps: Send + 'static {
     // Admission before staging growth. Reads may be short; reject rather
     // than clip writes so a provider never receives a partial command.
-    fn transfer_len(&self, _write: bool, requested: usize) -> Result<usize, Errno> {
+    fn transfer_len(&self, _offset: u64, _write: bool, requested: usize) -> Result<usize, Errno> {
         Ok(requested)
+    }
+    // Streams cannot retry a read if the destination failed validation.
+    fn consumes_input(&self) -> bool {
+        false
     }
     fn read(&mut self, _offset: u64, _out: &mut [u8]) -> Result<Progress, Errno> {
         Err(errno::ENOTSUP)

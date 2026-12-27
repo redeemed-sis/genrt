@@ -133,13 +133,13 @@ initramfs as data without changing the kernel entry PC. QEMU command preview,
 interactive run, debug, and test paths share the same artifact model.
 
 `build-aarch64`, `run-aarch64`, `debug-aarch64` and `qemu-cmd --arch aarch64`
-accept `--disk <existing.raw>`. Validation requires a sector-aligned regular
-file. Modern virtio-mmio attachment arguments are shared with DTB generation;
-disk-bearing DTBs have distinct names. Attachment never creates or formats a disk.
+accept repeated `--disk <existing.raw>` in guest discovery order. Images must
+be distinct sector-aligned regular files. Modern virtio-mmio attachment
+arguments are shared with DTB generation; filenames distinguish disk counts. Attachment never creates or formats a disk.
 Without the option, canonical diskless arguments and release launcher behavior
-remain unchanged. `storage-contract` alone creates an explicitly owned test
-fixture, seeds 4352 small files for traversal using private disk staging,
-and verifies two-boot persistence through mtools/fsck.
+remain unchanged. `storage-contract` creates two private images, checks raw
+reads against known bytes, seeds 4352 small files for traversal and verifies
+two-boot persistence through mtools/fsck.
 See [storage](../../docs/storage.md).
 
 `cargo xtask build-fat-bench` builds the [standalone FAT benchmark](../../docs/storage.md#sequential-io-measurements)

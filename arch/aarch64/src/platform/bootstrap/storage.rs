@@ -21,7 +21,7 @@ const MMIO_MAPPING_SIZE: usize = 2 * 1024 * 1024;
 /// # Arguments
 /// * `tree` - Shared resident firmware reader retained by early high-side boot.
 /// # Returns
-/// Number of block owners installed in the bounded boot registry, or zero.
+/// Number of physical disks published in the device registry, or zero.
 /// # Errors
 /// Returns `()` for repeated initialization, invalid/conflicting resources,
 /// enabled device interrupts, mapping/driver failure or a full registry.
@@ -40,7 +40,8 @@ pub(super) fn init(tree: &RuntimeDtb<'_>) -> Result<i32, ()> {
         .map_err(|_| ())?;
     virtio_block::configure_dma(device);
     let mut count = 0;
-    for candidate in candidates.as_slice() {
+    // Count empty transports as controller slots, but not as discovered disks.
+    for (unit, candidate) in candidates.as_slice().iter().enumerate() {
         let base = NonNull::new(vm::phys_to_virt(candidate.base) as *mut u8).ok_or(())?;
         #[cfg(any(feature = "qemu-test-kernel-runtime", feature = "qemu-test-smp-boot"))]
         {
@@ -60,7 +61,7 @@ pub(super) fn init(tree: &RuntimeDtb<'_>) -> Result<i32, ()> {
         if let Some(device) =
             unsafe { virtio_block::probe(base, candidate.size) }.map_err(|_| ())?
         {
-            kernel::block::install_boot_device(device).map_err(|_| ())?;
+            kernel::device::register_disk(count as usize, unit as u32, device).map_err(|_| ())?;
             count += 1;
         }
     }

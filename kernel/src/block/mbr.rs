@@ -1,6 +1,4 @@
-use alloc::boxed::Box;
-
-use super::{BlockDevice, BlockError, SECTOR_SIZE, validate_transfer};
+use super::{BlockDevice, BlockError, SECTOR_SIZE};
 
 /// One validated primary MBR partition; all addresses are in 512-byte sectors.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -90,86 +88,5 @@ impl Mbr {
     /// A borrowed array with `None` for empty primary entries.
     pub fn entries(&self) -> &[Option<PartitionEntry>; 4] {
         &self.entries
-    }
-
-    /// Select the first type 0x0b/0x0c entry in table order, ignoring active flag.
-    /// Allocation-free; does not inspect or mount filesystem content.
-    /// # Returns
-    /// A copied FAT32 entry, or `None` if no primary FAT32 partition exists.
-    pub fn first_fat32(&self) -> Option<PartitionEntry> {
-        self.entries
-            .iter()
-            .flatten()
-            .find(|p| matches!(p.partition_type, 0x0b | 0x0c))
-            .copied()
-    }
-}
-
-/// Exclusive parent owner exposing only a checked partition-relative extent.
-pub struct PartitionDevice {
-    device: Box<dyn BlockDevice>,
-    entry: PartitionEntry,
-}
-
-impl PartitionDevice {
-    /// Wrap a parent, checking the extent even for manually constructed entries.
-    /// No allocation or I/O; ordinary-thread only because failure drops parent.
-    /// # Arguments
-    /// * `device` - Parent owner, consumed on both success and failure.
-    /// * `entry` - Nonempty primary partition extent to expose.
-    /// # Returns
-    /// A new owner with capacity exactly `entry.sectors`.
-    /// # Errors
-    /// Returns [`BlockError::OutOfBounds`] for zero start/length, overflow, or an
-    /// extent beyond the parent's capacity. No I/O is submitted.
-    pub fn new(device: Box<dyn BlockDevice>, entry: PartitionEntry) -> Result<Self, BlockError> {
-        if entry.start_lba == 0
-            || entry.sectors == 0
-            || entry
-                .start_lba
-                .checked_add(entry.sectors)
-                .is_none_or(|end| end > device.capacity_sectors())
-        {
-            return Err(BlockError::OutOfBounds);
-        }
-        Ok(Self { device, entry })
-    }
-
-    fn translate(&self, sector: u64, bytes: usize) -> Result<u64, BlockError> {
-        validate_transfer(self.entry.sectors, sector, bytes)?;
-        self.entry
-            .start_lba
-            .checked_add(sector)
-            .ok_or(BlockError::OutOfBounds)
-    }
-}
-
-impl BlockDevice for PartitionDevice {
-    fn capacity_sectors(&self) -> u64 {
-        self.entry.sectors
-    }
-
-    fn is_read_only(&self) -> bool {
-        self.device.is_read_only()
-    }
-
-    fn read_sectors(&mut self, sector: u64, buffer: &mut [u8]) -> Result<(), BlockError> {
-        let absolute = self.translate(sector, buffer.len())?;
-        if buffer.is_empty() {
-            return Ok(());
-        }
-        self.device.read_sectors(absolute, buffer)
-    }
-
-    fn write_sectors(&mut self, sector: u64, buffer: &[u8]) -> Result<(), BlockError> {
-        let absolute = self.translate(sector, buffer.len())?;
-        if buffer.is_empty() {
-            return Ok(());
-        }
-        self.device.write_sectors(absolute, buffer)
-    }
-
-    fn sync(&mut self) -> Result<(), BlockError> {
-        self.device.sync()
     }
 }

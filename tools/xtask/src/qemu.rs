@@ -41,8 +41,8 @@ pub(crate) struct Config {
     pub(crate) wait_for_gdb: bool,
     /// QEMU action selected for a guest system reset.
     pub(crate) reset_behavior: ResetBehavior,
-    /// Optional pre-existing raw disk; never implicitly formatted.
-    pub(crate) disk: Option<PathBuf>,
+    /// Existing raw disks in guest discovery order; never implicitly formatted.
+    pub(crate) disks: Vec<PathBuf>,
 }
 
 impl Config {
@@ -64,7 +64,7 @@ impl Config {
             cpu_count: artifacts.cpu_count(),
             wait_for_gdb: false,
             reset_behavior: ResetBehavior::Reset,
-            disk: artifacts.disk().map(Path::to_path_buf),
+            disks: artifacts.disks().to_vec(),
         }
     }
 
@@ -106,7 +106,7 @@ impl Config {
         if self.wait_for_gdb {
             command.args(["-S", "-s"]);
         }
-        append_disk(&mut command, self.disk.as_deref());
+        append_disks(&mut command, &self.disks);
         command
     }
 
@@ -148,28 +148,66 @@ pub(crate) fn validate_disk(path: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// Append exactly the same modern virtio-mmio block attachment to dump and run.
+/// Validate distinct images without modifying them.
+/// # Arguments
+/// * `paths` - Existing raw images in guest discovery order.
+/// # Returns
+/// Canonical paths for QEMU, possibly empty.
+/// # Errors
+/// Invalid image or duplicate image (including hard links on Unix).
+pub(crate) fn validate_disks(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let mut disks = Vec::with_capacity(paths.len());
+    #[cfg(unix)]
+    let mut identities = std::collections::HashSet::new();
+    for path in paths {
+        let disk = validate_disk(path)?;
+        #[cfg(unix)]
+        let duplicate = {
+            use std::os::unix::fs::MetadataExt;
+            let info = disk.metadata()?;
+            !identities.insert((info.dev(), info.ino()))
+        };
+        #[cfg(not(unix))]
+        let duplicate = disks.contains(&disk);
+        if duplicate {
+            bail!("duplicate --disk image {}", disk.display());
+        }
+        disks.push(disk);
+    }
+    Ok(disks)
+}
+
+/// Append the same modern virtio-mmio block attachments to dump and run.
 /// # Arguments
 /// * `command` - QEMU command being constructed.
-/// * `disk` - Validated raw image; none leaves diskless arguments unchanged.
+/// * `disks` - Validated images; an empty slice leaves diskless arguments unchanged.
 /// # Returns
 /// Nothing. JSON filenames prevent commas/options in paths becoming QEMU syntax.
-pub(crate) fn append_disk(command: &mut Command, disk: Option<&Path>) {
-    if let Some(disk) = disk {
-        command.args(["-global", "virtio-mmio.force-legacy=false"]);
+pub(crate) fn append_disks(command: &mut Command, disks: &[PathBuf]) {
+    if disks.is_empty() {
+        return;
+    }
+    command.args(["-global", "virtio-mmio.force-legacy=false"]);
+    // QEMU virt assigns the highest free MMIO slot first. Its DTB lists
+    // them lowest first, so attach in reverse to preserve --disk order.
+    for (index, disk) in disks.iter().enumerate().rev() {
+        let file = format!("genrt-file-{index}");
+        let name = format!("genrt-disk-{index}");
         command.arg("-blockdev").arg(
             serde_json::json!({
-                "driver": "file", "node-name": "genrt-file", "filename": disk,
+                "driver": "file", "node-name": file, "filename": disk,
             })
             .to_string(),
         );
         command.arg("-blockdev").arg(
             serde_json::json!({
-                "driver": "raw", "node-name": "genrt-disk", "file": "genrt-file",
+                "driver": "raw", "node-name": name, "file": file,
             })
             .to_string(),
         );
-        command.args(["-device", "virtio-blk-device,drive=genrt-disk"]);
+        command
+            .arg("-device")
+            .arg(format!("virtio-blk-device,drive={name}"));
     }
 }
 
@@ -193,13 +231,15 @@ mod tests {
     fn disk_dump_and_launch_share_json_attachment_and_diskless_stays_unchanged() {
         let disk = PathBuf::from("/tmp/disk,unsafe=on with 'quotes'.raw");
         let plain = Aarch64Artifacts::for_cpu_count(Profile::Debug, 4);
-        let attached = plain.clone().with_disk(Some(disk.clone()));
+        let attached = plain
+            .clone()
+            .with_disks(vec!["first.raw".into(), disk.clone()]);
         assert_ne!(plain.dtb(), attached.dtb());
         let normal = Config::from_artifacts(&plain, PathBuf::from("init.cpio"));
         assert!(!normal.command().get_args().any(|arg| arg == "-blockdev"));
         let config = Config::from_artifacts(&attached, PathBuf::from("init.cpio"));
         let mut dump = Command::new("qemu-system-aarch64");
-        append_disk(&mut dump, attached.disk());
+        append_disks(&mut dump, attached.disks());
         let expected = dump.get_args().collect::<Vec<_>>();
         let launched = config.command();
         let actual = launched.get_args().collect::<Vec<_>>();
@@ -208,6 +248,11 @@ mod tests {
             serde_json::from_str(expected[3].to_str().unwrap()).unwrap();
         assert_eq!(filename["filename"], disk.to_str().unwrap());
         assert_eq!(filename["driver"], "file");
+        assert_eq!(filename["node-name"], "genrt-file-1");
+        assert_eq!(
+            expected.last().unwrap(),
+            &"virtio-blk-device,drive=genrt-disk-0"
+        );
     }
 
     #[test]
@@ -220,6 +265,12 @@ mod tests {
         let original = [0x71; 512];
         std::fs::write(&path, original).unwrap();
         assert_eq!(validate_disk(&path).unwrap(), path.canonicalize().unwrap());
+        #[cfg(unix)]
+        {
+            let alias = root.join("alias.raw");
+            std::fs::hard_link(&path, &alias).unwrap();
+            assert!(validate_disks(&[path.clone(), alias]).is_err());
+        }
         assert_eq!(std::fs::read(&path).unwrap(), original);
         std::fs::write(&path, [0; 513]).unwrap();
         assert!(validate_disk(&path).is_err());

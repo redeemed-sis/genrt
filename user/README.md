@@ -247,7 +247,8 @@ are available. See the [startup ABI](c/aarch64/README.md),
 programs and this data into a deterministic readonly `newc` archive. `/init` is
 the system initializer by default; the shell resides at `/bin/shell`.
 The kernel mounts [devfs](../kernel/src/fs/README.md#device-nodes) at `/dev`
-before `/init`; the disk selectors below are not openable device nodes.
+before `/init`. Disk and partition paths support read-only raw access, seek
+and byte-capacity queries through `stat` or `fstat`.
 `user/initramfs/etc/fstab` requests `/dev/disk0p1` read-only at `/mnt/disk`
 and `/dev/disk0p2` read-write at `/mnt/disk/DATA`. Diskless boot continues
 with warnings; use an empty or comments-only fstab to omit these attempts.
@@ -276,7 +277,7 @@ does not set the userspace PC.
 - Writable FAT32 mounts on QEMU and Pi support ordinary file I/O and
   `fsync(fd)` through `<unistd.h>`. File requests are not capped at 1024 bytes;
   short results still require the usual retry loop. See [storage](../docs/storage.md).
-- `<sys/mount.h>` exposes the Linux-shaped genrt subset: partition selectors,
+- `<sys/mount.h>` exposes the Linux-shaped genrt subset: partition paths,
   absolute existing targets, `vfat`/`fat32`, flags zero or `MS_RDONLY`, NULL data.
   It returns direct negative errno, not libc `errno`. Mount changes are global;
   no credentials/privilege enforcement or unmount is implemented.

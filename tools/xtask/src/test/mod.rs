@@ -127,10 +127,10 @@ pub(crate) fn run(options: Options) -> Result<()> {
 
     for mut case in selected {
         let storage_case = matches!(case.init, cases::InitImage::StorageWrite);
-        let disk = if storage_case {
-            Some(storage::prepare(&options.artifacts_dir.join(&case.name))?)
+        let disks = if storage_case {
+            storage::prepare(&options.artifacts_dir.join(&case.name))?
         } else {
-            None
+            Vec::new()
         };
         if options.wake_profile && !case.kernel_features.iter().any(|f| f == "wake-profile") {
             case.kernel_features.push("wake-profile".to_owned());
@@ -159,8 +159,8 @@ pub(crate) fn run(options: Options) -> Result<()> {
             let reusable = last_kernel.as_ref().is_some_and(
                 |(last_profile, log_level, features, cpu_count, artifacts)| {
                     *last_profile == profile
-                        && disk.is_none()
-                        && artifacts.disk().is_none()
+                        && disks.is_empty()
+                        && artifacts.disks().is_empty()
                         && log_level == &case.log_level
                         && features == &case.kernel_features
                         && *cpu_count == case.cpu_count
@@ -173,12 +173,12 @@ pub(crate) fn run(options: Options) -> Result<()> {
                     .map(String::as_str)
                     .collect::<Vec<_>>();
                 let log_level = parse_log_level(&case.log_level)?;
-                let artifacts = workflow::build_aarch64_with_disk(
+                let artifacts = workflow::build_aarch64_with_disks(
                     profile,
                     Some(log_level),
                     &features,
                     case.cpu_count,
-                    disk.as_deref(),
+                    &disks,
                 )?;
                 last_kernel = Some((
                     profile,

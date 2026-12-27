@@ -96,12 +96,12 @@ pub(crate) fn dispatch(cli: Cli) -> Result<()> {
             profile,
             cpus,
             wake_profile,
-        } => build_aarch64_with_disk(
+        } => build_aarch64_with_disks(
             profile,
             log_level,
             profile_features(wake_profile),
             cpus,
-            disk.as_deref(),
+            &disk,
         )
         .map(|_| ()),
         Commands::BuildUartTransferLoad => {
@@ -426,17 +426,17 @@ fn qemu_cmd(
     profile: Profile,
     cpu_count: usize,
     wake_profile: bool,
-    disk: Option<PathBuf>,
+    disk: Vec<PathBuf>,
 ) -> Result<()> {
-    if disk.is_some() && !matches!(arch, Arch::Aarch64) {
+    if !disk.is_empty() && !matches!(arch, Arch::Aarch64) {
         bail!("--disk is supported only for --arch aarch64");
     }
     match arch {
         Arch::Aarch64 => {
             validate_qemu_cpu_count(cpu_count)?;
-            let disk = disk.as_deref().map(qemu::validate_disk).transpose()?;
-            let artifacts =
-                Aarch64Artifacts::for_composition(profile, cpu_count, wake_profile).with_disk(disk);
+            let disk = qemu::validate_disks(&disk)?;
+            let artifacts = Aarch64Artifacts::for_composition(profile, cpu_count, wake_profile)
+                .with_disks(disk);
             let initramfs = match initramfs {
                 Some(path) => {
                     validate_initramfs_payload(&path)?;
@@ -529,32 +529,32 @@ pub(crate) fn build_aarch64_for_cpus(
     extra_features: &[&str],
     cpu_count: usize,
 ) -> Result<Aarch64Artifacts> {
-    build_aarch64_with_disk(profile, log_level, extra_features, cpu_count, None)
+    build_aarch64_with_disks(profile, log_level, extra_features, cpu_count, &[])
 }
 
-/// Build one kernel/DTB composition with an optional pre-existing raw disk.
+/// Build one kernel/DTB composition with optional pre-existing raw disks.
 /// # Arguments
 /// * `profile` - Cargo profile.
 /// * `log_level` - Compile-time logging selection.
 /// * `extra_features` - Architecture features, including diagnostic isolation.
 /// * `cpu_count` - Bounded topology used for both dump and launch.
-/// * `disk` - Existing regular raw disk, never created or formatted here.
+/// * `disk` - Existing regular raw disks, never created or formatted here.
 /// # Returns
 /// Linked kernel and matching disk-bearing or diskless DTB paths.
 /// # Errors
 /// Invalid disk/topology, subprocess, linking and post-link validation failures.
-pub(crate) fn build_aarch64_with_disk(
+pub(crate) fn build_aarch64_with_disks(
     profile: Profile,
     log_level: Option<LogLevel>,
     extra_features: &[&str],
     cpu_count: usize,
-    disk: Option<&Path>,
+    disk: &[PathBuf],
 ) -> Result<Aarch64Artifacts> {
     validate_qemu_cpu_count(cpu_count)?;
     let wake_profile = extra_features.contains(&"wake-profile");
-    let disk = disk.map(qemu::validate_disk).transpose()?;
+    let disk = qemu::validate_disks(disk)?;
     let artifacts =
-        Aarch64Artifacts::for_composition(profile, cpu_count, wake_profile).with_disk(disk);
+        Aarch64Artifacts::for_composition(profile, cpu_count, wake_profile).with_disks(disk);
     let dtb_path = generate_qemu_virt_dtb(&artifacts)?;
 
     let mut build = Command::new("cargo");
@@ -614,7 +614,7 @@ pub(crate) fn build_aarch64_with_disk(
 struct RunMode {
     wait_for_gdb: bool,
     wake_profile: bool,
-    disk: Option<PathBuf>,
+    disk: Vec<PathBuf>,
 }
 
 fn profile_features(enabled: bool) -> &'static [&'static str] {
@@ -630,12 +630,12 @@ fn run_aarch64(
     init: Option<PathBuf>,
     cpu_count: usize,
 ) -> Result<()> {
-    let artifacts = build_aarch64_with_disk(
+    let artifacts = build_aarch64_with_disks(
         profile,
         log_level,
         profile_features(mode.wake_profile),
         cpu_count,
-        mode.disk.as_deref(),
+        &mode.disk,
     )?;
     let initramfs = selected_or_build_initramfs_path(profile, initramfs, initramfs_root, init)?;
     let mut config = qemu::Config::from_artifacts(&artifacts, initramfs);
@@ -1517,7 +1517,7 @@ pub(crate) fn generate_qemu_virt_dtb(artifacts: &Aarch64Artifacts) -> Result<Pat
         .args([
             "-display", "none", "-serial", "null", "-monitor", "none", "-nic", "none",
         ]);
-    qemu::append_disk(&mut command, artifacts.disk());
+    qemu::append_disks(&mut command, artifacts.disks());
     let status = command
         .status()
         .context("failed to invoke qemu-system-aarch64 for DTB generation")?;

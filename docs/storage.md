@@ -7,6 +7,36 @@ for configured mount requests but do not prevent shell startup.
 QEMU uses virtio; Pi uses an experimental SDHC-only SDHOST PIO driver. See the
 [Pi runtime storage procedure](../arch/aarch64/platform/raspberrypi-3b-plus/README.md#runtime-microsd-access).
 
+## Block devices
+
+Use `ls -l /dev` to see the registered disks and primary MBR partitions.
+The first successfully probed disk is `disk0`. Partition suffixes preserve
+original slots 1 through 4, including gaps and non-FAT entries. A missing,
+unreadable, out-of-bounds or overlapping table leaves only the disk node.
+The initialization task scans once; lookup, enumeration and stat do no I/O.
+
+Open a node with `O_RDONLY`. Both disk and partition offsets are bytes,
+relative to the node. `stat` and `fstat` report `S_IFBLK`, capacity in
+`st_size` and a distinct `st_rdev`. For example, to read across a sector
+boundary without dumping binary data to the terminal:
+
+```c
+int fd = open("/dev/disk0p1", O_RDONLY);
+if (fd >= 0) {
+    unsigned char bytes[2];
+    if (lseek(fd, 511, SEEK_SET) == 511 && read(fd, bytes, 2) == 2) {
+        /* bytes[0] ends sector 0; bytes[1] starts sector 1. */
+    }
+    close(fd);
+}
+```
+
+Reads stop at the end of the selected view and return zero at EOF. Aliases
+created by `dup` or `fork` share the offset. Raw writes are not supported,
+even on writable volumes. Raw inspection of a mounted volume is allowed
+but does **not** give a consistent snapshot of filesystem state. Use the
+mounted path for file updates and filesystem-level reads.
+
 ## Directory operations
 
 On the default writable DATA mount, for example:
@@ -28,7 +58,7 @@ durability guarantee: call fsync on the parent directory or sync before reboot.
 
 The kernel publishes the initramfs root with [devfs](../kernel/src/fs/README.md#device-nodes)
 at `/dev` and [procfs](../kernel/src/fs/README.md#generated-files) at
-`/proc`. It retains discovered disks before starting EL0.
+`/proc`. It registers disks and partitions before starting EL0.
 It neither opens FAT32 volumes nor reads or parses fstab during
 bootstrap. `/init` validates the entire `/etc/fstab`, applies automatic entries
 in order using `mount()`, then execs `/bin/shell` in the same process.
@@ -54,19 +84,18 @@ The supported six-field format is:
 /dev/disk0p2      /mnt/disk/DATA   vfat   rw        0    0
 ```
 
-`disk0` is the first successfully probed block device in firmware discovery
-order. Partition numbers are original primary MBR slots 1 through 4, including
-holes; they are not FAT-only ordinals. These strings identify mount sources;
-they are not openable paths in the currently empty production `/dev`.
+Both source and target in fstab must be absolute paths. Init does not parse
+disk numbers. The kernel resolves the source through VFS and claims the
+partition itself, so a different spelling cannot bypass a busy mount.
 
 Only FAT32 (`vfat` or `fat32`) is supported. Options are `defaults`, `rw`, `ro`,
 and `noauto`; `defaults` uses read-write access subject to physical write
 protection. `noauto` skips automatic mounting. Both final fields must be zero:
 automatic dump and fsck are not implemented. The file is limited to 16 KiB and
-16 entries. Duplicate sources are rejected, preventing
-two independent FAT caches from mutating the same partition.
+16 entries. A second attempt to mount an already claimed partition returns
+`EBUSY`; init warns and proceeds to the next entry.
 Blank lines and comments are accepted; octal escapes such as `\040` encode
-spaces within fields. Up to 32 discovered disks can be staged for boot.
+spaces within fields. Up to 32 discovered disks can be registered at boot.
 
 Mountpoints must already be directories. In the example, `DATA` must exist on
 the first partition before mounting the second. Parent mounts precede nested
@@ -82,9 +111,12 @@ int mount(const char *source, const char *target, const char *filesystemtype,
           unsigned long mountflags, const void *data);
 ```
 
-This Linux-shaped genrt subset accepts `/dev/diskNpM`, an existing absolute
+This Linux-shaped genrt subset accepts a path to a FAT32 primary partition
+(absolute or relative to cwd), an existing absolute
 directory, `vfat` or `fat32`, flags zero or `MS_RDONLY`, and NULL data. Errors are
-direct negative errno values; unsupported types/options fail explicitly. All
+direct negative errno values. Non-storage inodes return `EINVAL`; whole disks
+and unsupported partition types return `ENOTSUP`. Failed mounts release
+claims, including when target lookup or publication fails. All
 processes may request global mounts until a credentials model exists.
 The namespace permits 16 mounts beyond the root, devfs and procfs. Duplicate partitions, duplicate
 targets, root replacement and mounts hiding existing child mounts are rejected.
@@ -246,8 +278,18 @@ cargo xtask build-aarch64 --cpus 4 --disk /absolute/path/disk.raw
 cargo xtask qemu-cmd --arch aarch64 --cpus 4 --disk /absolute/path/disk.raw
 ```
 
-`debug-aarch64` accepts the same option. `qemu-cmd` previews the debugging command
-for already-built artifacts. Disk and diskless DTBs have different filenames;
+Repeat `--disk` in discovery order for multiple distinct images:
+
+```bash
+cargo xtask run-aarch64 --cpus 4 --disk target/boot.raw --disk target/data.raw
+```
+
+Here `boot.raw` is `/dev/disk0` and `data.raw` is `/dev/disk1`. The shipped
+fstab still refers to two partitions of disk0. To mount a partition of the
+second disk use its own path, for example `/dev/disk1p1`.
+
+`debug-aarch64` accepts the same options. `qemu-cmd` previews the debugging command
+for already-built artifacts. DTB filenames distinguish disk counts;
 both DTB dump and launch use the same modern virtio-mmio attachment. Filenames
 are encoded as JSON blockdev arguments, not interpolated into QEMU option CSV.
 These attachment commands never create, format or repartition user images;
@@ -307,7 +349,11 @@ cargo xtask test-aarch64 --case storage-contract --profile release \
 
 The storage contract separately recreates its owned `storage-test.raw`: a 129 MiB image
 with two 64 MiB FAT32 partitions starting at sectors 2048 and 133120, with
-host-seeded content. The first boot enumerates, opens and reads 4352 files
+host-seeded content. A second image, `storage-raw.raw`, has a single non-FAT
+partition in slot 3. Both boots compare unaligned multi-batch reads to a
+known pattern, check offsets and EOF, and read a mounted partition through
+both views. The host checks that the second image is unchanged.
+The first boot enumerates, opens and reads 4352 files
 under `SCALE`, comparing directory IDs with subsequent fstat results. The
 second boot enumerates them again and reopens the first and last file in
 each directory. Never point the fixture builder at a valuable disk. It is not a general provisioning API.

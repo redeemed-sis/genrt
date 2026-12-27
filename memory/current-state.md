@@ -441,17 +441,19 @@ accepted ADRs remain authoritative when details differ.
   replace generic dispatch. Paths are assembled from live ancestry.
 - The first initialization task mounts [devfs](decisions/ADR-0103-devfs.md)
   at `/dev` before EL0. The independent append-only device registry supports
-  character and block nodes; production registers neither yet. Device opens
-  use normal VFS descriptions. UART endpoints and the persistent disk
-  registry remain separate. Sixteen runtime mount slots remain available.
+  character and block nodes. [Disks and partitions](decisions/ADR-0105-block-devices.md)
+  are read-only raw block nodes with byte offsets and capacities. Device opens
+  use normal VFS descriptions. UART remains an endpoint. Sixteen runtime
+  mount slots remain available.
 - [procfs](decisions/ADR-0104-procfs.md) is mounted at `/proc` before
   namespace publication, including diskless boots. `uptime`, `version`,
   `meminfo` and `cpuinfo` are read-only per-open reports. Kernel providers
   can register and withdraw nested directories and generated files, serve
   binary snapshots, stream records or accept bounded commands. No production
   control is registered. See the [provider guide](../kernel/src/fs/README.md#generated-files).
-- The kernel retains discovered disks before publishing the namespace.
-  `mount=23` accepts `/dev/diskNpM`, absolute existing directories, `vfat`/`fat32`,
+- Registration checks primary MBR slots once. Invalid layouts leave only
+  the disk. `mount=23` resolves a partition path through VFS, requires an
+  absolute existing target directory and accepts `vfat`/`fat32`,
   flags zero or readonly, and NULL data. SMP-safe additive publication retains
   old cwd/OFD references and rejects conflicts and duplicate partition caches.
   `/init` reads `/etc/fstab` from initramfs and execs `/bin/shell` afterward.
@@ -474,7 +476,7 @@ accepted ADRs remain authoritative when details differ.
   host-side checksum agreement or physical fault recovery.
   Loader-provided boot-medium selection is not implemented. See the
   [storage bootstrap backlog](../docs/roadmap/hardening.md#storage-bootstrap).
-  `--disk` shares attachments with DTB generation;
+  Repeatable `--disk` shares ordered attachments with DTB generation;
   diskless command/release composition is unchanged. See [storage](../docs/storage.md)
   and [ADR-0072](decisions/ADR-0072-runtime-mounts-and-userspace-init.md).
 - `cargo xtask disk-create` explicitly provisions a new empty MBR/FAT32 data

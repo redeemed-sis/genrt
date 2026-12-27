@@ -16,6 +16,9 @@ bounds, driver deadlines and optional diskless boot remain unchanged.
 Partially superseded by [ADR-0095](ADR-0095-blocking-vfs.md)
 for physical disk wait registration only.
 
+Partially superseded by [ADR-0105](ADR-0105-block-devices.md)
+for bootstrap staging and synthetic source names.
+
 ## Context
 
 The single boot-device slot and immediate first-partition mount combine driver

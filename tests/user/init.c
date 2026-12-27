@@ -105,11 +105,13 @@ int main(void) {
     }
     reset(""); read_error = 1;
     CHECK(init_program_main() == 1 && closed == 1 && executed == 0);
+    /* Sources are VFS paths. Only the kernel can recognize two aliases. */
+    CHECK(parse("/dev/controller /a vfat rw 0 0\n/dev/./controller /b vfat ro 0 0") == 0);
+    CHECK(parse("/dev/disk32p5 /a vfat rw 0 0") == 0);
     const char *bad[] = {
-        "/dev/disk0p1 /a vfat rw 0 0\n/dev/disk00p01 /b vfat ro 0 0",
         "/dev/disk0p1 /a ext4 rw 0 0", "/dev/disk0p1 /a vfat rw 0 1",
         "/dev/disk0p1 /a vfat unknown 0 0", "/dev/disk0p1 relative vfat rw 0 0",
-        "/dev/disk0p5 /a vfat rw 0 0", "/dev/disk0p1 /a\\400 vfat rw 0 0"
+        "relative /a vfat rw 0 0", "/dev/disk0p1 /a\\400 vfat rw 0 0"
     };
     for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) CHECK(parse(bad[i]) < 0);
     static char large[INIT_CONFIG_MAX + 2];

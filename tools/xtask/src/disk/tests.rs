@@ -51,7 +51,8 @@ fn created_image_has_matching_fat32_geometry_and_is_not_overwritten() {
     let mut mbr = [0; 512];
     file.read_exact(&mut mbr).unwrap();
     let table = Mbr::parse(&mbr, 65 * MIB / SECTOR_SIZE).unwrap();
-    let partition = table.first_fat32().unwrap();
+    let partition = table.entries()[0].unwrap();
+    assert_eq!(partition.partition_type, 0x0c);
     assert_eq!(table.entries().iter().flatten().count(), 1);
     let mut boot = [0; 512];
     file.seek(SeekFrom::Start(partition.start_lba * SECTOR_SIZE))
@@ -87,7 +88,7 @@ fn created_image_has_matching_fat32_geometry_and_is_not_overwritten() {
     file.read_exact(&mut mbr).unwrap();
     let table = Mbr::parse(&mbr, 1024 * MIB / SECTOR_SIZE).unwrap();
     file.seek(SeekFrom::Start(
-        table.first_fat32().unwrap().start_lba * SECTOR_SIZE,
+        table.entries()[0].unwrap().start_lba * SECTOR_SIZE,
     ))
     .unwrap();
     file.read_exact(&mut boot).unwrap();

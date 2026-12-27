@@ -21,10 +21,15 @@ extern crate self as kernel;
 #[path = "../../../kernel/src/block/mod.rs"]
 pub mod block;
 #[cfg(test)]
+#[path = "../../../kernel/src/sync/slot.rs"]
+#[allow(dead_code)]
+mod slot;
+#[cfg(test)]
 #[path = "../../../kernel/src/time/poll.rs"]
 mod time;
 #[cfg(test)]
 mod sync {
+    pub(crate) use super::slot::Slot;
     pub struct SpinLock<T>(std::sync::Mutex<T>);
     impl<T> SpinLock<T> {
         pub const fn new(value: T) -> Self {

@@ -20,6 +20,9 @@ identity and exact waits remain unchanged.
 Partially superseded by [ADR-0095](ADR-0095-blocking-vfs.md)
 for mount continuation storage only.
 
+Partially superseded by [ADR-0105](ADR-0105-block-devices.md)
+for disk lookup and duplicate admission.
+
 ## Context
 
 Bootstrap previously consumed the disk registry, read fstab from FAT32, mounted

@@ -13,14 +13,14 @@ const OFFSET: u64 = 1024 * 1024;
 const PARTITION_BYTES: u64 = 64 * 1024 * 1024;
 const PAYLOAD_BYTES: usize = 2 * 65536 + 37;
 
-/// Create a fresh explicitly owned MBR/FAT32 fixture, never a user disk.
+/// Create FAT and raw test images, never format a user disk.
 /// # Arguments
 /// * `directory` - Case artifact directory owning all generated files.
 /// # Returns
-/// Canonical raw-image path, after bounded formatting and host seeding.
+/// Canonical image paths in guest discovery order.
 /// # Errors
 /// Filesystem, invalid path, missing host tools or bounded subprocess failures.
-pub(super) fn prepare(directory: &Path) -> Result<PathBuf> {
+pub(super) fn prepare(directory: &Path) -> Result<Vec<PathBuf>> {
     fs::create_dir_all(directory)?;
     let image = directory.join("storage-test.raw");
     if image.exists() || image.is_symlink() {
@@ -128,7 +128,31 @@ pub(super) fn prepare(directory: &Path) -> Result<PathBuf> {
         None,
     )?;
     seed_traversal(directory, &spec)?;
-    crate::qemu::validate_disk(&image)
+    let raw = directory.join("storage-raw.raw");
+    if raw.exists() || raw.is_symlink() {
+        fs::remove_file(&raw)?;
+    }
+    fs::File::create_new(&raw)?.write_all(&raw_fixture())?;
+    crate::qemu::validate_disks(&[image, raw])
+}
+
+// A non-FAT partition in slot 3, with distinguishable sectors and space
+// outside the partition at both ends to catch translation and EOF errors.
+fn raw_fixture() -> Vec<u8> {
+    let mut image = vec![0; 261 * 512];
+    let entry = 446 + 2 * 16;
+    image[entry + 4] = 0x83;
+    image[entry + 8..entry + 12].copy_from_slice(&2u32.to_le_bytes());
+    image[entry + 12..entry + 16].copy_from_slice(&258u32.to_le_bytes());
+    image[510..512].copy_from_slice(&[0x55, 0xaa]);
+    for (i, byte) in image[2 * 512..260 * 512].iter_mut().enumerate() {
+        *byte = pattern(i);
+    }
+    image
+}
+
+fn pattern(i: usize) -> u8 {
+    (i * 37 + 11 + (i >> 9) + (i % 2) * (i >> 17)) as u8
 }
 
 // Reuse the same 256 small source files in 17 separate FAT directories.
@@ -166,6 +190,9 @@ fn seed_traversal(directory: &Path, spec: &str) -> Result<()> {
 /// # Errors
 /// Missing/corrupt payload, mismatch, host-tool timeout/failure or filesystem I/O.
 pub(super) fn verify(directory: &Path) -> Result<()> {
+    if fs::read(directory.join("storage-raw.raw"))? != raw_fixture() {
+        bail!("read-only block fixture changed");
+    }
     let image = directory.join("storage-test.raw");
     let spec = format!("{}@@{OFFSET}", image.canonicalize()?.display());
     for (name, expected) in [
@@ -192,9 +219,7 @@ pub(super) fn verify(directory: &Path) -> Result<()> {
         Some(&output),
     )?;
     let actual = fs::read(&output)?;
-    let expected = (0..PAYLOAD_BYTES)
-        .map(|i| (i * 37 + 11 + (i >> 9) + (i % 2) * (i >> 17)) as u8)
-        .collect::<Vec<_>>();
+    let expected = (0..PAYLOAD_BYTES).map(pattern).collect::<Vec<_>>();
     if actual != expected {
         bail!("host FAT extraction differs from expected persistent payload");
     }

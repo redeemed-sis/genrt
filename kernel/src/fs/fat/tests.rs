@@ -614,7 +614,7 @@ fn readonly_mount_errors_sync_failure_and_geometry_are_explicit() {
     assert!(matches!(Fat::new(device()), Err(errno::EINVAL)));
 }
 
-fn shared_fixture() -> (Arc<SharedDisk>, [PartitionEntry; 2], Arc<Mutex<Faults>>) {
+fn shared_fixture() -> ([Arc<BlockView>; 2], Arc<Mutex<Faults>>) {
     let (fs, bytes) = fixture();
     let ns = mounted(fs);
     resolve(&ns, b"READ.BIN", true)
@@ -623,43 +623,47 @@ fn shared_fixture() -> (Arc<SharedDisk>, [PartitionEntry; 2], Arc<Mutex<Faults>>
         .sync()
         .unwrap();
     drop(ns);
-    let sectors = {
+    {
         let mut media = bytes.lock().unwrap();
         let length = media.len();
         media.extend_from_within(..);
         media.resize(2 * length + 512, 0);
         media.copy_within(..2 * length, 512);
         media[..512].fill(0);
-        (length / 512) as u64
-    };
+        let sectors = (length / 512) as u32;
+        media[510..512].copy_from_slice(&[0x55, 0xaa]);
+        for (i, start) in [1, 1 + sectors].into_iter().enumerate() {
+            let at = 446 + i * 16;
+            media[at + 4] = 0x0c;
+            media[at + 8..at + 12].copy_from_slice(&start.to_le_bytes());
+            media[at + 12..at + 16].copy_from_slice(&sectors.to_le_bytes());
+        }
+    }
     let faults = Arc::new(Mutex::new(Faults::default()));
-    let owner = Arc::new(SharedDisk::new(Box::new(FaultDevice {
+    let owner = BlockView::whole(Box::new(FaultDevice {
         inner: Memory { bytes },
         faults: faults.clone(),
-    })));
-    let entry = |start_lba| PartitionEntry {
-        bootable: false,
-        partition_type: 0x0c,
-        start_lba,
-        sectors,
+    }));
+    let [Some(a), Some(b), ..] = owner.partitions().unwrap() else {
+        panic!("missing partitions")
     };
-    (owner, [entry(1), entry(1 + sectors)], faults)
+    ([a, b], faults)
 }
 
 #[test]
 fn partition_volumes_wait_for_physical_owner_and_restore_both_leases() {
-    let (owner, entries, _) = shared_fixture();
-    let first = Fat::from_partition(owner.clone(), entries[0], false).unwrap();
-    let second = Fat::from_partition(owner.clone(), entries[1], false).unwrap();
+    let ([a, b], _) = shared_fixture();
+    let first = Fat::mount(a.claim().unwrap(), false).unwrap();
+    let second = Fat::mount(b.claim().unwrap(), false).unwrap();
     let first = mounted(first);
     let second = mounted(second);
     let independent = mounted(fixture().0);
     std::thread::scope(|scope| {
-        let device = owner.acquire();
+        let device = a.acquire();
         let pending = scope.spawn(|| lookup(&second, b"READ.BIN"));
-        owner.wait_for_contention();
+        a.wait_for_contention();
         let result = independent.root().open(read_only());
-        owner.restore(device);
+        drop(device);
         result.unwrap();
         pending.join().unwrap().unwrap();
     });
@@ -668,15 +672,15 @@ fn partition_volumes_wait_for_physical_owner_and_restore_both_leases() {
 
 #[test]
 fn failed_partition_mount_returns_owner_and_mount_readonly_never_writes() {
-    let (owner, entries, faults) = shared_fixture();
+    let ([a, b], faults) = shared_fixture();
     faults.lock().unwrap().read = true;
     assert!(matches!(
-        Fat::from_partition(owner.clone(), entries[0], false),
+        Fat::mount(a.claim().unwrap(), false),
         Err(errno::EIO)
     ));
     faults.lock().unwrap().read = false;
-    let readonly = Fat::from_partition(owner.clone(), entries[0], true).unwrap();
-    let writable = Fat::from_partition(owner, entries[1], false).unwrap();
+    let readonly = Fat::mount(a.claim().unwrap(), true).unwrap();
+    let writable = Fat::mount(b.claim().unwrap(), false).unwrap();
     let ns = mounted(readonly);
     let node = lookup(&ns, b"READ.BIN").unwrap();
     assert!(matches!(node.open(rw()), Err(errno::EROFS)));
@@ -709,7 +713,12 @@ fn failed_partition_mount_returns_owner_and_mount_readonly_never_writes() {
 #[test]
 fn sector_bounds_remain_checked_without_a_fat_operation_budget() {
     let bytes = Arc::new(Mutex::new(vec![0; 4096]));
-    let mut disk = io::Disk::new(Box::new(Memory { bytes }));
+    let mut disk = io::Disk::new(
+        BlockView::whole(Box::new(Memory { bytes }))
+            .claim()
+            .unwrap(),
+        false,
+    );
     assert_eq!(disk.read(8, &mut [0; 512]), Err(BlockError::OutOfBounds));
     assert_eq!(disk.read(0, &mut [0; 1]), Err(BlockError::InvalidBuffer));
     assert_eq!(
@@ -734,12 +743,17 @@ fn device_timeouts_and_io_errors_still_latch_without_resubmission() {
             read_error: Some(error),
             ..Faults::default()
         }));
-        let mut disk = io::Disk::new(Box::new(FaultDevice {
-            inner: Memory {
-                bytes: Arc::new(Mutex::new(vec![0; 4096])),
-            },
-            faults: faults.clone(),
-        }));
+        let mut disk = io::Disk::new(
+            BlockView::whole(Box::new(FaultDevice {
+                inner: Memory {
+                    bytes: Arc::new(Mutex::new(vec![0; 4096])),
+                },
+                faults: faults.clone(),
+            }))
+            .claim()
+            .unwrap(),
+            false,
+        );
         let mut buffer = [0; 512];
         assert_eq!(disk.read(0, &mut buffer), Err(error));
         assert_eq!(disk.failure, Some(block_errno(error)));

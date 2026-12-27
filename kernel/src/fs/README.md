@@ -21,7 +21,7 @@ The writable test backend is enabled only for controlled tests.
 | `devfs` | Flat view of the [kernel device registry](../device.rs) at `/dev` |
 | [procfs](procfs/mod.rs) | Nested, kernel-published reports and controls at `/proc` |
 | `fat` | Leased FAT32 operations, stable nodes and sector adaptation |
-| `mounts` | Persistent disk registry, partition reservations, and mount transactions |
+| `mounts` | Source lookup, block claims and mount publication |
 | `testfs` (test-only) | Independent writable/generated instances and blocking I/O fixture |
 
 ## Namespace and paths
@@ -36,7 +36,8 @@ The namespace has room for 16 more mounts beyond the root, devfs and procfs.
 Mountpoint crossing and conflict checks use filesystem-instance/node identity,
 so FAT case and short-name aliases cannot bypass a mounted filesystem.
 
-`mount(source, target, type, flags, data)` accepts `/dev/diskNpM`, an absolute
+`mount(source, target, type, flags, data)` resolves the source from root or cwd.
+It requires a registered FAT32 partition, an absolute
 existing directory, `vfat`/`fat32`, flags zero or `MS_RDONLY`, and NULL data.
 There is no credentials model yet: every process can request global mounts.
 Unmount and root replacement are unsupported. Partition reservation, path
@@ -129,11 +130,18 @@ continue to borrow the original archive, without copying them into VFS storage.
 
 `xtask` creates the empty mountpoint in every archive. The first task initializes
 the registry and mounts [devfs](devfs.rs) without fstab. A missing mountpoint
-in a prebuilt archive is synthesized when indexing it. Production `/dev` is
-currently empty: `/dev/diskNpM` is still a mount selector parsed by `mounts`,
-and UART descriptors are still endpoints.
+in a prebuilt archive is synthesized when indexing it. Diskless boots need no
+device registrations. UART descriptors remain endpoints.
 
-1. A driver calls [device::register](../device.rs) from a preemptible task with
+[Storage registration](../device/disk.rs) publishes read-only block nodes for
+disks and primary partitions. Each registration pins a canonical
+[block view](../block/README.md). Only that typed reference can supply a mount;
+a block class or matching name alone cannot. A claim belongs to the view, not
+a spelling of its path. Dropping a failed mount releases it. Raw reads share
+the physical driver, not the FAT lease or a consistent filesystem snapshot.
+See [ADR-0105](../../../memory/decisions/ADR-0105-block-devices.md).
+
+1. Other drivers call [device::register](../device.rs) from a preemptible task with
    a single case-sensitive name, explicit `DeviceId`, class, access and an
    `Arc<dyn Device>`. Names are 1..255 ASCII letters, digits, dots, underscores
    or hyphens, excluding `.` and `..`. Assign a nonzero major to a driver family
@@ -145,10 +153,12 @@ and UART descriptors are still endpoints.
    cookies and inode numbers do not shift. Root inode is 1, children start at
    2. Neither enumeration nor metadata opens a device.
 3. VFS interns the normal inode and binding. A device inode pins its registration.
-   An independent open creates one `DeviceFile`. The existing description owns
+   Each independent open gets its own session. The existing description owns
    the session, position and reusable buffer. Aliases share all three. No
-   registry or namespace lock is needed for I/O. Reads validate the user range
-   before consuming bytes. Drop releases the session once, without I/O.
+   registry or namespace lock is needed for I/O. Streams validate the user
+   range before consuming bytes. Storage reads clip to EOF before growing
+   staging and advance only on successful copyout. Drop releases the session
+   once, without I/O.
 
 The directory is immutable (0555); nodes are 0444, 0222 or 0666 according
 to supported directions. Wrong-direction opens fail with `EACCES`. Truncation
@@ -258,8 +268,9 @@ EACCES. These are advisory checks, not authorization for later I/O or exec.
   including directories and preallocation, in constant space under the
   volume lease. Bad or cyclic chains fail with EIO.
 - Device nodes report the devfs mount in `st_dev`, their local number in
-  `st_ino`, and their 32:32 major/minor in `st_rdev`. Size and blocks are zero;
-  the class determines `S_IFBLK` or `S_IFCHR`, not a transfer-size policy.
+  `st_ino`, and their 32:32 major/minor in `st_rdev`. Storage nodes expose
+  byte capacity and a preferred I/O size of 512; other devices have zero
+  size. Both classes have zero allocated filesystem blocks.
 - Text and raw UART are the same character device (device 0, inode and rdev
   1, mode 0666, uid/gid 0, one link, byte I/O); no transport access occurs.
 

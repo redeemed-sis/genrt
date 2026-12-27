@@ -45,8 +45,9 @@ resolves their resources, maps MMIO and probes optional controllers.
 Concrete block controllers live in `src/platform/block/`; `virtio_block`
 owns modern virtio identification, transport, fixed split queue and DMA backing,
 without parsing firmware or installing mappings. Bootstrap's ordinary-thread
-initialization hook stages discovered block owners in firmware order for the
-generic disk registry. Userspace `/init`, not the probe, selects mounts.
+initialization hook registers each probed disk in firmware order. The
+[block layer](../../kernel/src/block/README.md) discovers partitions once;
+devfs publishes both kinds of nodes. Userspace `/init` selects mounts.
 It never installs a storage IRQ handler; completion polling is deadline-bounded
 with IRQs enabled. Pi binds a separate SDHOST PIO owner after validating DTB
 resources, firmware clock bounds and GPIO48-53 ALT0. See

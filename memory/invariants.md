@@ -336,13 +336,13 @@ Changes that invalidate one require architecture review and an ADR.
 - Generic usercopy has no fixed byte cap: validate the entire range, including
   overflow and every page's permissions, before copying any destination byte.
   Large copies/growth run in IRQ-enabled task context, outside owner locks.
-  Storage I/O and directory batches retain requested lengths; stdin/profile
+  File I/O and directory batches retain requested lengths; stdin/profile
   staging is not a global transfer policy.
 - [devfs](decisions/ADR-0103-devfs.md) is present before namespace publication.
   Only task-context registration publishes names and stable device IDs.
   Registry lookup and enumeration never open devices; never hold the registry
   lease through callbacks or usercopy. Inodes pin registrations, descriptions
-  own sessions, and device reads prevalidate the consuming destination.
+  own sessions, and consuming reads prevalidate their destination.
 - [procfs](decisions/ADR-0104-procfs.md) is kernel-managed before EL0.
   A registration is one publication, not a path. Withdrawal detaches its VFS
   binding without redirecting open descriptions. Run providers in task context
@@ -385,7 +385,12 @@ Changes that invalidate one require architecture review and an ADR.
 - Block requests/transfers have finite driver-owned deadlines. FAT
   has no global call/time budget and no hard wall-time guarantee;
   no disk waits or traversal belong in IRQ/scheduler/timer or RT measurements.
-- Partitions share one physical disk owner. Acquire the open description,
+- [Block views](decisions/ADR-0105-block-devices.md) share one physical
+  driver per disk. Validate the whole primary MBR before publishing any
+  partition. Lookup never rescans. Only typed views authorize a mount,
+  never a name, class or device number. Raw reads clip to the view and
+  commit their offset only after copyout. No userspace raw writes.
+  For file transfers acquire the open description,
   then the FAT volume, then the disk when needed. Sleep for ownership without
   any spinlock or preemption guard. Runtime mount reserves partition identity
   before constructing FAT and releases it on failure; one partition never

@@ -265,7 +265,7 @@ impl<'a> IoTransaction<'a> {
                 && transfer != Transfer::Readdir
             {
                 let write = transfer == Transfer::Write;
-                let admitted = file.transfer_len(write, length)?;
+                let admitted = file.transfer_len(state.offset, write, length)?;
                 if admitted > length || (write && admitted != length) {
                     return Err(errno::EIO);
                 }
@@ -286,11 +286,9 @@ impl<'a> IoTransaction<'a> {
 
     pub(super) fn consuming_read_len(&self) -> Option<usize> {
         // A failed copyout cannot put consumed stream bytes back.
-        let consuming = match self.target {
-            Target::Endpoint(_) => true,
-            Target::File(file) => matches!(file.location().node().kind, Kind::Device(_)),
-        };
-        (consuming && self.transfer == Transfer::Read).then_some(self.lease.as_ref()?.buffer.len())
+        let state = self.lease.as_ref()?;
+        let consuming = state.file.as_ref().is_none_or(|file| file.consumes_input());
+        (consuming && self.transfer == Transfer::Read).then_some(state.buffer.len())
     }
 
     /// Perform the selected transfer once with exclusive staging. May sleep.

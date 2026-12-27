@@ -10,7 +10,7 @@
 struct init_mount {
     char *source, *target, *type;
     unsigned long flags;
-    unsigned line, disk, partition;
+    unsigned line;
     int noauto;
 };
 
@@ -34,29 +34,6 @@ static int init_field(char *field) {
         *out++ = (char)value;
     }
     *out = 0;
-    return 0;
-}
-
-static int init_number(char **text, unsigned *number) {
-    char *p = *text;
-    unsigned value = 0;
-    if (*p < '0' || *p > '9') return -GENRT_EINVAL;
-    while (*p >= '0' && *p <= '9') {
-        if (value > 1000) return -GENRT_EINVAL;
-        value = value * 10 + (unsigned)(*p++ - '0');
-    }
-    *text = p;
-    *number = value;
-    return 0;
-}
-
-static int init_source(struct init_mount *entry) {
-    if (strncmp(entry->source, "/dev/disk", 9) != 0) return -GENRT_EINVAL;
-    char *p = entry->source + 9;
-    if (init_number(&p, &entry->disk) || *p++ != 'p'
-        || init_number(&p, &entry->partition) || *p
-        || entry->disk >= 32 || entry->partition < 1 || entry->partition > 4)
-        return -GENRT_EINVAL;
     return 0;
 }
 
@@ -93,7 +70,8 @@ static int init_fstab(char *text, size_t length, struct init_mount *entries,
             struct init_mount *entry = &entries[*count];
             *entry = (struct init_mount){.source = fields[0], .target = fields[1],
                                         .type = fields[2], .line = line};
-            if (init_source(entry) || entry->target[0] != '/'
+            if (entry->source[0] != '/' || strlen(entry->source) >= 4096
+                || entry->target[0] != '/'
                 || strlen(entry->target) >= 4096) return -GENRT_EINVAL;
             if (strcmp(entry->type, "vfat") && strcmp(entry->type, "fat32")) return -GENRT_ENOTSUP;
             char *option = fields[3];
@@ -110,10 +88,6 @@ static int init_fstab(char *text, size_t length, struct init_mount *entries,
             for (unsigned i = 4; i < 6; i++) {
                 if (!*fields[i]) return -GENRT_EINVAL;
                 for (char *p = fields[i]; *p; p++) if (*p != '0') return -GENRT_EINVAL;
-            }
-            for (unsigned i = 0; i < *count; i++) {
-                if (entries[i].disk == entry->disk && entries[i].partition == entry->partition)
-                    return -GENRT_EINVAL;
             }
             (*count)++;
         }

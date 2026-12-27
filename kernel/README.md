@@ -17,7 +17,7 @@ hooks.
 | `profile` (optional) | [Bounded sleep/wakeup sessions](src/profile/README.md); rtbench reads frozen records and prints a console report |
 | `ipc` | Bounded mailbox buffers, wait queues, and timeout integration |
 | `process` | [Bounded process table and lifecycle](src/process/README.md), address-space/image ownership, fork/exec/wait, cwd/FD access |
-| `block` | Exclusive bounded sector devices and validated MBR partitions |
+| `block` | Shared disks, bounded MBR views and per-partition claims |
 | [`dma`](src/dma/README.md) | Device-visible memory, exclusive channels and finite scatter-gather transfers |
 | `fs` | Mount-aware VFS, ramfs/FAT32, shared descriptions and path-independent I/O endpoints |
 | `loader` | Static userspace ELF validation and segment loading |
@@ -52,7 +52,7 @@ the saved frame entry; CPU0 waits sequentially for every exact context. CPU0
 then enters its first selected trap frame.
 The init kernel thread mounts [devfs](src/fs/README.md#device-nodes) and
 [procfs](src/fs/README.md#generated-files) on the
-initramfs root, discovers block owners, publishes the namespace, then spawns
+initramfs root, registers disks and partitions, publishes the namespace, then spawns
 `/init` and joins it. Userspace init reads `/etc/fstab`
 from initramfs, requests FAT32 mounts and execs `/bin/shell`. No kernel fstab
 parser or automatic `/mnt/disk` fallback remains. Discovery and mount I/O run

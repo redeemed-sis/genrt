@@ -132,7 +132,7 @@ impl Profile {
 pub(crate) struct Aarch64Artifacts {
     root: PathBuf,
     cpu_count: usize,
-    disk: Option<PathBuf>,
+    disks: Vec<PathBuf>,
 }
 
 impl Aarch64Artifacts {
@@ -151,7 +151,7 @@ impl Aarch64Artifacts {
                 .join(AARCH64_TARGET)
                 .join(profile.dir_name()),
             cpu_count: 1,
-            disk: None,
+            disks: Vec::new(),
         }
     }
 
@@ -172,7 +172,7 @@ impl Aarch64Artifacts {
                 .join(AARCH64_TARGET)
                 .join(profile.dir_name()),
             cpu_count,
-            disk: None,
+            disks: Vec::new(),
         }
     }
 
@@ -181,21 +181,21 @@ impl Aarch64Artifacts {
         &self.root
     }
 
-    /// Select an existing raw disk and a distinct disk-bearing DTB filename.
+    /// Select existing raw disks and a distinct DTB per disk count.
     /// # Arguments
-    /// * `disk` - Canonical validated file, or none for the diskless composition.
+    /// * `disks` - Canonical validated files, or empty for the diskless composition.
     /// # Returns
     /// Updated paths; does not open, format, or otherwise modify the disk.
-    pub(crate) fn with_disk(mut self, disk: Option<PathBuf>) -> Self {
-        self.disk = disk;
+    pub(crate) fn with_disks(mut self, disks: Vec<PathBuf>) -> Self {
+        self.disks = disks;
         self
     }
 
-    /// Borrow the optional canonical disk file without I/O or allocation.
+    /// Borrow the canonical disk paths without I/O or allocation.
     /// # Returns
-    /// File path for both DTB generation and launch, or none when diskless.
-    pub(crate) fn disk(&self) -> Option<&Path> {
-        self.disk.as_deref()
+    /// Paths for DTB generation and launch, empty when diskless.
+    pub(crate) fn disks(&self) -> &[PathBuf] {
+        &self.disks
     }
 
     /// Select isolated Cargo/ELF paths for diagnostic feature composition.
@@ -232,7 +232,14 @@ impl Aarch64Artifacts {
     /// CPU-count-qualified filename for multi-CPU topologies. No file is
     /// created or validated.
     pub(crate) fn dtb(&self) -> PathBuf {
-        if self.disk.is_some() {
+        if self.disks.len() > 1 {
+            return self.root.join(format!(
+                "qemu-virt-smp{}-{}disks.dtb",
+                self.cpu_count,
+                self.disks.len()
+            ));
+        }
+        if self.disks.len() == 1 {
             return self
                 .root
                 .join(format!("qemu-virt-smp{}-disk.dtb", self.cpu_count));

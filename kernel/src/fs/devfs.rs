@@ -2,12 +2,15 @@
 //! bindings and offsets. Device I/O borrows the OFD buffer directly.
 
 use super::{
-    backend::{Attributes, Backend, Child, FileOps, Kind, Node, OpenFlags, Progress, Stat},
+    backend::{
+        Attributes, Backend, Child, FileOps, Kind, Node, OpenFlags, Progress, Stat, seek_position,
+    },
     dirent,
     inode::{Dentry, Inode},
 };
 use crate::{
-    device::{Access, DeviceFile, Registration, Registry},
+    block::{SECTOR_SIZE, view::BlockView},
+    device::{Access, DeviceFile, Driver, Registration, Registry},
     errno::{self, Errno},
 };
 use alloc::{boxed::Box, sync::Arc};
@@ -65,14 +68,28 @@ impl Backend for DevFs {
         })
     }
 
+    fn block_view(&self, inode: &Inode<Self>) -> Option<Arc<BlockView>> {
+        match &inode.data.as_ref()?.driver {
+            Driver::Storage(view) => Some(view.clone()),
+            Driver::Device(_) => None,
+        }
+    }
+
     fn stat(&self, inode: &Inode<Self>) -> Result<Stat, Errno> {
         let entry = inode.data.as_deref();
+        let storage = self.block_view(inode);
         Ok(Stat {
             node: inode.node,
             rdev: entry.map(|e| e.id),
-            size: 0,
+            size: storage
+                .as_ref()
+                .map_or(0, |v| v.sectors * SECTOR_SIZE as u64),
             blocks: 0,
-            block_size: 1,
+            block_size: if storage.is_some() {
+                SECTOR_SIZE as u32
+            } else {
+                1
+            },
             attrs: Attributes::synthetic(entry.map_or(0o555, |e| permissions(e.access))),
             // Only the directory is read-only. Devices enforce their own modes.
             readonly: entry.is_none(),
@@ -95,19 +112,41 @@ impl Backend for DevFs {
         if entry.access != Access::ReadWrite && entry.access != access {
             return Err(errno::EACCES);
         }
-        entry.driver.clone().open(access).map(Open::Device)
+        match &entry.driver {
+            Driver::Device(driver) => driver.clone().open(access).map(Open::Device),
+            Driver::Storage(view) => Ok(Open::Storage(Raw(view.clone()))),
+        }
+    }
+}
+
+pub(super) struct Raw(Arc<BlockView>);
+
+impl DeviceFile for Raw {
+    fn read(&mut self, offset: u64, out: &mut [u8]) -> Result<usize, Errno> {
+        self.0.read_at(offset, out).map_err(super::block_errno)
+    }
+
+    fn seek(&mut self, current: u64, displacement: i64, whence: u8) -> Result<u64, Errno> {
+        seek_position(
+            current,
+            self.0.sectors * SECTOR_SIZE as u64,
+            displacement,
+            whence,
+        )
     }
 }
 
 pub(super) enum Open {
     Directory(Arc<Registry>),
     Device(Box<dyn DeviceFile>),
+    Storage(Raw),
 }
 
 impl Open {
     fn device(&mut self) -> Result<&mut dyn DeviceFile, Errno> {
         match self {
             Self::Device(session) => Ok(session.as_mut()),
+            Self::Storage(raw) => Ok(raw),
             Self::Directory(_) => Err(errno::EISDIR),
         }
     }
@@ -119,6 +158,20 @@ fn progress(offset: u64, count: usize) -> Result<Progress, Errno> {
 }
 
 impl FileOps for Open {
+    fn transfer_len(&self, offset: u64, write: bool, length: usize) -> Result<usize, Errno> {
+        if let Self::Storage(raw) = self
+            && !write
+        {
+            let capacity = raw.0.sectors * SECTOR_SIZE as u64;
+            return Ok(length.min(capacity.saturating_sub(offset) as usize));
+        }
+        Ok(length)
+    }
+
+    fn consumes_input(&self) -> bool {
+        matches!(self, Self::Device(_))
+    }
+
     fn readdir(&mut self, offset: u64, out: &mut [u8]) -> Result<Progress, Errno> {
         let Self::Directory(registry) = self else {
             return Err(errno::ENOTDIR);
@@ -153,6 +206,7 @@ impl FileOps for Open {
         match self {
             Self::Directory(_) => Ok(()),
             Self::Device(session) => session.sync(),
+            Self::Storage(raw) => raw.sync(),
         }
     }
 }

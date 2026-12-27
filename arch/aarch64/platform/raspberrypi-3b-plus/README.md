@@ -293,8 +293,9 @@ boot, the separate SDHOST driver provides runtime card access as described below
 ## Runtime microSD access
 
 The experimental `brcm,bcm2835-sdhost` PIO backend exposes the microSD as
-`/dev/disk0pN` mount sources through the existing block/FAT32/VFS stack. These
-are mount selectors, not userspace raw-device files. It does not use the
+`/dev/disk0` and its primary MBR partitions as `/dev/disk0pN`. Use `ls -l /dev`
+to inspect the block nodes. [Raw access](../../../../docs/storage.md#block-devices)
+is read-only even when a partition is mounted read-write. The driver does not use the
 separate Wi-Fi/SDIO controller, DMA, or U-Boot runtime services. SDHC/CSD-v2
 cards and 512-byte sectors are supported; SDSC and hotplug are not.
 

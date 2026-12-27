@@ -60,9 +60,9 @@ pub(crate) enum Commands {
         layout: Option<PathBuf>,
     },
     QemuCmd {
-        /// Attach an existing raw MBR/FAT32 disk; never format it implicitly.
+        /// Attach an existing raw disk read-write; repeat in guest discovery order.
         #[arg(long)]
-        disk: Option<PathBuf>,
+        disk: Vec<PathBuf>,
         #[arg(long, value_enum)]
         arch: Arch,
         #[arg(long)]
@@ -80,9 +80,9 @@ pub(crate) enum Commands {
         arch: Arch,
     },
     BuildAarch64 {
-        /// Include a matching modern virtio-mmio disk in the generated DTB.
+        /// Include a modern virtio-mmio disk in the DTB; repeat for more disks.
         #[arg(long)]
-        disk: Option<PathBuf>,
+        disk: Vec<PathBuf>,
         #[arg(long, value_enum)]
         log_level: Option<LogLevel>,
         #[arg(long, value_enum, default_value_t = Profile::Debug)]
@@ -125,9 +125,9 @@ pub(crate) enum Commands {
         profile: Profile,
     },
     RunAarch64 {
-        /// Attach an existing raw MBR/FAT32 disk read-write.
+        /// Attach an existing raw disk read-write; repeat in guest discovery order.
         #[arg(long)]
-        disk: Option<PathBuf>,
+        disk: Vec<PathBuf>,
         #[arg(long, value_enum)]
         log_level: Option<LogLevel>,
         #[arg(long)]
@@ -145,9 +145,9 @@ pub(crate) enum Commands {
         wake_profile: bool,
     },
     DebugAarch64 {
-        /// Attach an existing raw MBR/FAT32 disk read-write.
+        /// Attach an existing raw disk read-write; repeat in guest discovery order.
         #[arg(long)]
-        disk: Option<PathBuf>,
+        disk: Vec<PathBuf>,
         #[arg(long, value_enum)]
         log_level: Option<LogLevel>,
         #[arg(long)]

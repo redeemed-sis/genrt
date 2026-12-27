@@ -5,6 +5,9 @@
 Accepted. Partially supersedes [0072](ADR-0072-runtime-mounts-and-userspace-init.md)
 for the root-only initial namespace. Disk selection remains unchanged.
 
+Partially superseded by [ADR-0105](ADR-0105-block-devices.md)
+for production storage registration.
+
 ## Context
 
 A pathname must not determine a driver's identity, and exposing a device must

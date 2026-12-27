@@ -167,6 +167,56 @@ static void runtime_mounts(int writing) {
     gtrt_pass(PRODUCER, subject);
 }
 
+static void raw_devices(void) {
+    const char *subject = "raw-devices";
+    gtrt_case_start(PRODUCER, subject);
+    struct stat disk, part;
+    unsigned char a[512], b[512];
+    int whole = open("/dev/disk0", O_RDONLY);
+    int fd = open("/dev/disk0p1", O_RDONLY);
+    check(whole >= 3 && fd >= 3 && stat("/dev/disk0", &disk) == 0 && fstat(fd, &part) == 0
+          && S_ISBLK(disk.st_mode) && S_ISBLK(part.st_mode)
+          && disk.st_rdev && part.st_rdev && disk.st_rdev != part.st_rdev
+          && disk.st_size == 129 * 1024 * 1024 && part.st_size == 64 * 1024 * 1024
+          && !(part.st_mode & 0222), subject);
+    check(open("/dev/disk0", O_WRONLY) == -1 && errno == EACCES
+          && open("/dev/disk0p2", O_RDWR) == -1 && errno == EACCES, subject);
+    // Compare the mounted volume's boot sector through both views.
+    check(lseek(whole, 1024 * 1024, SEEK_SET) == 1024 * 1024
+          && read(whole, a, sizeof(a)) == 512 && read(fd, b, sizeof(b)) == 512
+          && !memcmp(a, b, sizeof(a)) && b[510] == 0x55 && b[511] == 0xaa
+          && close(whole) == 0 && close(fd) == 0, subject);
+    check(chdir("/dev") == 0 && mount("./disk0p1", "/mnt", "vfat", 0, NULL) == -GENRT_EBUSY
+          && chdir("/") == 0
+          && mount("/etc/fstab", "/mnt", "vfat", 0, NULL) == -GENRT_EINVAL
+          && mount("/dev/disk1p3", "/mnt", "vfat", 0, NULL) == -GENRT_ENOTSUP, subject);
+
+    // Non-FAT slot 3 on the second drive; check the host's byte pattern
+    // across an unaligned head, multiple transport batches and a tail.
+    check(stat("/dev/disk1p1", &part) == -1 && errno == ENOENT
+          && stat("/dev/disk1", &part) == 0 && part.st_rdev != disk.st_rdev
+          && part.st_size == 261 * 512, subject);
+    fd = open("/dev/disk1p3", O_RDONLY);
+    static unsigned char bytes[65536 + 512 + 41];
+    check(fd >= 3 && fstat(fd, &part) == 0 && part.st_size == 258 * 512
+          && lseek(fd, 511, SEEK_SET) == 511
+          && read(fd, (void *)1, 1) == -1 && errno == EFAULT
+          && read(fd, bytes, sizeof(bytes)) == (ssize_t)sizeof(bytes), subject);
+    for (size_t i = 0; i < sizeof(bytes); ++i) check(bytes[i] == pattern(511 + i), subject);
+
+    int alias = dup(fd);
+    check(alias >= 3 && lseek(alias, -3, SEEK_END) == part.st_size - 3, subject);
+    pid_t child = fork();
+    check(child >= 0, subject);
+    if (!child) _exit(read(fd, a, 1) == 1 && a[0] == pattern(part.st_size - 3) ? 0 : 1);
+    int status;
+    check(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0
+          && read(alias, a, sizeof(a)) == 2 && a[0] == pattern(part.st_size - 2)
+          && a[1] == pattern(part.st_size - 1) && read(fd, a, 1) == 0
+          && close(alias) == 0 && close(fd) == 0, subject);
+    gtrt_pass(PRODUCER, subject);
+}
+
 static void mount_paths(void) {
     const char *subject = "mount-paths";
     gtrt_case_start(PRODUCER, subject);
@@ -810,6 +860,7 @@ int main(void) {
     check(writing || strcmp(phase, "verify") == 0, "phase");
     boot_mount_policy(writing);
     runtime_mounts(writing);
+    raw_devices();
     mount_paths();
     scale_traversal(writing);
     writable_io(writing);

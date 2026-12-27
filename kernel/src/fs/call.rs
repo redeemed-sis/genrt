@@ -170,6 +170,7 @@ fn execute(context: &mut ActiveContext<'_>, request: SyscallRequest) -> Result<u
 
             mount(
                 namespace()?,
+                path_base(AT_FDCWD, &source)?,
                 &source,
                 &target,
                 &fstype,

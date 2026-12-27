@@ -116,7 +116,7 @@ impl FileOps for Open {
         Ok(Progress { count, next })
     }
 
-    fn transfer_len(&self, write: bool, length: usize) -> Result<usize, Errno> {
+    fn transfer_len(&self, _offset: u64, write: bool, length: usize) -> Result<usize, Errno> {
         if !write {
             return Ok(length.min(IO_CAPACITY));
         }

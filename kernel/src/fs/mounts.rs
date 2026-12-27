@@ -1,115 +1,15 @@
-//! Stable disk selectors and owned, cancellation-safe runtime mount calls.
+//! Resolve a real source inode, claim its sector view and publish one mount.
 
 use super::{
-    fat::{Fat, SharedDisk},
-    vfs::Namespace,
+    fat::Fat,
+    vfs::{Location, Namespace},
 };
-use crate::{
-    block::{self, Mbr},
-    errno::{self, Errno},
-    sync::{OncePublication, SpinLock},
-};
-use alloc::{boxed::Box, sync::Arc};
+use crate::errno::{self, Errno};
+use alloc::sync::Arc;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Source {
-    disk: usize,
-    slot: usize,
-}
-
-struct Registry {
-    disks: [Option<Arc<SharedDisk>>; block::MAX_BOOT_DEVICES],
-    claimed: SpinLock<[[bool; 4]; block::MAX_BOOT_DEVICES]>,
-}
-
-static DISKS: OncePublication<Arc<Registry>> = OncePublication::new();
-
-impl Registry {
-    fn new(
-        devices: [Option<Box<dyn block::BlockDevice>>; block::MAX_BOOT_DEVICES],
-        count: usize,
-    ) -> Result<Arc<Self>, Errno> {
-        if count > block::MAX_BOOT_DEVICES
-            || devices.iter().take(count).any(Option::is_none)
-            || devices.iter().skip(count).any(Option::is_some)
-        {
-            return Err(errno::EIO);
-        }
-        Ok(Arc::new(Self {
-            disks: devices.map(|device| device.map(|device| Arc::new(SharedDisk::new(device)))),
-            claimed: SpinLock::new([[false; 4]; block::MAX_BOOT_DEVICES]),
-        }))
-    }
-
-    fn reserve(self: &Arc<Self>, source: Source) -> Result<Reservation, Errno> {
-        if self.disks[source.disk].is_none() {
-            return Err(errno::ENOENT);
-        }
-        {
-            let mut claimed = self.claimed.lock();
-            let slot = &mut claimed[source.disk][source.slot];
-            if *slot {
-                return Err(errno::EBUSY);
-            }
-            *slot = true;
-        }
-        Ok(Reservation {
-            registry: self.clone(),
-            source,
-            mounted: false,
-        })
-    }
-}
-
-struct Reservation {
-    registry: Arc<Registry>,
-    source: Source,
-    mounted: bool,
-}
-
-impl Reservation {
-    fn disk(&self) -> &Arc<SharedDisk> {
-        self.registry.disks[self.source.disk].as_ref().unwrap()
-    }
-}
-
-impl Drop for Reservation {
-    fn drop(&mut self) {
-        if !self.mounted {
-            self.registry.claimed.lock()[self.source.disk][self.source.slot] = false;
-        }
-    }
-}
-
-/// Retain discovered physical owners without reading partitions or mount policy.
-/// Task/bootstrap only; allocation and device property callbacks are unlocked.
-/// # Arguments
-/// * `count` - Discovery-order count matching the architecture's staging registry.
-/// # Returns
-/// Success after publishing stable disk identities, including an empty registry.
-/// # Errors
-/// `EIO` for a staging mismatch; `EBUSY` for duplicate registry publication.
-pub(super) fn register(count: usize) -> Result<(), Errno> {
-    let registry = Registry::new(block::take_boot_devices(), count)?;
-    DISKS.publish(registry).map_err(|_| errno::EBUSY)
-}
-
-/// Reserve a partition, construct its filesystem once and publish it atomically.
 pub(super) fn mount(
     namespace: &Namespace,
-    source: &[u8],
-    target: &[u8],
-    fstype: &[u8],
-    flags: usize,
-    data: usize,
-) -> Result<(), Errno> {
-    let registry = DISKS.get().ok_or(errno::ENOENT)?;
-    mount_with(namespace, registry, source, target, fstype, flags, data)
-}
-
-fn mount_with(
-    namespace: &Namespace,
-    registry: &Arc<Registry>,
+    base: Location,
     source: &[u8],
     target: &[u8],
     fstype: &[u8],
@@ -126,66 +26,34 @@ fn mount_with(
         return Err(errno::ENOTSUP);
     }
 
-    let mut reservation = registry.reserve(parse_source(source)?)?;
-    let disk = reservation.disk();
-    let mut device = disk.acquire();
-    let table = Mbr::read(&mut *device).map_err(super::fat::block_errno);
-    disk.restore(device);
-    let entry = table?.entries()[reservation.source.slot].ok_or(errno::ENOENT)?;
-    if !matches!(entry.partition_type, 0x0b | 0x0c) {
+    let view = namespace
+        .resolve(base, source, Default::default())?
+        .block_view()
+        .ok_or(errno::EINVAL)?;
+    if !matches!(view.partition_type, Some(0x0b | 0x0c)) {
         return Err(errno::ENOTSUP);
     }
-    let filesystem = Arc::new(Fat::from_partition(disk.clone(), entry, flags == 1)?);
-    // Traversal may itself need the same disk. Only retry a stale target;
-    // the source reservation and initialized volume survive that race.
+    let claim = view.claim().ok_or(errno::EBUSY)?;
+    let filesystem = Arc::new(Fat::mount(claim, flags == 1)?);
+    // The target may be on a sibling partition. Keep only the claim and
+    // resident volume, not the physical driver, across traversal and retries.
     loop {
         let location = namespace.resolve(namespace.root(), target, Default::default())?;
         if namespace.attach(location, filesystem.clone())? {
-            reservation.mounted = true;
             return Ok(());
         }
     }
 }
 
-fn parse_source(source: &[u8]) -> Result<Source, Errno> {
-    fn number(bytes: &[u8]) -> Result<usize, Errno> {
-        if bytes.is_empty() {
-            return Err(errno::EINVAL);
-        }
-        bytes.iter().try_fold(0usize, |n, byte| {
-            if !byte.is_ascii_digit() {
-                return Err(errno::EINVAL);
-            }
-            n.checked_mul(10)
-                .and_then(|n| n.checked_add((byte - b'0') as usize))
-                .ok_or(errno::EINVAL)
-        })
-    }
-    let suffix = source.strip_prefix(b"/dev/disk").ok_or(errno::EINVAL)?;
-    let separator = suffix
-        .iter()
-        .position(|byte| *byte == b'p')
-        .ok_or(errno::EINVAL)?;
-    let disk = number(&suffix[..separator])?;
-    let partition = number(&suffix[separator + 1..])?;
-    if disk >= block::MAX_BOOT_DEVICES || !(1..=4).contains(&partition) {
-        return Err(errno::EINVAL);
-    }
-    Ok(Source {
-        disk,
-        slot: partition - 1,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fs::vfs::Location;
     use crate::{
-        block::{BlockDevice, BlockError},
+        block::{self, BlockDevice, BlockError},
+        device::Registry,
         fs::{backend::*, ramfs::MountedRamfs},
     };
-    use alloc::{vec, vec::Vec};
+    use alloc::{boxed::Box, vec, vec::Vec};
     use core::sync::atomic::{AtomicUsize, Ordering};
     use fatfs::Write;
     use std::sync::Mutex;
@@ -215,17 +83,6 @@ mod tests {
         fn sync(&mut self) -> Result<(), BlockError> {
             Ok(())
         }
-    }
-
-    fn registry(bytes: Vec<u8>) -> (Arc<Registry>, Arc<AtomicUsize>) {
-        let reads = Arc::new(AtomicUsize::new(0));
-        let mut devices: [Option<Box<dyn BlockDevice>>; block::MAX_BOOT_DEVICES] =
-            [const { None }; block::MAX_BOOT_DEVICES];
-        devices[0] = Some(Box::new(Memory {
-            bytes: Arc::new(Mutex::new(bytes)),
-            reads: reads.clone(),
-        }));
-        (Registry::new(devices, 1).unwrap(), reads)
     }
 
     fn image() -> Vec<u8> {
@@ -269,27 +126,40 @@ mod tests {
         bytes
     }
 
-    fn namespace() -> Namespace {
-        Namespace::new(Arc::new(
+    fn namespace(bytes: Vec<u8>) -> (Namespace, Arc<AtomicUsize>) {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let registry = Arc::new(Registry::new());
+        registry
+            .insert_disk(
+                0,
+                3,
+                Box::new(Memory {
+                    bytes: Arc::new(Mutex::new(bytes)),
+                    reads: reads.clone(),
+                }),
+            )
+            .unwrap();
+        let mut ns = Namespace::new(Arc::new(
             MountedRamfs::new(
                 Vec::new(),
-                [b"/mnt/disk/EXTRA".to_vec(), b"/mnt/other".to_vec()]
-                    .map(|p| (p, crate::fs::backend::Attributes::synthetic(0o755)))
-                    .into(),
+                [
+                    b"/dev".to_vec(),
+                    b"/mnt/disk/EXTRA".to_vec(),
+                    b"/mnt/other".to_vec(),
+                ]
+                .map(|p| (p, crate::fs::backend::Attributes::synthetic(0o755)))
+                .into(),
             )
             .unwrap(),
         ))
-        .unwrap()
+        .unwrap();
+        ns.mount(b"/dev", Arc::new(crate::fs::devfs::DevFs(registry)))
+            .unwrap();
+        (ns, reads)
     }
 
-    fn call(
-        ns: &Namespace,
-        registry: &Arc<Registry>,
-        source: &[u8],
-        target: &[u8],
-        flags: usize,
-    ) -> Result<(), Errno> {
-        mount_with(ns, registry, source, target, b"vfat", flags, 0)
+    fn call(ns: &Namespace, source: &[u8], target: &[u8], flags: usize) -> Result<(), Errno> {
+        mount(ns, ns.root(), source, target, b"vfat", flags, 0)
     }
     fn resolve(ns: &Namespace, path: &[u8]) -> Result<Location, Errno> {
         ns.resolve(ns.root(), path, Default::default())
@@ -311,90 +181,59 @@ mod tests {
     }
 
     #[test]
-    fn registry_is_lazy_and_source_validation_and_reservation_precede_io() {
-        let (registry, reads) = registry(vec![0; 512]);
-        let ns = namespace();
-        assert_eq!(reads.load(Ordering::Relaxed), 0);
-        assert!(matches!(
-            resolve(&ns, b"/mnt/disk/MARKER"),
-            Err(errno::ENOENT)
-        ));
-        for source in [
-            b"/dev/disk0p0".as_slice(),
-            b"/dev/disk0p5",
-            b"/dev/disk32p1",
-            b"/dev/disk0p1x",
-            b"/dev/diskp1",
-        ] {
-            assert!(matches!(
-                call(&ns, &registry, source, b"/mnt/disk", 0),
-                Err(errno::EINVAL)
-            ));
-        }
-        assert!(matches!(
-            call(&ns, &registry, b"/dev/disk1p1", b"/mnt/disk", 0),
-            Err(errno::ENOENT)
-        ));
-        assert!(matches!(
-            call(&ns, &registry, b"/dev/disk0p1", b"relative", 0),
-            Err(errno::EINVAL)
-        ));
-        assert!(matches!(
-            call(&ns, &registry, b"/dev/disk0p1", b"/mnt/disk", 2),
-            Err(errno::EINVAL)
-        ));
-        assert!(matches!(
-            mount_with(&ns, &registry, b"/dev/disk0p1", b"/mnt/disk", b"ext4", 0, 0),
+    fn invalid_layout_preserves_raw_disk_and_lookup_never_rescans() {
+        let (ns, reads) = namespace(vec![0; 512]);
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+        let disk = resolve(&ns, b"/dev/disk0").unwrap();
+        assert_eq!(disk.stat().unwrap().size, 512);
+        assert!(disk.block_view().is_some());
+        assert_eq!(
+            call(&ns, b"/dev/disk0", b"/mnt/disk", 0),
             Err(errno::ENOTSUP)
-        ));
-        assert!(matches!(
-            mount_with(&ns, &registry, b"/dev/disk0p1", b"/mnt/disk", b"vfat", 0, 1),
+        );
+        assert_eq!(
+            call(&ns, b"/dev/disk0p1", b"/mnt/disk", 0),
+            Err(errno::ENOENT)
+        );
+        assert_eq!(
+            call(&ns, b"/mnt/other", b"/mnt/disk", 0),
             Err(errno::EINVAL)
-        ));
-        let barrier = std::sync::Barrier::new(2);
-        std::thread::scope(|scope| {
-            let reserve = || {
-                let result = registry.reserve(Source { disk: 0, slot: 0 });
-                barrier.wait();
-                result
-            };
-            let first = scope.spawn(reserve);
-            let second = scope.spawn(reserve);
-            let first = first.join().unwrap();
-            let second = second.join().unwrap();
-            assert_eq!(usize::from(first.is_ok()) + usize::from(second.is_ok()), 1);
-        });
-        assert_eq!(reads.load(Ordering::Relaxed), 0);
-        let failed = call(&ns, &registry, b"/dev/disk0p1", b"/mnt/disk", 0);
-        assert!(matches!(failed, Err(errno::EIO)));
-        assert!(registry.reserve(Source { disk: 0, slot: 0 }).is_ok());
-        assert_eq!(ns.mount_count(), 0);
+        );
+        let mut dir = resolve(&ns, b"/dev")
+            .unwrap()
+            .open(OpenFlags {
+                read: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(dir.readdir(0, &mut [0; 512]).unwrap().next, 1);
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
     }
 
     #[test]
     fn runtime_mount_selects_original_slots_and_rolls_back_conflicts_and_failures() {
-        let (registry, _) = registry(image());
-        let ns = namespace();
-        let empty = call(&ns, &registry, b"/dev/disk0p1", b"/mnt/disk", 0);
+        let (ns, reads) = namespace(image());
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+        let empty = call(&ns, b"/dev/disk0p1", b"/mnt/disk", 0);
         assert!(matches!(empty, Err(errno::ENOENT)));
-        let failed = call(&ns, &registry, b"/dev/disk0p2", b"/missing", 0);
+        let failed = call(&ns, b"/dev/disk0p2", b"/missing", 0);
         assert!(matches!(failed, Err(errno::ENOENT)));
-        assert_eq!(ns.mount_count(), 0);
-        let first = call(&ns, &registry, b"/dev/disk0p2", b"/mnt/disk", 0);
+        assert_eq!(ns.mount_count(), 1);
+        let first = call(&ns, b"/dev/disk0p2", b"/mnt/disk", 0);
         assert!(matches!(
-            call(&ns, &registry, b"/dev/disk00p02", b"/mnt/other", 1),
+            call(&ns, b"/dev/../dev//./disk0p2", b"/mnt/other", 1),
             Err(errno::EBUSY)
         ));
         assert_eq!(first, Ok(()));
         assert!(matches!(
-            call(&ns, &registry, b"/dev/disk0p2", b"/mnt/other", 0),
+            call(&ns, b"/dev/disk0p2", b"/mnt/other", 0),
             Err(errno::EBUSY)
         ));
         assert_eq!(read(&ns, b"/mnt/disk/MARKER"), b"first");
         assert_eq!(read(&ns, b"/mnt/disk/fstab"), b"invalid kernel policy");
-        let conflict = call(&ns, &registry, b"/dev/disk0p4", b"/mnt/disk", 0);
+        let conflict = call(&ns, b"/dev/disk0p4", b"/mnt/disk", 0);
         assert_eq!(conflict, Err(errno::EBUSY));
-        let second = call(&ns, &registry, b"/dev/disk0p4", b"/mnt/disk/EXTRA", 1);
+        let second = call(&ns, b"/dev/disk0p4", b"/mnt/disk/EXTRA", 1);
         assert_eq!(second, Ok(()));
         assert_eq!(read(&ns, b"/mnt/disk/EXTRA/MARKER"), b"second");
         let node = resolve(&ns, b"/mnt/disk/EXTRA/MARKER").unwrap();
@@ -419,16 +258,15 @@ mod tests {
 
     #[test]
     fn mount_waits_for_disk_and_releases_it_before_traversing_parent_volume() {
-        let (registry, _) = registry(image());
-        let ns = namespace();
-        call(&ns, &registry, b"/dev/disk0p2", b"/mnt/disk", 0).unwrap();
-        let disk = registry.disks[0].as_ref().unwrap();
+        let (ns, reads) = namespace(image());
+        call(&ns, b"/dev/disk0p2", b"/mnt/disk", 0).unwrap();
+        let disk = resolve(&ns, b"/dev/disk0").unwrap().block_view().unwrap();
+        assert!(reads.load(Ordering::Relaxed) > 1);
         std::thread::scope(|scope| {
             let device = disk.acquire();
-            let mount =
-                scope.spawn(|| call(&ns, &registry, b"/dev/disk0p4", b"/mnt/disk/EXTRA", 1));
+            let mount = scope.spawn(|| call(&ns, b"/dev/disk0p4", b"/mnt/disk/EXTRA", 1));
             disk.wait_for_contention();
-            disk.restore(device);
+            drop(device);
             mount.join().unwrap().unwrap();
         });
         assert_eq!(read(&ns, b"/mnt/disk/EXTRA/MARKER"), b"second");

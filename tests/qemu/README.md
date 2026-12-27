@@ -50,8 +50,8 @@ remain uninstrumented and reject diagnostic kernel markers.
   The `devfs` case uses a character rendezvous and a read-only block fixture.
   The writer requires a reader in the scheduler's Blocked state. Raw and libc
   directory types, stat, shared positions, mutation errors and production
-  `ls -l` output are checked separately from the empty production `/dev`
-  verified by `userspace-contract`.
+  `ls -l` output are checked separately from the empty `/dev` in the
+  diskless `userspace-contract`.
   The `procfs` step checks all four CPUs, shared read positions, retry after
   copyout failure and repeated open/close accounting. Its test-only command
   and binary result verify one accepted write, including refusal of a child
@@ -77,8 +77,11 @@ remain uninstrumented and reject diagnostic kernel markers.
   No test backend or mount fixture is included in production artifacts.
 - `user-fault`: test-enabled kernel coordinator that joins a faulting EL0
   process and verifies exact fault classification and frame return with a live heap.
-- `storage-contract`: production kernel on four CPUs, with a controlled raw
-  MBR/FAT32 fixture and a test-only supervisor. Checks mount paths, multi-cluster
+- `storage-contract`: production kernel on four CPUs with two test disks and a
+  test-only supervisor. `raw-devices` compares a mounted FAT boot sector with
+  its physical disk and checks patterned reads from non-FAT slot 3 on disk1,
+  capacities, EOF, shared offsets and write rejection. The host compares the
+  complete second image after each boot. Other cases check mount paths, multi-cluster
   I/O, independent append/truncate coherence, fsync, shared fork/dup offsets and
   cross-CPU append serialization with unaligned 4109-byte records.
   `fat-scale-enumerate` collects 4352 directory identities on each boot.

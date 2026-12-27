@@ -47,6 +47,9 @@ impl Location {
     pub(super) fn device(&self) -> u64 {
         self.mount.device
     }
+    pub(super) fn block_view(&self) -> Option<Arc<crate::block::view::BlockView>> {
+        self.dentry.inode.block_view()
+    }
     pub(super) fn stat(&self) -> Result<Stat, Errno> {
         self.dentry.inode.stat()
     }

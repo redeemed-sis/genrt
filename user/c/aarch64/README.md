@@ -229,13 +229,14 @@ negative errno. Lengths are signed 64-bit byte counts.
 ## File synchronization and transfer lengths
 
 `mount(source, target, type, flags, data)` uses `SYS_MOUNT=23` and x0 through
-x4 in that order. `<sys/mount.h>` supports `/dev/diskNpM`, absolute existing
+x4 in that order. `<sys/mount.h>` supports VFS partition paths, absolute existing
 directories, `vfat`/`fat32`, zero or `MS_RDONLY=1`, and NULL data. Success returns
 zero; failures return direct negative errno. Bad pointers yield `-EFAULT`,
 unsupported types `-ENOTSUP`, unsupported flags/data `-EINVAL`, and conflicting
 or repeated mounts `-EBUSY`. The namespace is global; all processes may mount
 until credentials exist. Existing cwd/FDs stay pinned and unmount is absent.
-See [ADR-0072](../../../memory/decisions/ADR-0072-runtime-mounts-and-userspace-init.md).
+See [ADR-0072](../../../memory/decisions/ADR-0072-runtime-mounts-and-userspace-init.md)
+and [ADR-0105](../../../memory/decisions/ADR-0105-block-devices.md).
 
 `dup(int fd)` uses `SYS_DUP=21`; `dup2(int fd, int target)` uses `SYS_DUP2=22`.
 Arguments occupy x0/x1 and success returns the new descriptor in x0. All slots,

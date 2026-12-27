@@ -1,4 +1,5 @@
-use super::*;
+use super::{view::BlockView, *};
+use alloc::boxed::Box;
 use alloc::{sync::Arc, vec, vec::Vec};
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -95,7 +96,10 @@ fn partition_translation_bounds_and_noop_do_not_touch_parent() {
     let mut device = MemoryDevice::new(10);
     device.bytes[..512].fill(1);
     let calls = device.calls.clone();
-    let mut partition = PartitionDevice::new(Box::new(device), entry(2, 3)).unwrap();
+    let mut partition = BlockView::whole(Box::new(device))
+        .partition(entry(2, 3))
+        .unwrap()
+        .acquire();
     assert_eq!(partition.capacity_sectors(), 3);
     partition.write_sectors(2, &[7; 512]).unwrap();
     let mut bytes = [0; 512];
@@ -123,7 +127,7 @@ fn partition_translation_bounds_and_noop_do_not_touch_parent() {
 fn partition_rejects_invalid_manually_constructed_extents() {
     for extent in [entry(0, 2), entry(1, 0), entry(9, 2), entry(u64::MAX, 2)] {
         assert!(matches!(
-            PartitionDevice::new(Box::new(MemoryDevice::new(10)), extent),
+            BlockView::whole(Box::new(MemoryDevice::new(10))).partition(extent),
             Err(BlockError::OutOfBounds)
         ));
     }
@@ -140,7 +144,10 @@ fn injected_io_errors_propagate_without_modifying_destination() {
         let mut device = MemoryDevice::new(10);
         device.fail = Some(error);
         assert_eq!(Mbr::read(&mut device), Err(error));
-        let mut partition = PartitionDevice::new(Box::new(device), entry(1, 9)).unwrap();
+        let mut partition = BlockView::whole(Box::new(device))
+            .partition(entry(1, 9))
+            .unwrap()
+            .acquire();
         assert_eq!(partition.is_read_only(), error == BlockError::ReadOnly);
         let mut buffer = [42; 512];
         assert_eq!(partition.read_sectors(0, &mut buffer), Err(error));
@@ -151,7 +158,7 @@ fn injected_io_errors_propagate_without_modifying_destination() {
 }
 
 #[test]
-fn mbr_selects_first_fat32_in_table_order_and_accepts_adjacent_extents() {
+fn mbr_preserves_types_and_accepts_adjacent_extents() {
     let mut bytes = mbr();
     put(&mut bytes, 0, 0x83, 1, 5);
     put(&mut bytes, 1, 0x0b, 6, 4);
@@ -160,7 +167,7 @@ fn mbr_selects_first_fat32_in_table_order_and_accepts_adjacent_extents() {
     let table = Mbr::parse(&bytes, 20).unwrap();
     assert!(table.entries()[0].unwrap().bootable);
     assert_eq!(
-        table.first_fat32(),
+        table.entries()[1],
         Some(PartitionEntry {
             partition_type: 0x0b,
             ..entry(6, 4)
@@ -169,7 +176,13 @@ fn mbr_selects_first_fat32_in_table_order_and_accepts_adjacent_extents() {
     let mut device = MemoryDevice::new(20);
     device.bytes[..512].copy_from_slice(&bytes);
     assert_eq!(Mbr::read(&mut device).unwrap(), table);
-    assert!(Mbr::parse(&mbr(), 20).unwrap().first_fat32().is_none());
+    assert!(
+        Mbr::parse(&mbr(), 20)
+            .unwrap()
+            .entries()
+            .iter()
+            .all(Option::is_none)
+    );
 }
 
 #[test]
@@ -211,17 +224,47 @@ fn mbr_rejects_overlap_containment_and_handles_32bit_lba_sum() {
 }
 
 #[test]
-fn boot_registry_transfers_owner_once_and_returns_rejected_owner() {
-    assert!(take_boot_devices().iter().all(Option::is_none));
-    for index in 0..MAX_BOOT_DEVICES {
-        assert!(install_boot_device(Box::new(MemoryDevice::new(index + 2))).is_ok());
+fn raw_reads_clip_edges_and_batch_aligned_middle_even_while_claimed() {
+    let count = MAX_TRANSFER_SECTORS + 3;
+    let mut device = MemoryDevice::new(count + 3);
+    let mut header = mbr();
+    put(&mut header, 2, 0x83, 2, count as u32);
+    device.bytes[..SECTOR_SIZE].copy_from_slice(&header);
+    let start = 2 * SECTOR_SIZE;
+    let size = count * SECTOR_SIZE;
+    for (i, byte) in device.bytes[start..start + size].iter_mut().enumerate() {
+        *byte = (i % 251) as u8;
     }
-    let rejected = install_boot_device(Box::new(MemoryDevice::new(3)))
-        .err()
-        .unwrap();
-    assert_eq!(rejected.capacity_sectors(), 3);
-    for (index, device) in take_boot_devices().into_iter().enumerate() {
-        assert_eq!(device.unwrap().capacity_sectors(), (index + 2) as u64);
-    }
-    assert!(take_boot_devices().iter().all(Option::is_none));
+    let calls = device.calls.clone();
+    let disk = BlockView::whole(Box::new(device));
+    let [None, None, Some(partition), None] = disk.partitions().unwrap() else {
+        panic!("slot lost")
+    };
+    assert_eq!(partition.partition_type, Some(0x83));
+    let claim = partition.claim().unwrap();
+    assert!(partition.claim().is_none());
+    let mut bytes = vec![0; size + 8];
+    let len = size - 7;
+    assert_eq!(claim.view().read_at(7, &mut bytes), Ok(len));
+    assert!(
+        bytes[..len]
+            .iter()
+            .enumerate()
+            .all(|(i, b)| *b == ((i + 7) % 251) as u8)
+    );
+    // MBR, one leading sector, one full batch, then two sectors.
+    assert_eq!(calls.load(Ordering::Relaxed), 4);
+    assert_eq!(partition.read_at(size as u64, &mut bytes), Ok(0));
+    assert_eq!(partition.read_at(u64::MAX, &mut bytes), Ok(0));
+    assert_eq!(calls.load(Ordering::Relaxed), 4);
+    drop(claim);
+    assert!(partition.claim().is_some());
+    std::thread::scope(|scope| {
+        let hold = disk.acquire();
+        let other = scope.spawn(|| partition.read_at(511, &mut bytes[..2]));
+        partition.wait_for_contention();
+        drop(hold);
+        assert_eq!(other.join().unwrap(), Ok(2));
+    });
+    assert_eq!(&bytes[..2], &[9, 10]);
 }

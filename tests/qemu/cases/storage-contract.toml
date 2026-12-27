@@ -22,6 +22,11 @@ subject = "runtime-mounts"
 [[steps]]
 action = "expect_case"
 producer = "storage-supervisor"
+subject = "raw-devices"
+
+[[steps]]
+action = "expect_case"
+producer = "storage-supervisor"
 subject = "mount-paths"
 
 [[steps]]

@@ -227,6 +227,7 @@ pub(super) trait InodeOps: Send + Sync {
         covered: &dyn Fn(Node) -> bool,
     ) -> Result<(), Errno>;
     fn check_search(&self) -> Result<(), Errno>;
+    fn block_view(&self) -> Option<Arc<crate::block::view::BlockView>>;
     fn stat(&self) -> Result<Stat, Errno>;
     fn open(self: Arc<Self>, binding: &Dentry, flags: OpenFlags)
     -> Result<Box<dyn FileOps>, Errno>;
@@ -446,6 +447,9 @@ impl<B: Backend> InodeOps for Inode<B> {
 
     fn check_search(&self) -> Result<(), Errno> {
         self.backend().check_search(self)
+    }
+    fn block_view(&self) -> Option<Arc<crate::block::view::BlockView>> {
+        self.backend().block_view(self)
     }
     fn stat(&self) -> Result<Stat, Errno> {
         let mut stat = self.backend().stat(self)?;
