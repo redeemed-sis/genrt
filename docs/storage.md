@@ -27,7 +27,8 @@ durability guarantee: call fsync on the parent directory or sync before reboot.
 ## Boot mount configuration
 
 The kernel publishes the initramfs root with [devfs](../kernel/src/fs/README.md#device-nodes)
-at `/dev` and retains discovered disks before starting EL0.
+at `/dev` and [procfs](../kernel/src/fs/README.md#generated-files) at
+`/proc`. It retains discovered disks before starting EL0.
 It neither opens FAT32 volumes nor reads or parses fstab during
 bootstrap. `/init` validates the entire `/etc/fstab`, applies automatic entries
 in order using `mount()`, then execs `/bin/shell` in the same process.
@@ -85,7 +86,7 @@ This Linux-shaped genrt subset accepts `/dev/diskNpM`, an existing absolute
 directory, `vfat` or `fat32`, flags zero or `MS_RDONLY`, and NULL data. Errors are
 direct negative errno values; unsupported types/options fail explicitly. All
 processes may request global mounts until a credentials model exists.
-The namespace permits 16 mounts beyond the root and devfs. Duplicate partitions, duplicate
+The namespace permits 16 mounts beyond the root, devfs and procfs. Duplicate partitions, duplicate
 targets, root replacement and mounts hiding existing child mounts are rejected.
 Existing cwd/open descriptions retain their old pinned location; fresh absolute
 lookups see the new mount. Unmount and per-process namespaces are absent.
@@ -553,7 +554,7 @@ See [ADR-0102](../memory/decisions/ADR-0102-file-lifecycle.md).
   operation reserves the physical owner before library work; contenders sleep
   on a condition queue. Sector calls use the reserved owner without holding
   a spinlock. Partitions have separate caches; each can be mounted only once.
-- The first initialization thread publishes the root and devfs before EL0.
+- The first initialization thread publishes root, devfs and procfs before EL0.
   Userspace requests are the only production FAT mount path.
   Runtime FAT calls run with IRQs enabled, outside process,
   scheduler, OFD and volume spinlocks. Namespace work takes the filesystem lease;

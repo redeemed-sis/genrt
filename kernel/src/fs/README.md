@@ -4,7 +4,7 @@ The mount-aware VFS separates pathname, descriptor, and process policy from
 filesystem backends. The production root is readonly initramfs-backed ramfs;
 userspace can mount FAT32 partitions from QEMU virtio or Pi microSD.
 `/init` reads `/etc/fstab` from initramfs; there is no implicit disk mount.
-A writable/generated backend is enabled only for controlled tests.
+The writable test backend is enabled only for controlled tests.
 
 | Module | Responsibility |
 | --- | --- |
@@ -19,19 +19,20 @@ A writable/generated backend is enabled only for controlled tests.
 | `read` | Owned fixed-length file capture through ordinary OFD transactions |
 | `ramfs`, `initramfs` | Readonly archive adapter and deterministic boot indexing |
 | `devfs` | Flat view of the [kernel device registry](../device.rs) at `/dev` |
+| [procfs](procfs/mod.rs) | Nested, kernel-published reports and controls at `/proc` |
 | `fat` | Leased FAT32 operations, stable nodes and sector adaptation |
 | `mounts` | Persistent disk registry, partition reservations, and mount transactions |
 | `testfs` (test-only) | Independent writable/generated instances and blocking I/O fixture |
 
 ## Namespace and paths
 
-The first ordinary initialization thread mounts devfs on the initramfs root,
+The first ordinary initialization thread mounts devfs and procfs on the initramfs root,
 discovers block owners and publishes the namespace before EL0. It does not parse fstab
 or construct FAT filesystems. One global namespace attaches instances at existing
 directories. Mounts and referenced nodes remain stable; dynamic unmount is not
 implemented. Invalid or conflicting registration fails without replacing an
 existing mount.
-The namespace has room for 16 more mounts in addition to the root and devfs.
+The namespace has room for 16 more mounts beyond the root, devfs and procfs.
 Mountpoint crossing and conflict checks use filesystem-instance/node identity,
 so FAT case and short-name aliases cannot bypass a mounted filesystem.
 
@@ -155,6 +156,75 @@ and executable capture never call the driver. Device writes have no regular
 file EOF, even with `O_APPEND`. Unsupported seek returns `ESPIPE`; unsupported
 transfers and sync return `ENOTSUP`. See [ADR-0103](../../../memory/decisions/ADR-0103-devfs.md).
 
+## Generated files
+
+The kernel mounts procfs before publishing the namespace, without fstab,
+disk access or a profiling feature. The archive supplies an empty directory;
+older archives get a synthesized mountpoint just like devfs. These commands
+work on a diskless system:
+
+```text
+ls -l /proc
+cat /proc/uptime
+cat /proc/version
+cat /proc/meminfo
+cat /proc/cpuinfo
+```
+
+[Built-in reports](procfs/files.rs) are regular files (0444) with no storage.
+`st_size` and `st_blocks` are zero: read to EOF. Each open captures a stable
+view. Rewind with `lseek(fd, 0, SEEK_SET)` to read it again; reopen to refresh.
+Other seeks return `ESPIPE`. Aliases from dup and fork share the same cursor.
+
+| File | Fields and units |
+| --- | --- |
+| `uptime` | Seconds since entry to `kernel_main`, decimal point and nine fractional digits. The underlying counter sets the resolution. |
+| `version` | `genrt`, kernel package name and Cargo package version, not a release tag. |
+| `meminfo` | `FrameSize` (bytes), `FramesTotal` (usable frames minus the permanent kernel heap reservation), `FramesFree` (currently free frames), `KernelHeapUsed` and `KernelHeapFree` (allocator bytes). Frame and heap counters are sampled separately. |
+| `cpuinfo` | One record per registered logical `processor`, opaque `hardware_id` in hex, optional DT `platform` model and `counter_hz` if known. This is the timer frequency, not the CPU clock. |
+
+### Registering a provider
+
+In an ordinary preemptible kernel task after initialization:
+
+```rust
+use crate::fs::procfs::{self, Mode};
+
+let group = procfs::root()?.create_dir("subsystem")?;
+let status = group.register_file("status", Mode::ReadOnly, |_| {
+    Ok(procfs::snapshot(b"ready\n"))
+})?;
+// On teardown, explicitly remove children before their parent.
+status.unregister()?;
+group.unregister()?;
+```
+
+Registration publishes one initialized component in insertion order. Dropping
+the handle does not remove it. Only the exact publication can be withdrawn.
+The VFS detaches its binding under the same lease as lookup. Existing opens
+keep their original data; a replacement gets a new inode. Nonempty directories
+and directories pinned by an open, cwd or mount cannot be withdrawn. Directory
+cookies are indexes, so rewind after concurrent mutation to get a fresh list.
+
+- Use `snapshot` for static, owned or shared immutable bytes (including
+  `Arc<[u8]>`). For direct offset reads implement [File](procfs/mod.rs).
+- Use [sequential](procfs/seq.rs) for indexed reports. Capture immutable
+  inputs on open. Format one nonempty record per index, returning false
+  without writing at EOF. The per-open bound is for one record, not the
+  report. The formatter may run again after a failed copyout or rewind.
+- `Mode::Control` (0200) and `Mode::ReadWrite` (0644) declare a maximum
+  command length. Empty writes do nothing. Oversized writes fail with
+  `E2BIG` before staging growth. For other writes, validate the entire
+  command and authorize the current caller before applying it once. A
+  command does not move the report cursor on a read/write description.
+  No production control is registered. See the [test provider](testfs/proc.rs).
+
+Providers execute outside registry, VFS namespace and process locks. They
+receive the actual generation-bearing thread identity at open and on I/O;
+an inherited descriptor is not authorization. Generated reads return at most
+4 KiB per call; directory batches use the full requested capacity. No report
+worker or refresh timer runs. See [ADR-0104](../../../memory/decisions/ADR-0104-procfs.md).
+
 ## Metadata and access
 
 [Metadata calls](call/metadata.rs) share the normal component walk. Relative
@@ -235,8 +305,9 @@ and offset. Fork peers serialize on the same storage; independent opens own
 separate storage. Copy write input once after acquisition. Keep the lease
 through sleeps and return it without shrinking on both success and failure.
 Growth is allowed only beyond 4096 bytes when the retained capacity is
-insufficient. Read, write and getdents64 accept the requested byte count, with no fixed
-usercopy cap; unrepresentable counts fail with `EINVAL`, failed buffer growth
+insufficient. There is no fixed usercopy cap. Providers can admit a short
+read or reject an oversized command before growing staging. Unrepresentable
+counts fail with `EINVAL`, failed buffer growth
 with `ENOMEM`. Generic staging avoids ephemeral small-I/O allocation:
 private I/O state is prepared during open and generated output uses bounded storage.
 The resident FAT library is an explicit exception for small cache/run metadata
@@ -318,7 +389,7 @@ Both preserve the OFD position and zero-fill newly exposed bytes.
 continue through VFS. `SYS_DUP=21` and `SYS_DUP2=22` provide descriptor
 duplication. `SYS_FSYNC=20` adds explicit durability; withdrawn number
 19 stays unknown. Writable open flags are supported
-where the backend supports them; ramfs remains readonly. File transfers use
+where the backend supports them; ramfs remains readonly. Storage transfers use
 the full caller-specified count through retained staging; a backend can still
 return partial progress or EOF. GETDENTS64 (8) stages as many whole,
 8-byte-aligned records as fit in the requested byte count. Ramfs walks its
@@ -381,7 +452,7 @@ Its backend, fixtures, and protocol markers are test-only. Ordinary userspace,
 shell, SMP, and release checks continue to exercise the production ramfs root.
 
 The Pi SDHOST backend uses these same interfaces without FAT/VFS special cases.
-Procfs, dynamic unmount, links, credential enforcement, metadata mutation,
+Dynamic unmount, links, credential enforcement, metadata mutation,
 terminal integration, and a page cache remain separate work.
 
 See [ADR-0062](../../../memory/decisions/ADR-0062-mount-aware-vfs-and-shared-open-descriptions.md)

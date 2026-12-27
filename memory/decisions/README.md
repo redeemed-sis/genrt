@@ -121,5 +121,6 @@ growth.
 | [0101](ADR-0101-typed-vfs-objects.md) | Typed VFS objects and canonical bindings | Accepted | VFS identity, FAT and descriptor ownership | [0062](ADR-0062-mount-aware-vfs-and-shared-open-descriptions.md), [0063](ADR-0063-reusable-open-description-io-storage.md), [0067](ADR-0067-resident-fat-and-canonical-file-handles.md), [0077](ADR-0077-directory-mutations-and-node-pins.md), [0078](ADR-0078-vfs-removal-admission.md), [0079](ADR-0079-exclusive-uart-file-transfer.md), [0095](ADR-0095-blocking-vfs.md), [0100](ADR-0100-directory-streams.md) (partial; see decision) | [0102](ADR-0102-file-lifecycle.md) (file lifetime and replacement) |
 | [0102](ADR-0102-file-lifecycle.md) | File lifetime and namespace replacement | Accepted | VFS, FAT, syscall ABI and libc | [0077](ADR-0077-directory-mutations-and-node-pins.md), [0078](ADR-0078-vfs-removal-admission.md), [0101](ADR-0101-typed-vfs-objects.md) (partial; see decision) | - |
 | [0103](ADR-0103-devfs.md) | Device registration and devfs | Accepted | Kernel devices, VFS, metadata ABI and bootstrap | [0072](ADR-0072-runtime-mounts-and-userspace-init.md) (initial namespace) | - |
+| [0104](ADR-0104-procfs.md) | Kernel-published files and procfs | Accepted | VFS, provider lifetime, generated I/O and bootstrap | - | - |
 
 Use [`TEMPLATE.md`](TEMPLATE.md) for new decisions.

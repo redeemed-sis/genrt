@@ -10,9 +10,8 @@ interrupts off a real-time CPU without rebuilding drivers.
 
 ## Scope
 
-- Implement a generated procfs backend using the existing VFS. Mount it at
-  `/proc` during startup. Files must support ordinary open, partial reads,
-  offsets, EOF, close and directory enumeration. No on-disk files.
+- Register IRQ providers with the [existing procfs backend](../../kernel/src/fs/README.md#generated-files)
+  as part of [#62](https://github.com/redeemed-sis/genrt/issues/62).
 - Provide `/proc/interrupts` with stable kernel IRQ identifiers, registered
   device names, per-CPU delivery counts and unhandled counts. Show shared
   participants on the same line. Count one delivery, not one per callback.

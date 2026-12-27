@@ -444,6 +444,12 @@ accepted ADRs remain authoritative when details differ.
   character and block nodes; production registers neither yet. Device opens
   use normal VFS descriptions. UART endpoints and the persistent disk
   registry remain separate. Sixteen runtime mount slots remain available.
+- [procfs](decisions/ADR-0104-procfs.md) is mounted at `/proc` before
+  namespace publication, including diskless boots. `uptime`, `version`,
+  `meminfo` and `cpuinfo` are read-only per-open reports. Kernel providers
+  can register and withdraw nested directories and generated files, serve
+  binary snapshots, stream records or accept bounded commands. No production
+  control is registered. See the [provider guide](../kernel/src/fs/README.md#generated-files).
 - The kernel retains discovered disks before publishing the namespace.
   `mount=23` accepts `/dev/diskNpM`, absolute existing directories, `vfat`/`fat32`,
   flags zero or readonly, and NULL data. SMP-safe additive publication retains

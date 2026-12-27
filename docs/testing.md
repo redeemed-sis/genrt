@@ -60,6 +60,16 @@ writer on different CPUs, raw and libc directory types, stat and device
 numbers, dup/dup2/fork offsets, rejected mutations and captured `ls -l`.
 Host tests cover registration races, session release and staging reuse.
 
+[procfs](../kernel/src/fs/README.md#generated-files) is checked without a
+disk or custom providers in `userspace-contract`: enumerate the four files,
+check metadata, read in seven-byte fragments, validate memory accounting
+and reject namespace mutations. The four-CPU `vfs-contract` adds a copyout
+fault and retry across aliases, rewind, binary reads, command validation,
+authorization after fork and steady heap usage over repeated opens. Only
+this test kernel registers `/proc/test-only`. Host tests exercise withdrawal
+and replacement while open, large directory batches, multi-record streaming
+and bounded commands that preserve the read cursor.
+
 [Metadata ABI](../memory/decisions/ADR-0099-file-metadata.md) coverage:
 `userspace-contract` calls all six public functions and raw operations,
 including invalid inputs, advisory checks, UART and redirected descriptors.

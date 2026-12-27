@@ -28,7 +28,8 @@ Use the narrowest document that owns the question:
 | Agent workflow | [`development/agent-workflow.md`](development/agent-workflow.md) |
 | Debugging | [`development/debugging.md`](development/debugging.md) |
 | Active hardening backlog | [`roadmap/hardening.md`](roadmap/hardening.md) |
-| Proposed procfs and IRQ controls | [`roadmap/procfs.md`](roadmap/procfs.md) |
+| Generated files and provider API | [procfs](../kernel/src/fs/README.md#generated-files) |
+| Proposed IRQ controls | [`roadmap/procfs.md`](roadmap/procfs.md) |
 
 Do not create calendar-based status plans. Update project memory and the owning
 module documentation when behavior changes.

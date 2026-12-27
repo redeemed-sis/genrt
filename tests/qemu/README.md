@@ -52,6 +52,11 @@ remain uninstrumented and reject diagnostic kernel markers.
   directory types, stat, shared positions, mutation errors and production
   `ls -l` output are checked separately from the empty production `/dev`
   verified by `userspace-contract`.
+  The `procfs` step checks all four CPUs, shared read positions, retry after
+  copyout failure and repeated open/close accounting. Its test-only command
+  and binary result verify one accepted write, including refusal of a child
+  using an inherited descriptor. `userspace-contract` separately checks
+  the four production reports, metadata and namespace protection.
   Pending reads remain blocked until the controller writes `1` to the fixture's
   `pending-control` file (`0` rearms an idle gate). The scenario waits beyond
   the former 10 ms completion window before release, without requiring peer

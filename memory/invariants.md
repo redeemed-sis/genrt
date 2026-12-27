@@ -336,13 +336,19 @@ Changes that invalidate one require architecture review and an ADR.
 - Generic usercopy has no fixed byte cap: validate the entire range, including
   overflow and every page's permissions, before copying any destination byte.
   Large copies/growth run in IRQ-enabled task context, outside owner locks.
-  File I/O and directory batches retain requested lengths; stdin/profile
+  Storage I/O and directory batches retain requested lengths; stdin/profile
   staging is not a global transfer policy.
 - [devfs](decisions/ADR-0103-devfs.md) is present before namespace publication.
   Only task-context registration publishes names and stable device IDs.
   Registry lookup and enumeration never open devices; never hold the registry
   lease through callbacks or usercopy. Inodes pin registrations, descriptions
   own sessions, and device reads prevalidate the consuming destination.
+- [procfs](decisions/ADR-0104-procfs.md) is kernel-managed before EL0.
+  A registration is one publication, not a path. Withdrawal detaches its VFS
+  binding without redirecting open descriptions. Run providers in task context
+  outside registry, namespace and process locks. Failed copyout must not
+  consume report data. Admit whole bounded commands before staging growth;
+  validate and authorize the actual caller before mutation.
 - Root namespace publication and optional storage discovery run in the
   first ordinary task before EL0. Disk mount configuration belongs to userspace:
   `/init` reads initramfs `/etc/fstab`; the kernel never parses it or implicitly
