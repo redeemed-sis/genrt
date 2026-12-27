@@ -7,8 +7,10 @@ use crate::{
     sched::{self, CommitResult, CompletionResult, WaitCause, WaitToken},
     time::{self, TimedEvent},
 };
+use alloc::{collections::TryReserveError, vec::Vec};
 use core::sync::atomic::{AtomicBool, Ordering};
 
+#[derive(Clone, Copy)]
 struct Waiters {
     slots: [Option<WaitToken>; KERNEL_THREAD_CAPACITY],
     len: usize,
@@ -27,7 +29,7 @@ impl Waiters {
         self.len += 1;
     }
 
-    fn remove(&mut self, token: WaitToken) {
+    fn remove(&mut self, token: WaitToken) -> bool {
         if let Some(i) = self.slots[..self.len]
             .iter()
             .position(|v| *v == Some(token))
@@ -35,7 +37,9 @@ impl Waiters {
             self.slots.copy_within(i + 1..self.len, i);
             self.len -= 1;
             self.slots[self.len] = None;
+            return true;
         }
+        false
     }
 }
 
@@ -69,7 +73,7 @@ impl WaitQueue {
     /// # Panics
     /// If blocking is attempted from IRQ or under preemption exclusion.
     pub fn wait_until(&self, ready: impl FnMut() -> bool) {
-        self.wait(ready, None);
+        wait(&[self], ready, None);
     }
 
     /// Wait in task context, rechecking after notifications.
@@ -81,52 +85,114 @@ impl WaitQueue {
     /// # Panics
     /// If blocking is attempted from IRQ or under preemption exclusion.
     pub fn wait_until_counter(&self, deadline: u64, ready: impl FnMut() -> bool) -> bool {
-        self.wait(ready, Some(deadline))
+        wait(&[self], ready, Some(deadline))
+    }
+}
+
+/// Task-owned wait-for-any. Queue borrows outlive registration and teardown.
+/// All fallible preparation precedes publication of any scheduler identity.
+#[derive(Default)]
+pub struct WaitSet<'a> {
+    queues: Vec<&'a WaitQueue>,
+}
+
+impl<'a> WaitSet<'a> {
+    /// Include a source once, even when several conditions share it.
+    /// # Arguments
+    /// * `queue` - Stable source borrowed for this set's lifetime.
+    /// # Returns
+    /// Success for new or existing sources. May allocate in task context.
+    /// # Errors
+    /// Reservation failure leaves the set unchanged and no queues subscribed.
+    pub fn add(&mut self, queue: &'a WaitQueue) -> Result<(), TryReserveError> {
+        if !self.queues.iter().any(|q| core::ptr::eq(*q, queue)) {
+            self.queues.try_reserve(1)?;
+            self.queues.push(queue);
+        }
+        Ok(())
     }
 
-    fn wait(&self, mut ready: impl FnMut() -> bool, deadline: Option<u64>) -> bool {
-        loop {
-            if ready() {
-                return true;
-            }
-            if deadline.is_some_and(|end| time::now_counter() >= end) {
-                return false;
-            }
-            // Keep Prepared running. A producer racing the second check either
-            // published its state before it, or finds this exact registration.
-            let _irq = LocalIrqGuard::save_and_disable();
-            let prepared = sched::prepare_wait();
-            let token = prepared.token();
-            self.waiters.lock().push(token);
-            if ready() {
-                self.waiters.lock().remove(token);
-                let _ = sched::cancel_wait(prepared);
-                return true;
-            }
-            if let Some(end) = deadline {
-                // A task can be preempted after the optimistic deadline check.
-                // Arbitrate with an in-flight notification on this exact wait.
-                if time::now_counter() >= end {
-                    sched::complete_wait(token, WaitCause::Timeout);
-                } else {
-                    time::schedule_event(end, TimedEvent::wait_deadline(token));
-                }
-            }
-            let cause = match sched::commit_wait(prepared) {
-                CommitResult::Early(cause) => cause,
-                CommitResult::Blocked(_) => sched::finish_wait(token).expect("wait not completed"),
-                CommitResult::Stale => panic!("stale wait registration"),
-            };
-            self.waiters.lock().remove(token);
-            if deadline.is_some() && cause == WaitCause::Notified {
-                time::cancel_event(TimedEvent::wait_deadline(token));
-            }
-            if cause == WaitCause::Timeout {
-                return false;
-            }
+    /// Wait on all sources with one scheduler registration. An empty set
+    /// waits only for the deadline. No allocation, even on spurious wakes.
+    /// # Arguments
+    /// * `deadline` - Absolute monotonic counter value, or None for no timeout.
+    /// * `ready` - Bounded, nonblocking check, also called with IRQs masked.
+    /// # Returns
+    /// True if ready, false on timeout. All subscriptions have been removed.
+    /// # Panics
+    /// If blocking under preemption exclusion or in interrupt context.
+    pub fn wait_until(&self, deadline: Option<u64>, ready: impl FnMut() -> bool) -> bool {
+        wait(&self.queues, ready, deadline)
+    }
+}
+
+struct Subscriptions<'a> {
+    queues: &'a [&'a WaitQueue],
+    token: WaitToken,
+}
+
+impl<'a> Subscriptions<'a> {
+    fn publish(queues: &'a [&'a WaitQueue], token: WaitToken) -> Self {
+        // One active wait per thread, one slot per thread per distinct
+        // queue. A winner during this loop makes later entries stale.
+        for queue in queues {
+            queue.waiters.lock().push(token);
+        }
+        Self { queues, token }
+    }
+}
+
+impl Drop for Subscriptions<'_> {
+    fn drop(&mut self) {
+        for queue in self.queues {
+            queue.waiters.lock().remove(self.token);
         }
     }
+}
 
+fn wait(queues: &[&WaitQueue], mut ready: impl FnMut() -> bool, deadline: Option<u64>) -> bool {
+    loop {
+        if ready() {
+            return true;
+        }
+        if deadline.is_some_and(|end| time::now_counter() >= end) {
+            return false;
+        }
+        // Keep Prepared running. A producer racing the second check either
+        // published its state before it, or finds this exact registration.
+        let _irq = LocalIrqGuard::save_and_disable();
+        let prepared = sched::prepare_wait();
+        let token = prepared.token();
+        let _subscriptions = Subscriptions::publish(queues, token);
+        if ready() {
+            // Invalidate every registration before unlinking any of them.
+            let _ = sched::cancel_wait(prepared);
+            return true;
+        }
+        if let Some(end) = deadline {
+            // A task can be preempted after the optimistic deadline check.
+            // Arbitrate with an in-flight notification on this exact wait.
+            if time::now_counter() >= end {
+                sched::complete_wait(token, WaitCause::Timeout);
+            } else {
+                time::schedule_event(end, TimedEvent::wait_deadline(token));
+            }
+        }
+        let cause = match sched::commit_wait(prepared) {
+            CommitResult::Early(cause) => cause,
+            CommitResult::Blocked(_) => sched::finish_wait(token).expect("wait not completed"),
+            CommitResult::Stale => panic!("stale wait registration"),
+        };
+        if deadline.is_some() && cause == WaitCause::Notified {
+            time::cancel_event(TimedEvent::wait_deadline(token));
+        }
+        if cause == WaitCause::Timeout {
+            return false;
+        }
+    }
+}
+
+impl WaitQueue {
     /// Notify the first eligible waiter after publishing owner state.
     /// # Returns
     /// True if notification won. IRQ-safe, bounded, no allocation or switch.
@@ -135,18 +201,21 @@ impl WaitQueue {
     }
 
     fn wake_one_with(&self, mut notify: impl FnMut(WaitToken) -> bool) -> bool {
-        // Skip timed-out entries awaiting task cleanup. Limit retries even
-        // when other CPUs are registering new waiters concurrently.
-        for _ in 0..KERNEL_THREAD_CAPACITY {
-            let token = {
-                let mut queue = self.waiters.lock();
-                let Some(token) = queue.slots[0] else {
-                    return false;
-                };
-                queue.remove(token);
-                token
-            };
-            if notify(token) {
+        // A losing multi-queue registration must not consume this wake,
+        // nor may it redirect the wake to a later attempt. Claim only
+        // candidates present at entry, dropping the lock before notifying.
+        let mut queue = self.waiters.lock();
+        if queue.len <= 1 {
+            queue.len = 0;
+            let token = queue.slots[0].take();
+            drop(queue);
+            return token.is_some_and(notify);
+        }
+        let snapshot = *queue;
+        drop(queue);
+        for &token in snapshot.slots[..snapshot.len].iter().flatten() {
+            let claimed = self.waiters.lock().remove(token);
+            if claimed && notify(token) {
                 return true;
             }
         }
@@ -169,12 +238,25 @@ impl WaitQueue {
             .count()
     }
 
-    #[cfg(any(feature = "qemu-test-kernel-runtime", feature = "qemu-test-smp-boot"))]
+    #[cfg(any(
+        feature = "qemu-test-kernel-runtime",
+        feature = "qemu-test-smp-boot",
+        feature = "qemu-test-vfs"
+    ))]
     /// Observe queue registration for bounded QEMU coordination.
     /// # Returns
     /// Current count under the queue lock, without allocation or blocking.
     pub(crate) fn len_for_test(&self) -> usize {
         self.waiters.lock().len
+    }
+
+    #[cfg(feature = "qemu-test-vfs")]
+    /// Distinguish a committed test reader from a prepared registration.
+    /// # Returns
+    /// True for a blocked first waiter. No nested locks or allocation.
+    pub(crate) fn reader_blocked_for_test(&self) -> bool {
+        let reader = self.waiters.lock().slots[0];
+        reader.is_some_and(|token| sched::blocked_for_test(token.thread()))
     }
 }
 
@@ -214,8 +296,7 @@ impl Completion {
     /// # Returns
     /// True for a committed block. Bounded; no nested locks or allocation.
     pub(crate) fn reader_blocked_for_test(&self) -> bool {
-        let reader = self.queue.waiters.lock().slots[0];
-        reader.is_some_and(|token| sched::blocked_for_test(token.thread()))
+        self.queue.reader_blocked_for_test()
     }
 
     /// Create an unsignalled operation in preallocated storage.
@@ -287,6 +368,47 @@ mod tests {
         assert!(!done.wait_timeout(0));
         assert!(done.complete());
         assert!(done.wait_timeout(0));
+    }
+
+    #[test]
+    fn wait_any_deduplicates_and_losing_sources_skip_stale_attempts() {
+        let rx = WaitQueue::new();
+        let tx = WaitQueue::new();
+        let mut set = WaitSet::default();
+        for source in [&rx, &tx, &rx] {
+            set.add(source).unwrap();
+        }
+        let token = |slot, seq| {
+            WaitToken::for_profile_test(ThreadId::new(slot, 1), CpuId::from_index(0).unwrap(), seq)
+        };
+        let first = token(0, 1);
+        let peer = token(1, 1);
+        let retry = token(0, 2);
+        // A notification can win before publication to the last source.
+        assert_eq!(set.queues.len(), 2);
+        let rx_subscription = Subscriptions::publish(&set.queues[..1], first);
+        assert_eq!(rx.waiters.lock().len, 1);
+        assert!(rx.wake_one_with(|t| t == first));
+        let tx_subscription = Subscriptions::publish(&set.queues[1..], first);
+        tx.waiters.lock().push(peer);
+        assert!(tx.wake_one_with(|t| t == peer));
+        drop((rx_subscription, tx_subscription));
+        assert_eq!(rx.waiters.lock().len, 0);
+        assert_eq!(tx.waiters.lock().len, 0);
+
+        // Timeout won and the task retries while a producer still holds
+        // the earlier notification. It must not reach the new attempt.
+        let registrations = Subscriptions::publish(&set.queues, first);
+        assert!(!rx.wake_one_with(|t| {
+            assert_eq!(t, first);
+            rx.waiters.lock().push(retry);
+            false
+        }));
+        drop(registrations);
+        assert!(rx.wake_one_with(|t| t == retry));
+        assert_eq!(tx.waiters.lock().len, 0);
+        assert!(set.wait_until(None, || true));
+        assert!(!set.wait_until(Some(0), || false));
     }
 
     #[test]

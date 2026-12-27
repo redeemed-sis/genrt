@@ -1,4 +1,4 @@
-//! Allocation-free synchronization for shared kernel state.
+//! Synchronization for shared kernel state. Only building a WaitSet allocates.
 //!
 //! Local IRQ masking prevents re-entry on one CPU only.  Cross-CPU ownership
 //! always uses [`SpinLock`] or [`IrqSpinLock`]; neither lock sleeps, yields, or
@@ -17,7 +17,7 @@ mod slot;
 pub(crate) use slot::Slot;
 pub(crate) mod task;
 mod wait;
-pub use wait::{Completion, WaitQueue};
+pub use wait::{Completion, WaitQueue, WaitSet};
 
 use preempt::PreemptGuard;
 

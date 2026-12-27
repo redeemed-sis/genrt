@@ -6,7 +6,7 @@ use crate::{
     cpu,
     ipc::Mailbox,
     sched,
-    sync::{Completion, IrqSpinLock, LocalIrqGuard, WaitQueue},
+    sync::{Completion, IrqSpinLock, LocalIrqGuard, WaitQueue, WaitSet},
     time,
 };
 
@@ -583,6 +583,7 @@ pub(crate) fn notify_from_timer(cpu: cpu::CpuId) {
 }
 
 fn direct_waits() -> ScenarioResult {
+    wait_any()?;
     let mut readers = [None; 3];
     for (index, reader) in readers.iter_mut().enumerate() {
         *reader = Some(spawn_on(cpu_id(index + 1), |_| {
@@ -666,6 +667,72 @@ fn direct_waits() -> ScenarioResult {
     sched::msleep(2);
     if sched::thread_join(remote) != Ok(1) {
         return Err("IRQ_WAKE");
+    }
+    Ok(())
+}
+
+fn wait_any() -> ScenarioResult {
+    static A: WaitQueue = WaitQueue::new();
+    static B: WaitQueue = WaitQueue::new();
+    static READY: AtomicUsize = AtomicUsize::new(0);
+    let deadline = time::now_counter() + time::ms_to_counts(WORKER_TIMEOUT_MS);
+    let mut set = WaitSet::default();
+    for queue in [&A, &B, &A] {
+        set.add(queue).map_err(|_| "WAITSET_ALLOC")?;
+    }
+
+    // Both notifications find the same prepared task. Only the first wins.
+    // The condition is still false, forcing a retry against the old deadline.
+    let mut notified = false;
+    if !set.wait_until(Some(deadline), || {
+        if notified {
+            return true;
+        }
+        if A.len_for_test() != 0 {
+            notified = A.wake_one() && !B.wake_one();
+        }
+        false
+    }) || !notified
+    {
+        return Err("WAITSET_PREPARED");
+    }
+    if set.wait_until(Some(time::now_counter() + time::ms_to_counts(1)), || false)
+        || A.len_for_test() != 0
+        || B.len_for_test() != 0
+    {
+        return Err("WAITSET_TIMEOUT");
+    }
+
+    let multi = spawn_on(cpu_id(1), |_| {
+        let mut sources = WaitSet::default();
+        sources.add(&A).unwrap();
+        sources.add(&B).unwrap();
+        let end = time::now_counter() + time::ms_to_counts(WORKER_TIMEOUT_MS);
+        usize::from(sources.wait_until(Some(end), || READY.load(Ordering::Acquire) != 0))
+    })?;
+    while !sched::blocked_for_test(multi) {
+        if time::now_counter() >= deadline {
+            return Err("WAITSET_BLOCK");
+        }
+    }
+    let single = spawn_on(cpu_id(2), |_| {
+        let end = time::now_counter() + time::ms_to_counts(WORKER_TIMEOUT_MS);
+        usize::from(B.wait_until_counter(end, || READY.load(Ordering::Acquire) != 0))
+    })?;
+    while !sched::blocked_for_test(single) {
+        if time::now_counter() >= deadline {
+            return Err("SINGLE_BLOCK");
+        }
+    }
+    READY.store(1, Ordering::Release);
+    if !A.wake_one()
+        || !B.wake_one()
+        || sched::thread_join(multi) != Ok(1)
+        || sched::thread_join(single) != Ok(1)
+        || A.len_for_test() != 0
+        || B.len_for_test() != 0
+    {
+        return Err("WAITSET_WAKE");
     }
     Ok(())
 }
