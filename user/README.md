@@ -14,7 +14,8 @@ coverage reporting.
 Current products are `/init`, `/bin/shell`, `/bin/echo`, `/bin/cat`, `/bin/ls`,
 `/bin/pwd`, `/bin/taskset`, `/bin/sleep`, `/bin/rtbench`, `/bin/reboot`, and
 `/bin/poweroff`, plus `/bin/mkdir`, `/bin/rm` and `/bin/rmdir` for writable
-filesystems, and `/bin/send` and `/bin/recv` for UART file transfer.
+filesystems, `/bin/mount` and `/bin/umount` for runtime mounts, and
+`/bin/send` and `/bin/recv` for UART file transfer.
 Other example C files may be buildable without entering production composition.
 
 `taskset <cpu> <program> [args...]` launches one new process on a decimal
@@ -75,6 +76,11 @@ configuration starts the shell without disk mounts. A failed mount prints a
 warning to stderr and does not skip later entries or shell startup, even if all
 mounts fail. Malformed or unreadable configuration still stops initialization;
 no fallback disk is selected. See [storage](../docs/storage.md#boot-mount-configuration).
+
+`mount` lists the live `/proc/mounts` snapshot. `mount -a` and one-operand
+`mount` use the same [table parser](c/mount_table.h) as `/init`. `umount`
+accepts a target or a unique live source, including manual mounts.
+See [examples](../docs/storage.md#managing-mounts).
 
 External commands support stdout redirection. With the default DATA mount:
 
@@ -279,8 +285,8 @@ does not set the userspace PC.
   short results still require the usual retry loop. See [storage](../docs/storage.md).
 - `<sys/mount.h>` exposes the Linux-shaped genrt subset: partition paths,
   absolute existing targets, `vfat`/`fat32`, flags zero or `MS_RDONLY`, NULL data.
-  It returns direct negative errno, not libc `errno`. Mount changes are global;
-  no credentials/privilege enforcement or unmount is implemented.
+  Both `mount` and `umount(target)` return direct negative errno, not libc
+  `errno`. Mount changes are global; there is no privilege enforcement.
 - `<genrt/affinity.h>` exposes fixed CPU sets and immutable process-affinity queries.
 - `<sys/reboot.h>` exposes Linux-compatible restart and power-off operations;
   the wrapper hides raw reboot magic values.

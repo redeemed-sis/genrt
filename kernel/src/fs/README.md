@@ -10,7 +10,7 @@ The writable test backend is enabled only for controlled tests.
 | --- | --- |
 | `backend` | Typed namespace, inode, metadata and open-file methods |
 | `inode` | Filesystem-local weak caches, binding pins and mutation admission |
-| `vfs` | Runtime mount publication, pinned locations, and component traversal |
+| `vfs` | Pinned locations, component traversal and [mount lifecycle](vfs/table.rs) |
 | `dirent` | Pack ordered directory batches into the leased OFD buffer |
 | `fd` | Bounded descriptor table and shared open descriptions |
 | `io` | Descriptor transactions, staging and position commit |
@@ -29,9 +29,8 @@ The writable test backend is enabled only for controlled tests.
 The first ordinary initialization thread mounts devfs and procfs on the initramfs root,
 discovers block owners and publishes the namespace before EL0. It does not parse fstab
 or construct FAT filesystems. One global namespace attaches instances at existing
-directories. Mounts and referenced nodes remain stable; dynamic unmount is not
-implemented. Invalid or conflicting registration fails without replacing an
-existing mount.
+directories. Root, devfs and procfs are permanent. Invalid or conflicting
+registration fails without replacing an existing mount.
 The namespace has room for 16 more mounts beyond the root, devfs and procfs.
 Mountpoint crossing and conflict checks use filesystem-instance/node identity,
 so FAT case and short-name aliases cannot bypass a mounted filesystem.
@@ -40,17 +39,31 @@ so FAT case and short-name aliases cannot bypass a mounted filesystem.
 It requires a registered FAT32 partition, an absolute
 existing directory, `vfat`/`fat32`, flags zero or `MS_RDONLY`, and NULL data.
 There is no credentials model yet: every process can request global mounts.
-Unmount and root replacement are unsupported. Partition reservation, path
+Root replacement is unsupported. Partition reservation, path
 resolution and filesystem construction are preemptible task work; no
 spinlock covers callbacks, allocation, device I/O or destruction. Publication
-checks conflicts and inserts the prepared mount under one `MountTable` lock.
-It compares pinned ancestry against current mountpoints, without a generation
-counter. If another mount covered the target, lookup restarts outside the lock;
+checks ancestry under the topology lease, then transfers ownership under
+the `MountTable` lock. If another mount covered the target, lookup restarts;
 unrelated mounts do not cause a retry. Failure never installs a partial mount.
 Existing cwd and OFDs pin their old locations; subsequent fresh pathname
-resolution sees published mounts. Mounts are additive, not a transaction over
+resolution sees published mounts. Mounts are independent, not a transaction over
 the entire fstab: a later failed entry does not roll back earlier mounts.
 See [storage](../../../docs/storage.md) for configuration and error policy.
+
+Path walks snapshot only crossing identities. Promotion to a live location
+checks the non-reused device ID and admission state under the table lock.
+The table owns one mount pin. Each location (including a nested mount's
+covered directory) owns another; inode caches do not. Global sync also takes
+temporary pins. Open descriptions drop private state before releasing locations.
+
+`umount` consumes its own lookup pin. Under topology and table ownership it
+requires exclusive ownership, then closes admission. A stale crossing, active
+user or second removal returns `EBUSY`; no wait for readers. The writable
+backend synchronizes with **both locks released**. Failure reopens admission;
+success removes the entry and drops it outside the locks, releasing the claim.
+FAT retries only interrupted final metadata publication before further work,
+or a final device barrier on the next unmount. Failed payload and namespace
+mutations stay latched. See [ADR-0107](../../../memory/decisions/ADR-0107-dynamic-unmount.md).
 
 Path traversal is component-based, absolute or relative to mount-aware cwd.
 `.` remains in the current directory. At a mounted root, `..` crosses to the
@@ -179,6 +192,7 @@ cat /proc/uptime
 cat /proc/version
 cat /proc/meminfo
 cat /proc/cpuinfo
+cat /proc/mounts
 ```
 
 [Built-in reports](procfs/files.rs) are regular files (0444) with no storage.
@@ -192,6 +206,7 @@ Other seeks return `ESPIPE`. Aliases from dup and fork share the same cursor.
 | `version` | `genrt`, kernel package name and Cargo package version, not a release tag. |
 | `meminfo` | `FrameSize` (bytes), `FramesTotal` (usable frames minus the permanent kernel heap reservation), `FramesFree` (currently free frames), `KernelHeapUsed` and `KernelHeapFree` (allocator bytes). Frame and heap counters are sampled separately. |
 | `cpuinfo` | One record per registered logical `processor`, opaque `hardware_id` in hex, optional DT `platform` model and `counter_hz` if known. This is the timer frequency, not the CPU clock. |
+| `mounts` | Escaped source, current absolute target, type, effective options, dump and pass. The snapshot contains bytes only; no device access or long-lived mount references. |
 
 ### Registering a provider
 
@@ -384,6 +399,7 @@ cwd is involved. OPENAT preflights table capacity before creation or truncation
 and installs O_CLOEXEC atomically. FCNTL (36) supports F_GETFD and F_SETFD only.
 [File lifecycle calls](../../../user/c/aarch64/README.md#file-lifecycle)
 add RENAMEAT (37), TRUNCATE (38), FTRUNCATE (39) and SYNC (40).
+UMOUNT (41) takes a target and optional expected source.
 
 `lseek` (27) acts on the shared regular-file description. Directories support
 only a reset to cookie zero via `lseek(fd, 0, SEEK_SET)`. `O_CREAT | O_EXCL`
@@ -463,7 +479,7 @@ Its backend, fixtures, and protocol markers are test-only. Ordinary userspace,
 shell, SMP, and release checks continue to exercise the production ramfs root.
 
 The Pi SDHOST backend uses these same interfaces without FAT/VFS special cases.
-Dynamic unmount, links, credential enforcement, metadata mutation,
+Forced unmount, links, credential enforcement, metadata mutation,
 terminal integration, and a page cache remain separate work.
 
 See [ADR-0062](../../../memory/decisions/ADR-0062-mount-aware-vfs-and-shared-open-descriptions.md)

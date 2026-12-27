@@ -168,7 +168,8 @@ and [docs/releases.md](docs/releases.md).
   faults.
 - One main user thread per process and a deliberately small process-control ABI.
 - The default initramfs requests disk0 partition 1 read-only at `/mnt/disk`
-  and partition 2 read-write at `/mnt/disk/DATA`. No dynamic unmount.
+  and partition 2 read-write at `/mnt/disk/DATA`. Use
+  [`mount` and `umount`](docs/storage.md#managing-mounts) to inspect or change them.
 - The kernel mounts [devfs](kernel/src/fs/README.md#device-nodes) and
   [procfs](kernel/src/fs/README.md#generated-files) before userspace starts.
   Disks and primary MBR partitions support read-only raw access via `/dev`.

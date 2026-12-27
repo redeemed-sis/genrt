@@ -342,7 +342,35 @@ Do not use `disk-create` on a physical card: it provisions new QEMU image files.
 Writes can complete partially on error. CRC/controller/timeouts cause bounded
 cleanup and poison until reboot, without write replay or a card power cycle.
 `fsync` waits for clean SD programming completion; it does not certify survival
-of unexpected power loss. Existing FAT error-latch behavior remains unchanged.
+of unexpected power loss. Unmount cannot recover a poisoned controller.
+
+### Clean DATA unmount check
+
+Use the default two-partition layout. Check `mount` for p1 **ro** and p2
+**rw**. Choose an unused filename on DATA; do not overwrite existing data.
+Close other users of DATA and run these commands individually, stopping on
+any failure:
+
+```text
+cd /
+mount
+echo genrt-remount > /mnt/disk/DATA/umount-test.txt
+umount /mnt/disk/DATA
+mount -t vfat
+mount /mnt/disk/DATA
+cat /mnt/disk/DATA/umount-test.txt
+rm /mnt/disk/DATA/umount-test.txt
+umount /dev/disk0p2
+umount /mnt/disk
+poweroff
+```
+
+Only p1 should remain in the filtered list. The readback should print
+`genrt-remount`. After shutdown and removal of power, move the card to the
+host. Identify the DATA partition with `lsblk -f`, ensure it is **unmounted**
+and run `sudo fsck.fat -n /dev/sdX2` with its actual path. Record the FIT hash,
+UART log and checker output. This is a manual procedure, not a hardware result.
+See [mount management](../../../../docs/storage.md#managing-mounts).
 
 ### Physical read-only verification
 

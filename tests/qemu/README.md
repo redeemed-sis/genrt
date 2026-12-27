@@ -56,7 +56,9 @@ remain uninstrumented and reject diagnostic kernel markers.
   copyout failure and repeated open/close accounting. Its test-only command
   and binary result verify one accepted write, including refusal of a child
   using an inherited descriptor. `userspace-contract` separately checks
-  the four production reports, metadata and namespace protection.
+  the five production reports, metadata and namespace protection.
+  The final `unmount-rollback` step injects a test-only sync failure,
+  reads the still-attached filesystem, then removes it successfully.
   Pending reads remain blocked until the controller writes `1` to the fixture's
   `pending-control` file (`0` rearms an idle gate). The scenario waits beyond
   the former 10 ms completion window before release, without requiring peer
@@ -112,7 +114,10 @@ remain uninstrumented and reject diagnostic kernel markers.
   concurrent publication and retained cwd/FDs. The guest syncs redirected
   output and checks it after restart, including the ends of the printf file.
   The second boot uses a different fstab to check a readonly nested mount and
-  cross-volume CPU access. After each boot the host compares four text files
+  cross-volume CPU access. Both boots exercise the production mount and
+  umount utilities, live versus held procfs reports, busy rejection, a race
+  to detach and repeated unmount/remount with persistence. After each boot
+  the host compares four text files
   and the binary payload byte-for-byte, records the payload hash and runs
   fsck on both partitions. No user-supplied image is formatted; see
   [storage](../../docs/storage.md). Its dependencies are included by host setup.
@@ -242,8 +247,8 @@ same-named builtin collision. No production sample names or directory listing
 text are assertions: probe argv/cwd records prove the editing outcome.
 Repeated Tab scanning also checks that completion does not exhaust the FD table.
 The storage shell script includes literal Tab bytes to complete a mounted FAT
-directory in a redirection and a filename argument. Guest fsync, the verify-only
-restart, and host extraction check both resulting files.
+directory in a redirection and a filename argument. Guest fsync, readback
+after restart, and host extraction check both resulting files.
 
 ## Adding or changing a case
 

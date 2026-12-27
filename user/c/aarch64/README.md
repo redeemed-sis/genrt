@@ -234,7 +234,14 @@ directories, `vfat`/`fat32`, zero or `MS_RDONLY=1`, and NULL data. Success retur
 zero; failures return direct negative errno. Bad pointers yield `-EFAULT`,
 unsupported types `-ENOTSUP`, unsupported flags/data `-EINVAL`, and conflicting
 or repeated mounts `-EBUSY`. The namespace is global; all processes may mount
-until credentials exist. Existing cwd/FDs stay pinned and unmount is absent.
+until credentials exist. Existing cwd/FDs stay pinned.
+
+`umount(target)` uses `SYS_UMOUNT=41`, x0 = target path and x1 = NULL.
+The utility's `genrt_umount_source(target, source)` passes an expected
+canonical source path in x1 so a stale lookup cannot remove a different disk.
+Both return zero or direct negative errno. Non-mountpoints give `-EINVAL`;
+busy, protected or replaced volumes give `-EBUSY`. Sync failures propagate
+without detaching. See [ADR-0107](../../../memory/decisions/ADR-0107-dynamic-unmount.md).
 See [ADR-0072](../../../memory/decisions/ADR-0072-runtime-mounts-and-userspace-init.md)
 and [ADR-0105](../../../memory/decisions/ADR-0105-block-devices.md).
 

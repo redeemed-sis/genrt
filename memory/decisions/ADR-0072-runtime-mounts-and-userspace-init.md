@@ -4,6 +4,9 @@
 
 Accepted
 
+Partially superseded by [ADR-0107](ADR-0107-dynamic-unmount.md) for runtime
+mount lifetime and reclamation.
+
 Partially superseded by [ADR-0103](ADR-0103-devfs.md) for the initial
 namespace: devfs is mounted before EL0, independently of disk mounts.
 

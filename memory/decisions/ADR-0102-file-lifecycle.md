@@ -6,6 +6,9 @@ Accepted. Partially supersedes [0077](ADR-0077-directory-mutations-and-node-pins
 and [0078](ADR-0078-vfs-removal-admission.md) for open regular files, and
 [0101](ADR-0101-typed-vfs-objects.md) for binding mobility and FAT placement.
 
+Partially superseded by [ADR-0107](ADR-0107-dynamic-unmount.md) only for
+the retryable final unmount checkpoint. Mutation errors remain latched.
+
 ## Context
 
 An editor must be able to publish a replacement while readers still hold

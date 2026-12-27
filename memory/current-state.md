@@ -412,7 +412,7 @@ accepted ADRs remain authoritative when details differ.
   initialization errors and kernel allocation failure.
 - The syscall ABI supports `openat`, `read`, `write`, `close`, `dup`, `dup2`,
   `fsync`, `lseek`, `genrt_uart_open`, `getdents64`, `mount`, `mkdirat`, `unlinkat`, `fcntl`,
-  `renameat`, `truncate`, `ftruncate`, `sync`,
+  `renameat`, `truncate`, `ftruncate`, `sync`, `umount`,
   `fstat`, `fstatat`, `faccessat`, `chdir`, `getcwd`, `brk`, `fork`, `execve`, `waitpid`, `sched_setforkaffinity`,
   `sched_getaffinity`, `clock_gettime`, `clock_getres`, `clock_nanosleep`,
   Linux-shaped `reboot`, and `exit` with negative errno returns. Restart and
@@ -437,7 +437,9 @@ accepted ADRs remain authoritative when details differ.
   physical region. The kernel mounts it as a readonly ramfs index.
 - A mount-aware VFS owns pathname traversal and dispatch to filesystem
   backends. Ramfs remains the archive-backed readonly root; disk mounts are
-  published on userspace requests and cannot be dynamically unmounted.
+  published and [removed](decisions/ADR-0107-dynamic-unmount.md) on userspace requests.
+  `umount=41` rejects busy and protected roots, synchronizes unlocked,
+  and releases a partition claim only after successful removal.
   A [location](decisions/ADR-0101-typed-vfs-objects.md) pairs a mount with a canonical
   dentry. Each filesystem weakly caches dentries by parent and stored name,
   and inodes by number. Typed backend data and explicit open-file methods
@@ -450,14 +452,14 @@ accepted ADRs remain authoritative when details differ.
   mount slots remain available.
 - [procfs](decisions/ADR-0104-procfs.md) is mounted at `/proc` before
   namespace publication, including diskless boots. `uptime`, `version`,
-  `meminfo` and `cpuinfo` are read-only per-open reports. Kernel providers
+  `meminfo`, `cpuinfo` and `mounts` are read-only per-open reports. Kernel providers
   can register and withdraw nested directories and generated files, serve
   binary snapshots, stream records or accept bounded commands. No production
   control is registered. See the [provider guide](../kernel/src/fs/README.md#generated-files).
 - Registration checks primary MBR slots once. Invalid layouts leave only
   the disk. `mount=23` resolves a partition path through VFS, requires an
   absolute existing target directory and accepts `vfat`/`fat32`,
-  flags zero or readonly, and NULL data. SMP-safe additive publication retains
+  flags zero or readonly, and NULL data. SMP-safe publication retains
   old cwd/OFD references and rejects conflicts and duplicate partition caches.
   `/init` reads `/etc/fstab` from initramfs and execs `/bin/shell` afterward.
   Missing/empty configuration mounts no disks; malformed or unreadable input
@@ -584,7 +586,7 @@ accepted ADRs remain authoritative when details differ.
 - `/init` is a separate freestanding initializer; it validates initramfs fstab,
   mounts automatic entries and execs `/bin/shell` in the same process. Product
   binaries are declared by `user/c/programs.toml`, including the initializer,
-  shell, `sleep`, `reboot`, and `poweroff`.
+  shell, `sleep`, `reboot`, `poweroff`, `mount` and `umount`.
 - `/bin/sleep` accepts fractional seconds to nanosecond precision via the
   existing relative sleep ABI. See [ADR-0085](decisions/ADR-0085-fractional-sleep.md).
 - The shell has a fixed 16-entry history with draft/cursor restoration,
@@ -651,6 +653,6 @@ accepted ADRs remain authoritative when details differ.
 - No ASIDs, copy-on-write, demand paging, recoverable usercopy faults, signals,
   or multiple user threads within one process.
 - No GPT/extended partitions, page cache, metadata mutation,
-  dynamic unmount, or terminal line discipline. FAT is not crash-consistent.
+  forced unmount, or terminal line discipline. FAT is not crash-consistent.
 - Kernel TTBR1 mutation remains limited to the current mapping granularity.
 - Heap growth and comprehensive hardware latency certification are deferred.

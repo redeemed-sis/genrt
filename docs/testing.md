@@ -92,7 +92,7 @@ The `raw-devices` step of `storage-contract` exercises production block nodes.
 Host tests cover registration races, session release and staging reuse.
 
 [procfs](../kernel/src/fs/README.md#generated-files) is checked without a
-disk or custom providers in `userspace-contract`: enumerate the four files,
+disk or custom providers in `userspace-contract`: enumerate the five files,
 check metadata, read in seven-byte fragments, validate memory accounting
 and reject namespace mutations. The four-CPU `vfs-contract` adds a copyout
 fault and retry across aliases, rewind, binary reads, command validation,
@@ -159,11 +159,20 @@ without reissuing the shell script. The guest checks the redirected printf
 prefix and suffix; the host checks the full bytes of four other text files.
 The runner powers off and reaps QEMU, extracts/checks the persistent payload
 with mtools, checks both FAT partitions, then boots the same disk with a
-verify-only phase. Both configurations reside in initramfs `/etc/fstab`, not
+different configuration. Both configurations reside in initramfs `/etc/fstab`, not
 on the disk; the exact production initializer mounts them before execing the
 shell. Runtime checks cover invalid mount arguments, partition conflicts,
 concurrent CPU requests, and pinned cwd/FDs across publication. The second
 boot must find the existing payload and configured readonly nested partition.
+The `dynamic-mounts` step captures the actual `mount` and `cat /proc/mounts`
+output, holds a snapshot across removal, tests nested, cwd, directory and file
+pins, and invokes `umount` by source and target. It checks fstab lookup,
+`noauto`, repeated `mount -a`, concurrent removals and repeated claim reuse
+after a write without fsync. The separate `vfs-contract` injects one failed
+final synchronization in a test instance. Host tests inject FAT clean-bit
+and device barrier failures, including concurrent access during a paused flush.
+For hardware use the separate [Pi DATA procedure](../arch/aarch64/platform/raspberrypi-3b-plus/README.md#clean-data-unmount-check);
+QEMU disk checks cannot establish microSD behavior.
 It also checks cross-CPU operations on both volumes sharing
 the controller. Host checks repeat after that boot. Install `dosfstools`, `mtools` and
 GNU `timeout`; logs and checksum are retained under the case artifact directory.

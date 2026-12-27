@@ -69,7 +69,7 @@ in order using `mount()`, then execs `/bin/shell` in the same process.
   warning. Init still attempts every remaining automatic entry and starts the
   shell, even when all mounts fail. There is no alternate-disk fallback.
 - Earlier successful mounts remain installed after a later mount failure;
-  there is no whole-fstab rollback or unmount.
+  there is no whole-fstab rollback.
 - The default `user/initramfs/etc/fstab` requests `/dev/disk0p1` at `/mnt/disk`
   read-only and `/dev/disk0p2` at `/mnt/disk/DATA` read-write. This protects the
   Pi firmware/U-Boot partition by default. Use a distinct
@@ -99,8 +99,55 @@ spaces within fields. Up to 32 discovered disks can be registered at boot.
 
 Mountpoints must already be directories. In the example, `DATA` must exist on
 the first partition before mounting the second. Parent mounts precede nested
-mounts. Root replacement and dynamic unmount remain unsupported. Partition
+mounts. Root replacement remains unsupported. Partition
 claims prevent competing FAT caches, including simultaneous mount requests.
+
+## Managing mounts
+
+The live table is independent of fstab. These commands work even without a disk:
+
+```sh
+mount
+mount -t vfat
+cat /proc/mounts
+```
+
+With the default two-partition layout, `mount` shows:
+
+```text
+initramfs on / type ramfs (ro)
+devfs on /dev type devfs (rw)
+procfs on /proc type proc (rw)
+/dev/disk0p1 on /mnt/disk type vfat (ro)
+/dev/disk0p2 on /mnt/disk/DATA type vfat (rw)
+```
+
+Each open of `/proc/mounts` captures the attached filesystems, including manual
+mounts, in the six-field format above. Fields use octal escapes for whitespace,
+`#` and backslash. The filesystem type is canonical and `ro` or `rw` reflects
+the effective volume policy. Individual files and devices can be more restrictive.
+Read to EOF; reopen to refresh. A snapshot does not keep a disk mounted.
+
+Leave the volume and close its files before removing it. Unmount children first:
+
+```sh
+cd /
+umount /mnt/disk/DATA
+mount -t vfat -o ro /dev/disk0p2 /mnt/disk/DATA
+umount /dev/disk0p2
+mount /mnt/disk/DATA
+umount /mnt/disk/DATA
+umount /mnt/disk
+mount /dev/disk0p1
+mount -a
+```
+
+Two operands require `-t`; `-o rw` requests writable media. One operand
+selects a unique source or target in `/etc/fstab`, including `noauto` entries.
+`mount -a` skips `noauto` and satisfied entries, continues after individual
+errors and exits nonzero if any attempt failed. `umount` resolves device names
+against the live table instead and rejects ambiguous matches. Neither command
+edits fstab. There is no forced or lazy unmount.
 
 ### Mount syscall
 
@@ -109,6 +156,7 @@ claims prevent competing FAT caches, including simultaneous mount requests.
 ```c
 int mount(const char *source, const char *target, const char *filesystemtype,
           unsigned long mountflags, const void *data);
+int umount(const char *target);
 ```
 
 This Linux-shaped genrt subset accepts a path to a FAT32 primary partition
@@ -121,7 +169,15 @@ processes may request global mounts until a credentials model exists.
 The namespace permits 16 mounts beyond the root, devfs and procfs. Duplicate partitions, duplicate
 targets, root replacement and mounts hiding existing child mounts are rejected.
 Existing cwd/open descriptions retain their old pinned location; fresh absolute
-lookups see the new mount. Unmount and per-process namespaces are absent.
+lookups see the new mount. There are no per-process namespaces.
+
+`umount(target)` takes a mountpoint, not a device. A non-mountpoint yields
+`-EINVAL`. Root, devfs, procfs, active users (including cwd and directory FDs),
+nested mounts and a concurrent removal yield `-EBUSY`. The kernel closes
+admission while synchronizing. Success reveals the underlying directory and
+releases the claim, not the device node. On failure it returns the sync error
+and keeps the filesystem attached. A transient final flush failure can be
+retried; unmount does not repair a damaged or permanently failed device.
 
 ## Create a data disk
 
@@ -370,15 +426,22 @@ complete contents of four other redirected files after each boot.
 The [lifecycle case](testing.md#fat32-mutation-validation) also verifies
 the replaced and extended LIFE.BIN across both boots.
 
+On both boots, `dynamic-mounts` checks the live and captured mount tables,
+busy references, concurrent unmount and the production utilities. It mounts
+the second partition writable, writes a marker without fsync and reads it
+back after 18 unmount/remount cycles. The first fstab marks that partition
+`noauto`; the second places a missing device before a valid aliased entry
+to check that both init and `mount -a` continue after a failure.
+
 The first QEMU process uses an explicit initramfs `/etc/fstab`, writes
 131109 deterministic bytes (two 64 KiB batches and a 37-byte tail) to
 `PERSIST.BIN` in one write, fsyncs and powers off. After reaping
 it, xtask extracts the file with `mcopy`, compares its bytes with the expected
 sequence, records its SHA-256, and runs
 `fsck.fat -n` on copies of both partitions. A second QEMU process boots the same
-raw image with a distinct verify-only initramfs configuration; it must read
-the existing payload and mount the
-second partition readonly at `/mnt/disk/EXTRA`. It checks readonly enforcement,
+raw image with a different initramfs configuration; it must read
+the existing payload and initially mount the second partition read-only
+at `/mnt/disk/EXTRA`. It checks read-only enforcement,
 mount-parent traversal and cross-CPU operations on the two volumes sharing one
 controller. Host checks repeat after the second poweroff.
 Evidence lives below `target/test-results/storage-contract/`: both serial logs,
@@ -599,7 +662,7 @@ See [ADR-0102](../memory/decisions/ADR-0102-file-lifecycle.md).
 - Partitions of one physical disk share a logical device reservation. A FAT
   operation reserves the physical owner before library work; contenders sleep
   on a condition queue. Sector calls use the reserved owner without holding
-  a spinlock. Partitions have separate caches; each can be mounted only once.
+  a spinlock. Partitions have separate caches; each can be mounted only once at a time.
 - The first initialization thread publishes root, devfs and procfs before EL0.
   Userspace requests are the only production FAT mount path.
   Runtime FAT calls run with IRQs enabled, outside process,
@@ -635,8 +698,10 @@ See [ADR-0102](../memory/decisions/ADR-0102-file-lifecycle.md).
   Only successful library calls contribute to the returned count and offset.
   A failed slice may have changed data before a metadata failure; it is
   neither counted nor retried. See [ADR-0096](../memory/decisions/ADR-0096-batched-fat-io.md).
-  Device and inconsistent-metadata errors latch so later calls cannot
-  conceal failure or claim a successful sync.
+  Mutation and inconsistent-metadata errors latch so later calls cannot
+  conceal failure or claim a successful sync. A transient I/O error during
+  the final unmount checkpoint is different: retry only idempotent metadata
+  publication before further FAT work, never the original mutation.
 - Block calls permit 128 sectors, one outstanding request, one-second request
   and five-second total-transfer budgets. FAT has no additional operation-wide
   call counter or deadline; valid large/slow operations do not poison a volume
@@ -651,7 +716,7 @@ See [ADR-0102](../memory/decisions/ADR-0102-file-lifecycle.md).
   are rejected with `ENOTSUP`: the pinned library always reads the first FAT
   and updates every copy. Legacy non-ASCII OEM short names without
   an LFN are unsupported; UTF-8 long names use the library's Unicode handling.
-  No GPT/extended partitions, dynamic unmount, page cache, permissions, links,
+  No GPT/extended partitions, forced unmount, page cache, permissions, links,
   journal or crash-consistency recovery is added.
 
 Storage operations are outside RT benchmark measurement. IRQ/scheduler/timer

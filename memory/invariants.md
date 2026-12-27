@@ -301,7 +301,9 @@ Changes that invalidate one require architecture review and an ADR.
 ## Filesystem ownership
 
 - One VFS namespace owns mount placement; mount and node references remain
-  valid while descriptors or cwd refer to them. Dynamic unmount is deferred.
+  valid while descriptors or cwd refer to them. A walk pins only entered
+  mounts. Validate non-reusable crossing identities and close admission
+  under the same table lock. Never detach pinned or kernel-managed mounts.
   Mountpoint crossing and conflicts use stable mount/node identity, not path
   spelling; backend aliases cannot bypass a mounted filesystem.
 - [VFS](decisions/ADR-0101-typed-vfs-objects.md) interns one live typed inode per
@@ -359,8 +361,10 @@ Changes that invalidate one require architecture review and an ADR.
   never a held spinlock. One canonical file per live opened inode shares metadata across
   independent descriptions; their positions remain VFS-owned. Report only
   confirmed FAT prefixes. Never replay a failed batch or assume it made no
-  changes, even when only metadata publication failed. Library sync
-  precedes explicit device flush; close/drop never implicitly performs I/O.
+  changes, even when only metadata publication failed. Only the idempotent
+  final unmount checkpoint may resume on the same volume before further work.
+  Library sync precedes explicit device flush; close/drop never implicitly
+  performs I/O.
 - A sleepable filesystem lease covers lookup through binding publication
   and both sides of replacement through backend completion. Serialize
   topology changes before taking that lease. Directory pins and covered
@@ -393,8 +397,10 @@ Changes that invalidate one require architecture review and an ADR.
   For file transfers acquire the open description,
   then the FAT volume, then the disk when needed. Sleep for ownership without
   any spinlock or preemption guard. Runtime mount reserves partition identity
-  before constructing FAT and releases it on failure; one partition never
-  has competing FAT caches.
+  before constructing FAT and releases it on failed construction or after
+  successful detach. Unmount synchronizes outside namespace locks; on error
+  restore admission without dropping the claim. One partition never has
+  competing FAT caches.
 - Ramfs data remains archive-backed and readonly. Test-only writable/generated
   backends use the same VFS boundary and never enter production composition.
 - Runtime exec reads through ordinary VFS operations into owned kernel bytes.
