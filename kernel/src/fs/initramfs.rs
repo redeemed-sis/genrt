@@ -58,10 +58,6 @@ fn parse_newc(image: &'static [u8]) -> Result<MountedRamfs, InitramfsError> {
 
     for entry in cpio_reader::iter_files(image) {
         entries += 1;
-        if entry.nlink() > 1 {
-            return Err(InitramfsError::UnsupportedFileType);
-        }
-
         let path = canonical_archive_path(entry.name())?;
         if path_exists(&files, &dirs, &path) {
             return Err(InitramfsError::DuplicatePath);
@@ -77,6 +73,9 @@ fn parse_newc(image: &'static [u8]) -> Result<MountedRamfs, InitramfsError> {
         };
         match file_type(entry.mode()) {
             MODE_REGULAR_FILE => {
+                if attrs.links > 1 {
+                    return Err(InitramfsError::UnsupportedFileType);
+                }
                 files
                     .try_reserve_exact(1)
                     .map_err(|_| InitramfsError::OutOfMemory)?;
@@ -193,15 +192,14 @@ mod tests {
     use crate::{errno, fs::vfs::Namespace};
     use alloc::sync::Arc;
 
-    #[test]
-    fn newc_keeps_attributes_and_search_permissions_on_explicit_parents() {
+    fn newc_with_tool(tool_links: usize) -> &'static [u8] {
         let mut archive = Vec::new();
-        for (ino, (name, mode, data)) in [
-            ("init", 0o100755, "elf"),
-            ("bin/tool", 0o100751, "data"),
-            ("private", 0o040750, ""),
-            ("private/file", 0o100644, "secret"),
-            ("TRAILER!!!", 0, ""),
+        for (ino, (name, mode, links, data)) in [
+            ("init", 0o100755, 1, "elf"),
+            ("bin/tool", 0o100751, tool_links, "data"),
+            ("private", 0o040750, 2, ""),
+            ("private/file", 0o100644, 1, "secret"),
+            ("TRAILER!!!", 0, 1, ""),
         ]
         .into_iter()
         .enumerate()
@@ -212,7 +210,7 @@ mod tests {
                 mode,
                 11,
                 12,
-                1,
+                links,
                 12345,
                 data.len(),
                 0,
@@ -230,7 +228,20 @@ mod tests {
             archive.extend_from_slice(data.as_bytes());
             archive.resize(archive.len().next_multiple_of(4), 0);
         }
-        let ns = Namespace::new(Arc::new(parse_newc(archive.leak()).unwrap())).unwrap();
+        archive.leak()
+    }
+
+    #[test]
+    fn newc_rejects_hard_linked_regular_files() {
+        assert!(matches!(
+            parse_newc(newc_with_tool(2)),
+            Err(InitramfsError::UnsupportedFileType)
+        ));
+    }
+
+    #[test]
+    fn newc_keeps_attributes_and_search_permissions_on_explicit_parents() {
+        let ns = Namespace::new(Arc::new(parse_newc(newc_with_tool(1)).unwrap())).unwrap();
         let query = |path: &[u8]| ns.resolve_query(ns.root(), path)?.stat();
         let file = query(b"bin/tool").unwrap();
         assert_eq!(file.size, 4);
@@ -253,7 +264,9 @@ mod tests {
             query(b"/dev").unwrap().node.kind,
             crate::fs::backend::Kind::Directory
         );
-        assert_eq!(query(b"private").unwrap().attrs.permissions, 0o750);
+        let private = query(b"private").unwrap();
+        assert_eq!(private.attrs.permissions, 0o750);
+        assert_eq!(private.attrs.links, 2);
         for path in ["private/file", "private/..", "private/"] {
             assert_eq!(query(path.as_bytes()), Err(errno::EACCES));
         }
