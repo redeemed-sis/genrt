@@ -116,7 +116,7 @@ on the break is intended for hard real-time paths.
 
 The regular-file seek syscall (27) takes `fd`, signed LP64 byte displacement
 and `SEEK_SET`, `SEEK_CUR` or `SEEK_END`; it returns the signed-representable
-new position or direct negative errno. Endpoints return `-ESPIPE`, directories
+new position or direct negative errno. UART devices return `-ESPIPE`, directories
 `-EISDIR`. A failed seek leaves the shared position unchanged.
 `O_EXCL` (0200) requires `O_CREAT` and never truncates an existing name.
 
@@ -132,28 +132,34 @@ bounded by `GENRT_PATH_MAX = 4096` bytes excluding NUL.
 
 ## Exclusive UART
 
+Syscall 28 is retired without a compatibility shim. Rebuild static callers.
+Use ordinary devfs opens, Picolibc error conventions and [poll](#descriptor-readiness):
+
 ```c
-int genrt_uart_open(int read_ms, int write_ms, int open_ms);
+int fd = open("/dev/uart0", O_RDWR | O_NONBLOCK);
 ```
 
-Syscall 28 returns the lowest free read/write FD. A full table returns
-`-EMFILE` before argument validation. Each argument must be a
-positive millisecond count in `1..=2147483647`; invalid values return
-`-EINVAL`. There is no implicit default or infinite wait.
+- `/dev/console` (character 5:1) is the text terminal. The initial descriptors
+  0, 1 and 2 are three independent opens (read, write, write). Multiple opens
+  work; redirection with O_TRUNC does not truncate the terminal.
+- `/dev/uart0` (character 4:0) is an exclusive byte stream. Ownership conflict
+  or recovery fails with EBUSY. Blocking open waits for physical idle.
+  Nonblocking open reserves immediately: while draining, reads and writes
+  fail with EAGAIN. Closing the last alias cancels the reservation.
+- Poll for POLLOUT before sending. POLLIN means input is available. POLLERR
+  reports transport failure or loss, POLLHUP revocation. Check both even
+  when polling for just one direction. Nonblocking I/O can be short and
+  returns EAGAIN for no progress. Raw transfers are at most 2 KiB per call.
+  A write acknowledges queue admission, not physical completion.
+- Terminal descriptors remain open but lose readiness during raw ownership.
+  Text I/O then fails with EBUSY (EAGAIN if nonblocking). Normal last raw
+  close preserves queued binary bytes ahead of later text. Both devices
+  reject seeking with ESPIPE.
+- Raw dup aliases share the session. Fork skips all of them. Successful
+  exec detaches them regardless of FD_CLOEXEC. Failed exec preserves them.
 
-| Register | Timeout | On expiry (`-ETIMEDOUT`) |
-| --- | --- | --- |
-| `x0` | `read_ms`: wait for input on each read | Retry on the same FD. |
-| `x1` | `write_ms`: wait for TX queue space | No bytes accepted by this call. Retry on the same FD. |
-| `x2` | `open_ms`: drain all prior output after reservation | Reservation released, no FD installed. |
-
-Raw writes return the number of bytes queued (at most 2 KiB per call), not
-confirmation of physical transmission. Normal last close preserves those bytes
-ahead of subsequent text. A new raw open waits for hardware idle.
-
-Conflicting ownership or recovery returns `-EBUSY` immediately. Duplicates
-share the session settings. Rebuild callers of the earlier no-argument
-prototype. See the [runtime transfer guide](../../../docs/uart-transfer.md).
+There are no per-FD protocol timeouts. See the
+[runtime transfer guide](../../../docs/uart-transfer.md) for YMODEM deadlines.
 
 ## Metadata and advisory access
 
@@ -220,8 +226,7 @@ Raw OPENAT accepts O_NONBLOCK=04000. FCNTL F_GETFL=3 returns access mode
 status bits, ignoring a valid access mode. Unknown bits and mode 3 fail
 with EINVAL; invalid descriptors fail with EBADF. Picolibc flag values
 are translated. FD_CLOEXEC is unaffected. Storage I/O stays synchronous.
-Legacy console and private UART endpoints still use their original blocking
-and timeout rules; they have no readiness provider and report POLLERR.
+[Console and UART](#exclusive-uart) support readiness and nonblocking I/O.
 
 ## File lifecycle
 
@@ -273,7 +278,7 @@ and [ADR-0105](../../../memory/decisions/ADR-0105-block-devices.md).
 `dup(int fd)` uses `SYS_DUP=21`; `dup2(int fd, int target)` uses `SYS_DUP2=22`.
 Arguments occupy x0/x1 and success returns the new descriptor in x0. All slots,
 including 0 through 2, are replaceable. Open/dup select the lowest free slot.
-Duplication shares the underlying description/endpoint and VFS position.
+Duplication shares the underlying description and VFS position.
 Dup2 validates both numbers before replacement; valid self-duplication is a
 no-op. Invalid descriptors return `-EBADF`, and full-table dup returns `-EMFILE`.
 The replaced reference is released outside the process lock. See
@@ -281,7 +286,7 @@ The replaced reference is released outside the process lock. See
 
 `fsync(int fd)` in `<unistd.h>` uses `SYS_FSYNC=20`, with fd in x0 and zero or
 negative errno in x0 on return. It persists the backend's file and filesystem
-metadata, including a block-device flush for FAT32. UART endpoints return
+metadata, including a block-device flush for FAT32. UART devices return
 `-EINVAL`; absent descriptors return `-EBADF`. A VFS file installed at 0, 1, or
 2 supports fsync normally. Number 19 remains withdrawn/unknown. Closing or
 powering off does not replace fsync. See [ADR-0065](../../../memory/decisions/ADR-0065-fsync-syscall.md).

@@ -10,6 +10,9 @@ for regular-file-only seek policy.
 Partially superseded by [ADR-0101](ADR-0101-typed-vfs-objects.md)
 for exclusive creation serialization.
 
+Partially superseded by [ADR-0109](ADR-0109-devfs-uart.md)
+for raw acquisition ABI.
+
 ## Context
 
 Text UART output expands LF, stdin serves shell readers, and kernel diagnostics

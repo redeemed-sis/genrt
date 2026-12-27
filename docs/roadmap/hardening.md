@@ -45,9 +45,8 @@ explicit acceptance criteria.
 
 ## Boundary cleanup
 
-6. Evolve the current console-owned stdin ring and wait registration into TTY
-   semantics without moving line discipline into the scheduler or changing fd
-   semantics prematurely.
+6. Extend the devfs console with TTY semantics without moving line discipline
+   into the scheduler or applying text transformations to the raw UART.
 7. Consolidate trap-frame initialization and remove interfaces no longer used by
    the established EL1/EL0 restore model.
 

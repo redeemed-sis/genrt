@@ -4,6 +4,9 @@
 
 Accepted
 
+Partially superseded by [ADR-0109](ADR-0109-devfs-uart.md)
+for kernel write deadlines and nonblocking admission.
+
 ## Context
 
 Waiting for the last stop bit on every write forces a timer recheck even

@@ -5,6 +5,9 @@
 Accepted. Supersedes [ADR-0067](ADR-0067-resident-fat-and-canonical-file-handles.md)
 only for when an existing file acquires its canonical handle.
 
+Partially superseded by [ADR-0109](ADR-0109-devfs-uart.md)
+for anonymous UART metadata.
+
 ## Context
 
 Directory walkers need stable identities and relative lookup, including while

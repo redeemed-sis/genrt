@@ -84,7 +84,8 @@ Production userspace and shell cases remain regression checks.
 
 [devfs](../kernel/src/fs/README.md#device-nodes) is covered by three QEMU contracts.
 `userspace-contract` boots diskless and checks that `/dev` is a
-distinct empty filesystem. The `devfs` step of `vfs-contract` exercises
+distinct filesystem containing `console` and `uart0` character nodes.
+The `devfs` step of `vfs-contract` exercises
 `/dev/test-char` and `/dev/test-block`, including a blocked reader and peer
 writer on different CPUs, raw and libc directory types, stat and device
 numbers, dup/dup2/fork offsets, rejected mutations and captured `ls -l`.
@@ -203,9 +204,9 @@ test-only initramfs. `/init` is a supervisor that performs
 `fork -> execve -> waitpid`; only the supervisor can report terminal success.
 Descriptor cases cover dup/dup2, closed/reused stdio, shared offsets, invalid
 and exhausted tables, replacement, slot-local FD_CLOEXEC and successful
-versus failed exec. UART descriptors are
-ordinary entries; the existing nonce challenge remains the real blocking-input
-regression rather than a numeric-fd shortcut.
+versus failed exec. Initial stdio uses ordinary terminal opens; raw UART
+sessions are private to the acquiring image. The nonce challenge
+checks real blocking input independently of the descriptor number.
 The exact production initializer also runs against a controlled fstab whose two
 mount requests fail without a disk; shell exec and normal child exit must still
 succeed. Host initializer tests check individual/all failures, continued entry
@@ -708,6 +709,52 @@ For binary UART verification (including length and SHA-256), see the
 C packet handlers with short-I/O adapters, pairs them with real lrzsz peers,
 and exercises corruption, retransmission, cancellation and storage errors.
 The userspace QEMU contract checks raw descriptor ownership and lifecycle.
+
+### Devfs UART verification
+
+- Host: both directions passed with real lrzsz peers from 0 to 262,145
+  bytes. Tests also rejected a regular file as the transport without
+  modifying it, and refused readiness arriving after the acquisition deadline.
+- QEMU: debug CI and release userspace and VFS contracts passed. The
+  [release wire test](../tests/qemu/README.md#binary-uart-interoperability)
+  verified terminal redirection, `send /etc/banner`, binary uploads to DATA
+  and downloads through 262,161 bytes, offline FAT32 hashes, cancellation,
+  timeout, shell recovery and execution of an uploaded ELF.
+
+### Devfs UART on Raspberry Pi 3B+
+
+On 2026-12-27 the physical board booted the release FIT from RAM via TFTP
+(SHA-256 `fe0cebafe3f9e2f9269b1cc9396e5076b6ef0c3812cf5aba37176e467bdc4b14`).
+With picocom and lrzsz at 115200 8N1, 98,305 bytes (384 repetitions of
+0..255 and a final 0x1a) round-tripped through writable DATA byte for byte.
+`send /etc/banner` also matched. Cancelling before the first header created
+no file; the shell resumed and redirected output to `/dev/console`.
+
+A CPU3 probe verified distinct character device IDs, exclusive ownership
+across dup, ESPIPE on seek, EAGAIN on empty input, a silent 10 ms poll
+timeout and terminal readiness after last close. After 20 ms of quiet it
+wrote 0, 1, 16 or 64 text bytes, then timed nonblocking raw open through
+the first POLLOUT. Means over ten samples each were 19, 6020, 6701 and
+10910 us respectively. All nonempty cases required a wait, consistent
+with the 6 ms idle recheck. This measures acquisition, not per-write cost.
+
+[CPU3 load test](../tests/arch/README.md#physical-pi-cpu3-latency-during-a-uart-upload):
+`rtbench -p 15000 -n 10000 -o 300`, one run per condition.
+
+| Condition | Release avg / max (ns) | TET avg / max (ns) | Overruns |
+| --- | ---: | ---: | ---: |
+| Before upload | 1466 / 8802 | 576 / 625 | 0 |
+| During upload | 1489 / 2761 | 585 / 625 | 0 |
+| After upload | 1503 / 6666 | 588 / 625 | 0 |
+
+At 7 us without concurrent transfer, five CPU3 runs of 10,000 steps
+(`-o 300`) each recorded one overrun. Separate verbose runs of 1,000
+and 10,000 steps each missed only STEP 1, by 1104 and 6260 ns respectively.
+In the longer trace the maximum release latency was 12635 ns overall and
+1844 ns over STEP 3..9999. Both summaries matched the downloaded STEP rows.
+The first miss counts; these results do not establish a safe 7 us period.
+
+### Earlier hardware results
 
 On a physical Pi 3B+ (115200 8N1, no flow control, SDHOST and writable DATA),
 a RAM-loaded production FIT received 65,537 bytes containing every byte value

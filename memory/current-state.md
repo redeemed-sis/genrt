@@ -414,7 +414,7 @@ accepted ADRs remain authoritative when details differ.
   The [build policy](../arch/aarch64/platform/panic.toml) also controls fatal
   initialization errors and kernel allocation failure.
 - The syscall ABI supports `openat`, `read`, `write`, `close`, `dup`, `dup2`,
-  `fsync`, `lseek`, `genrt_uart_open`, `getdents64`, `mount`, `mkdirat`, `unlinkat`, `fcntl`,
+  `fsync`, `lseek`, `getdents64`, `mount`, `mkdirat`, `unlinkat`, `fcntl`,
   `renameat`, `truncate`, `ftruncate`, `sync`, `umount`, `poll`,
   `fstat`, `fstatat`, `faccessat`, `chdir`, `getcwd`, `brk`, `fork`, `execve`, `waitpid`, `sched_setforkaffinity`,
   `sched_getaffinity`, `clock_gettime`, `clock_getres`, `clock_nanosleep`,
@@ -451,7 +451,7 @@ accepted ADRs remain authoritative when details differ.
   at `/dev` before EL0. The independent append-only device registry supports
   character and block nodes. [Disks and partitions](decisions/ADR-0105-block-devices.md)
   are read-only raw block nodes with byte offsets and capacities. Device opens
-  use normal VFS descriptions. UART remains an endpoint. Sixteen runtime
+  use normal VFS descriptions, including both UART nodes. Sixteen runtime
   mount slots remain available.
 - [procfs](decisions/ADR-0104-procfs.md) is mounted at `/proc` before
   namespace publication, including diskless boots. `uptime`, `version`,
@@ -560,20 +560,19 @@ accepted ADRs remain authoritative when details differ.
   [driver-owned timeouts](decisions/ADR-0068-driver-owned-storage-timeouts.md),
   and the [library comparison](../tests/storage/fat-poc/README.md).
 - Processes have bounded FD tables and mount-aware cwd references. All 32 slots
-  are ordinary references to VFS descriptions or non-filesystem I/O objects,
-  including initial UART stdio. Open and dup select the lowest free slot;
+  refer to VFS descriptions. Initial stdio uses three independent opens of
+  `/dev/console` (5:1). Open and dup select the lowest free slot;
   dup2 atomically replaces a validated destination. Fork shares descriptions,
-  file/directory positions and ordinary endpoint state. Fork copies FD_CLOEXEC
+  file/directory positions and terminal state. Fork copies FD_CLOEXEC
   per slot. Successful exec detaches marked slots. F_GETFD/F_SETFD operate
   on slots; F_GETFL/F_SETFL expose access and change shared O_APPEND and
   O_NONBLOCK. [Poll](../kernel/src/fs/README.md#readiness-and-file-status)
   observes pinned targets without taking the I/O lease. Files and block
-  devices are synchronous; legacy UART endpoints report POLLERR.
-  The exclusive raw UART descriptor stays private to the acquiring process
-  and is closed on successful exec. Syscall 28 takes positive read, write
-  and open timeouts in milliseconds ([ADR-0081](decisions/ADR-0081-raw-uart-timeouts.md)).
-  Single-file
-  [YMODEM utilities](../docs/uart-transfer.md) use it with ordinary VFS I/O.
+  devices are synchronous; console and raw UART share RX/TX readiness queues.
+  The exclusive `/dev/uart0` (4:0) description stays image-private across
+  dup, is skipped on fork and detached on successful exec. Syscall 28 is
+  [retired](decisions/ADR-0109-devfs-uart.md). [YMODEM utilities](../docs/uart-transfer.md)
+  use nonblocking open, poll and monotonic deadlines in userspace.
   Backend work and final resource destruction run outside process/scheduler
   critical sections. [Blocking VFS](decisions/ADR-0095-blocking-vfs.md)
   operations resume where they slept, without issuing another syscall.
@@ -612,9 +611,9 @@ accepted ADRs remain authoritative when details differ.
   32 KiB TX ring. After boot, producers prime the FIFO and CPU0 services
   RX and pending TX refills. [Text writes](decisions/ADR-0082-text-uart-admission.md)
   and [raw writes](decisions/ADR-0083-raw-uart-admission.md) complete at queue
-  admission. The pump expands only text LF to CRLF, outside the lock. A raw
-  write timeout accepts no bytes and permits retry on the same descriptor.
-  Raw open waits for all prior TX to drain. Normal last close retains queued
+  admission. The pump expands only text LF to CRLF, outside the lock.
+  Raw activation requires idle hardware. A coalescing per-CPU alarm checks
+  final drain and recovery outside the time lock. Normal last close retains queued
   binary bytes ahead of later text without waiting for physical completion;
   clean release has no post-prompt delay. Emergency output bypasses the queue.
   See [ADR-0080](decisions/ADR-0080-shared-uart-transport.md).

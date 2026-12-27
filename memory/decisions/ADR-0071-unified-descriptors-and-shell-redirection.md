@@ -22,6 +22,9 @@ for endpoint wait registration and restart only.
 Partially superseded by [ADR-0100](ADR-0100-directory-streams.md)
 for unconditional exec inheritance.
 
+Partially superseded by [ADR-0109](ADR-0109-devfs-uart.md)
+for anonymous stdio and endpoint ownership.
+
 ## Context
 
 Filesystem descriptors already share positions across fork and survive exec,

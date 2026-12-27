@@ -40,7 +40,7 @@ on its shared file status. There is no permission
 enforcement or signal delivery. A reaped fault retains terminal status
 0x7f; it is neither a stop nor a normal exit.
 
-Genrt-specific raw UART, mount, reboot, affinity and profiling APIs retain
+Genrt-specific mount, reboot, affinity and profiling APIs retain
 their direct negative error convention. Use `<genrt/errno.h>` only for
 these interfaces, the strict parsers and explicit raw calls.
 
@@ -125,7 +125,8 @@ Do not mix buffered and direct descriptor I/O without synchronizing them.
 `fopen(..., "a")` uses kernel O_APPEND. For an existing fd without O_APPEND,
 `fdopen(..., "a")` seeks before each flush; this is not atomic against
 other writers. Use an O_APPEND descriptor for concurrent append.
-YMODEM uses only binary read/write on its exclusive UART descriptor.
+YMODEM uses nonblocking binary read/write and poll on the exclusive
+[raw UART](../aarch64/README.md#exclusive-uart).
 
 ## Parsing and timing
 

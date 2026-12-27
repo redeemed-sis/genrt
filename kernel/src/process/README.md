@@ -31,10 +31,10 @@ the entire image, including the break. Exit and fault detach the heap with
 the terminal status and release its frames outside the lock before the
 scheduler handoff. No waiting parent is required for heap reclamation.
 
-FD slots own references to VFS open descriptions or non-filesystem I/O objects.
-All slots, including initial UART descriptors 0 through 2, are replaceable.
-Fork clones those references, sharing file/directory offsets and endpoint state;
-independent opens remain independent. Dup2 replaces a destination atomically
+FD slots own references to VFS open descriptions. The initial process opens
+`/dev/console` three times for replaceable stdin, stdout and stderr. Fork
+shares ordinary descriptions and offsets but skips every image-private
+raw UART alias. Independent opens remain independent. Dup2 replaces a destination atomically
 under table ownership and releases its old reference after unlocking.
 Fork copies each slot's FD_CLOEXEC bit. By contrast, O_APPEND and O_NONBLOCK
 belong to the [shared description](../fs/README.md#readiness-and-file-status).

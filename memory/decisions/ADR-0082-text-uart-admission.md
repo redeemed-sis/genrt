@@ -4,6 +4,9 @@
 
 Accepted
 
+Partially superseded by [ADR-0109](ADR-0109-devfs-uart.md)
+for nonblocking text admission.
+
 ## Context
 
 Repeated 256-byte submissions take the same lock and prime the same UART.

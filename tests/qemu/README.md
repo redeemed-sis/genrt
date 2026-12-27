@@ -50,8 +50,8 @@ remain uninstrumented and reject diagnostic kernel markers.
   The `devfs` case uses a character rendezvous and a read-only block fixture.
   The writer requires a reader in the scheduler's Blocked state. Raw and libc
   directory types, stat, shared positions, mutation errors and production
-  `ls -l` output are checked separately from the empty `/dev` in the
-  diskless `userspace-contract`.
+  `ls -l` output cover the two fixtures alongside console and uart0.
+  The diskless `userspace-contract` checks both character nodes without fixtures.
   The `procfs` step checks all four CPUs, shared read positions, retry after
   copyout failure and repeated open/close accounting. Its test-only command
   and binary result verify one accepted write, including refusal of a child
@@ -161,15 +161,17 @@ remain uninstrumented and reject diagnostic kernel markers.
   fork, failed exec and successful image replacement. `directory-streams`
   checks exact-fit and partial batches, copyout retry, 255-byte names,
   read-ahead, rewind, ownership, raw and public directory-relative calls.
-  `raw-descriptors` rejects invalid UART timeout arguments, then verifies
-  that a silent read times out without revoking the session or its alias.
+  `raw-descriptors` verifies initial stdio identity, terminal redirection,
+  exclusive raw acquisition, readiness, silent poll timeout, EAGAIN, shared
+  alias lifetime and cleanup on fork, exec, exit or fault.
   The registered rtbench invocation uses three 1 ms steps with zero payload
   operations and POSIX absolute sleep. CLI scenarios reject the withdrawn
   `-C` option. Large sample-capacity tests stay on host.
   The `syscall-boundaries` case covers unaligned copies across mapped pages,
   readonly/out-of-range destinations, no partial write at the stack boundary,
   and isolated child termination for unknown syscalls, including the withdrawn
-  counter-sleep number 19 and retired pathname numbers 3 and 24 through 26.
+  counter-sleep number 19, pathname numbers 3 and 24 through 26, and raw
+  UART open number 28.
   Clock tests bracket raw syscall observations with fast EL0 reads, compare
   exact resolution, isolate a bad fast-output pointer, and retain raw EFAULT
   checks. Concurrent processes keep independent writable data across sleeps.
@@ -293,7 +295,8 @@ actual measurement loop to verify exact rows, sums, releases, and sleep targets.
 ## Binary UART interoperability
 
 The opt-in [YMODEM harness](ymodem.py) exercises production utilities against
-real lrzsz peers through QEMU UART. It checks hashes on download and directly
+real lrzsz peers through QEMU UART. It runs `ls /dev`, verifies CRLF output
+from `echo hello > /dev/console`, and checks hashes on download and directly
 on the offline FAT volume after guest poweroff. It also checks no-clobber,
 readonly refusal, timeout, cancellation, retransmission and execution of a
 transferred ELF. This is separate from the GTRT contract for descriptor

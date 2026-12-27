@@ -144,8 +144,9 @@ continue to borrow the original archive, without copying them into VFS storage.
 
 `xtask` creates the empty mountpoint in every archive. The first task initializes
 the registry and mounts [devfs](devfs.rs) without fstab. A missing mountpoint
-in a prebuilt archive is synthesized when indexing it. Diskless boots need no
-device registrations. UART descriptors remain endpoints.
+in a prebuilt archive is synthesized when indexing it. Even diskless boots
+register the [terminal and raw UART](../console/device.rs). They share the
+same port, not a pathname, session or inode.
 
 [Storage registration](../device/disk.rs) publishes read-only block nodes for
 disks and primary partitions. Each registration pins a canonical
@@ -172,13 +173,15 @@ See [ADR-0105](../../../memory/decisions/ADR-0105-block-devices.md).
    registry or namespace lock is needed for I/O. Streams validate the user
    range before consuming bytes. Storage reads clip to EOF before growing
    staging and advance only on successful copyout. Drop releases the session
-   once, without I/O.
+   once without blocking. Raw release may mask TX and discard one FIFO batch.
 
 The directory is immutable (0555); nodes are 0444, 0222 or 0666 according
-to supported directions. Wrong-direction opens fail with `EACCES`. Truncation
-and executable capture never call the driver. Device writes have no regular
-file EOF, even with `O_APPEND`. Unsupported seek returns `ESPIPE`; unsupported
-transfers and sync return `ENOTSUP`. See [ADR-0103](../../../memory/decisions/ADR-0103-devfs.md).
+to supported directions. Wrong-direction opens fail with `EACCES`. Executable
+capture and truncation never issue device I/O. Only a terminal may ignore
+O_TRUNC on open, so output redirection can target the console. Device writes
+have no regular file EOF, even with `O_APPEND`. Unsupported seek returns
+`ESPIPE`; unsupported transfers and sync default to `ENOTSUP` (UART sync
+returns `EINVAL`). See [ADR-0103](../../../memory/decisions/ADR-0103-devfs.md).
 
 ## Generated files
 
@@ -287,8 +290,8 @@ EACCES. These are advisory checks, not authorization for later I/O or exec.
   `st_ino`, and their 32:32 major/minor in `st_rdev`. Storage nodes expose
   byte capacity and a preferred I/O size of 512; other devices have zero
   size. Both classes have zero allocated filesystem blocks.
-- Text and raw UART are the same character device (device 0, inode and rdev
-  1, mode 0666, uid/gid 0, one link, byte I/O); no transport access occurs.
+- The text terminal (5:1) and raw UART (4:0) are distinct character nodes.
+  Metadata lookup does not reserve the physical line.
 
 Directories and UART have zero logical size. Other unavailable fields, all
 status-change times, nanoseconds and non-device rdev are zero. See
@@ -296,12 +299,10 @@ status-change times, nanoseconds and non-device rdev are zero. See
 
 ## Descriptors and lifetimes
 
-Each process retains a fixed 32-entry FD table. Entries refer either to VFS open
-descriptions or to I/O objects without a VFS location. A VFS description owns
-access mode, backend open state, and file/directory position; an I/O object
-encapsulates endpoint state and read/write completion. The initial process gets
-UART stdin/stdout/stderr at 0, 1, and 2, but these slots are ordinary replaceable
-entries. Open and dup choose the lowest free slot, including 0 after close.
+Each of the 32 process slots can reference a VFS open description owning
+access mode, backend state, staging and position. The initial process opens
+`/dev/console` once read-only and twice write-only for stdin, stdout and
+stderr. Open and dup choose the lowest free slot, including 0 after close.
 
 `dup` shares the source reference. `dup2` validates both numbers and atomically
 replaces the destination, returning the displaced reference for unlocked
@@ -309,10 +310,11 @@ destruction. Valid self-duplication succeeds without changing ownership;
 invalid input leaves the destination intact. Kernel logs use the kernel
 console independently of any process's stdout.
 
-Fork clones description references, intentionally sharing offsets between
-parent and child. Independent opens retain independent positions. The FD table
-stores close-on-exec bits per slot, never on a shared description. Fork copies
-the bits; dup and distinct dup2 clear the new bit, self-dup2 preserves it.
+Fork skips image-private sessions and clones other references, sharing
+offsets between parent and child. Independent opens have their own positions.
+The FD table stores close-on-exec bits per slot, never on a shared description.
+Fork copies the bits; dup and distinct dup2 clear the new bit. Self-dup2
+preserves it.
 Successful exec keeps cwd but detaches marked entries and every private UART
 alias, even with its flag cleared. Failed exec changes nothing. Close clears
 the flag and detaches one descriptor. The last reference finalizes backend
@@ -346,7 +348,7 @@ lease or lack of progress returns `EAGAIN`; short transfers, EOF and permanent
 errors are distinct. Readiness does not reserve anything. Synchronous files
 and block devices report requested IN/OUT even at EOF, without doing I/O.
 The [ABI](../../../user/c/aarch64/README.md#descriptor-readiness) specifies
-limits and the legacy endpoint policy.
+limits and event masks.
 
 ### Reusable I/O storage
 
@@ -388,27 +390,27 @@ its stack locals, including the mount snapshot, pins and any namespace
 lease. No process record, worker or second SVC carries its progress.
 See [ADR-0095](../../../memory/decisions/ADR-0095-blocking-vfs.md).
 
-UART endpoints use the same transaction. Destination validation precedes a
+UART devices use the same transaction. Destination validation precedes a
 consuming read. Text readers remember the line epoch so even a brief raw
 reservation invalidates a sleeping reader. IRQ handlers publish RX/TX state
 under the line lock and wake condition queues after unlocking.
-Text UART reads return at most 256 bytes. A text write stages up to one TX
-ring (32 KiB) and returns the input byte count as soon as the ring accepts it.
+Open preallocates staging up to the largest permitted transfer for the
+requested directions. Text reads return at most 256 bytes. A text write
+stages up to one TX ring (32 KiB) and returns the input byte count as soon
+as the ring accepts it.
 Larger writes return a short count; callers must retry the remainder. When
-space is insufficient, the descriptor waits before enqueueing any bytes.
+space is insufficient, blocking writes wait for the full staged batch.
+Nonblocking writes accept an available prefix or return EAGAIN.
 The FIFO pump expands LF to CRLF outside the lock. See
 [ADR-0082](../../../memory/decisions/ADR-0082-text-uart-admission.md).
 
-The private raw endpoint shares the transport, not the text transformations.
-It limits each read or write to 2 KiB. Duplicates share the session and its
-[caller-selected timeouts](../../../user/c/aarch64/README.md#exclusive-uart).
-Retries preserve the original absolute deadline. A raw write
-completes at queue admission; timeout accepts nothing and permits retry.
-Queued binary bytes remain untranslated across normal last close, ahead
-of later shell output. See [ADR-0083](../../../memory/decisions/ADR-0083-raw-uart-admission.md). After
-detaching private entries on exec or process teardown, the owner explicitly
-abandons them outside the table lock. Normal last close releases the session
-without delaying the next command. See [UART ownership](../../../docs/uart-transfer.md#what-switches-on-the-board).
+Opening `/dev/uart0` reserves the transport. Blocking open waits for idle;
+O_NONBLOCK allows poll while queued text drains. Raw I/O is byte-exact,
+at most 2 KiB per call. Writes complete on admission. Duplicates share the
+session, not a timeout. [Userspace](../../../user/c/aarch64/README.md#exclusive-uart)
+owns protocol deadlines. Normal last close keeps queued binary bytes ahead
+of later text. Exec and teardown explicitly abandon detached private entries
+outside the table lock. See [UART ownership](../../../docs/uart-transfer.md#what-switches-on-the-board).
 
 Usercopy protects the current VM snapshot with a preemption guard, released
 before backend execution or sleep. Final close must not block. Bootstrap
@@ -427,7 +429,8 @@ for slot flags and F_GETFL/F_SETFL for shared status.
 [File lifecycle calls](../../../user/c/aarch64/README.md#file-lifecycle)
 add RENAMEAT (37), TRUNCATE (38), FTRUNCATE (39) and SYNC (40).
 UMOUNT (41) takes a target and optional expected source. POLL (42) waits
-for descriptor readiness.
+for descriptor readiness. [ADR-0109](../../../memory/decisions/ADR-0109-devfs-uart.md)
+retires raw UART open (28).
 
 `lseek` (27) acts on the shared regular-file description. Directories support
 only a reset to cookie zero via `lseek(fd, 0, SEEK_SET)`. `O_CREAT | O_EXCL`
@@ -508,9 +511,9 @@ shell, SMP, and release checks continue to exercise the production ramfs root.
 
 The Pi SDHOST backend uses these same interfaces without FAT/VFS special cases.
 Forced unmount, links, credential enforcement, metadata mutation,
-terminal integration, and a page cache remain separate work.
+termios and a page cache remain separate work.
 
 See [ADR-0062](../../../memory/decisions/ADR-0062-mount-aware-vfs-and-shared-open-descriptions.md)
 for ownership and supersession of the earlier ramfs-only descriptor/cwd model.
 See [ADR-0071](../../../memory/decisions/ADR-0071-unified-descriptors-and-shell-redirection.md)
-for unified endpoint references and ordinary stdio slots.
+for ordinary stdio slots.

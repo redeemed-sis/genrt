@@ -19,7 +19,7 @@ hooks.
 | `process` | [Bounded process table and lifecycle](src/process/README.md), address-space/image ownership, fork/exec/wait, cwd/FD access |
 | `block` | Shared disks, bounded MBR views and per-partition claims |
 | [`dma`](src/dma/README.md) | Device-visible memory, exclusive channels and finite scatter-gather transfers |
-| `fs` | Mount-aware VFS, ramfs/FAT32, shared descriptions and path-independent I/O endpoints |
+| `fs` | Mount-aware VFS, ramfs/FAT32, devfs/procfs and shared open descriptions |
 | `loader` | Static userspace ELF validation and segment loading |
 | `syscall` | Architecture-neutral syscall behavior and errno mapping |
 | `power` | Linux reboot validation and architecture-neutral terminal power policy |

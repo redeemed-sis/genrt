@@ -6,15 +6,15 @@ Changes that invalidate one require architecture review and an ADR.
 ## Architecture boundary
 
 - Binary UART ownership excludes ordinary console traffic. Exact waits, finite
-  buffers and error reporting belong to the endpoint; packet retries and file
-  policy belong to EL0. Text and raw share one transport. FIFO capture and
-  RX routing are serialized with ownership changes. One TX producer or
-  refill IRQ feeds the UART outside the line lock; waiter notification also
-  occurs after unlocking. Normal close preserves queued raw bytes in order
+  buffers and error reporting belong to the port. Protocol deadlines,
+  retries and file policy belong to EL0. Text and raw share one transport.
+  FIFO capture and RX routing are serialized with ownership changes.
+  One TX producer or refill IRQ feeds the UART outside the line lock;
+  waiter notification also occurs after unlocking. Normal close preserves queued raw bytes in order
   and untranslated. A new raw owner must wait for physical idle.
   See [ADR-0079](decisions/ADR-0079-exclusive-uart-file-transfer.md),
   [ADR-0080](decisions/ADR-0080-shared-uart-transport.md) and
-  [ADR-0083](decisions/ADR-0083-raw-uart-admission.md).
+  [ADR-0109](decisions/ADR-0109-devfs-uart.md).
 
 - `kernel/` remains architecture-neutral. Register encodings, exception mode
   details, MMIO addresses, and instruction-width assumptions stay in `arch/`.
@@ -200,10 +200,12 @@ Changes that invalidate one require architecture review and an ADR.
   Remote cancellation may leave an early interrupt, but cannot delay a remaining
   deadline. Remote insertion requires a future IPI command path.
 - A timer IRQ transfers its expired prefix through CPU-owned fixed storage,
-  releases time ownership, then completes waits and selects its return context
-  in one scheduler transaction. Quantum changes are applied after scheduler
-  ownership releases. Exact-token first-wins semantics still govern every
-  completion, including stale events copied before concurrent cancellation.
+  releases time ownership, dispatches due bounded device alarms, then
+  completes timed waits and selects its return context in one scheduler
+  transaction. Alarms do not consume scheduler deadline slots. Quantum changes
+  are applied after scheduler ownership releases. Exact-token first-wins
+  semantics still govern every completion, including stale events copied
+  before concurrent cancellation.
 - One exact local timed wake may switch directly from idle only with no ready
   peers, no remote ingress, and enabled preemption. The transition preserves
   wait consumption, lifecycle states, and saved contexts; it creates no RR
@@ -314,13 +316,14 @@ Changes that invalidate one require architecture review and an ADR.
   filesystem and ID, and one binding per parent inode and canonical name.
   Weak caches and enumeration do not pin children. Ancestry and its
   destruction remain iterative. Build paths from bindings and mount crossings.
-- Process FD slots own references to VFS open descriptions or non-filesystem
-  I/O objects, not backend indexes or independent copied positions. Every slot,
+- Process FD slots own references to VFS open descriptions, not backend
+  indexes or independent copied positions. Every slot,
   including initial stdio, is replaceable. Dup2 atomically replaces a validated
-  destination and detaches its old owner for unlocked cleanup. Fork shares
-  descriptions and offsets; independent opens do not. Fork copies slot-local
-  FD_CLOEXEC bits. Successful exec retains cwd but detaches marked slots and
-  image-private UART aliases. Failed exec preserves all descriptors and flags.
+  destination and detaches its old owner for unlocked cleanup. Fork skips
+  image-private sessions and shares other descriptions and offsets.
+  Fork copies slot-local FD_CLOEXEC bits. Successful exec retains cwd but
+  detaches marked slots and image-private UART aliases. Failed exec preserves
+  all descriptors and flags.
 - O_NONBLOCK and O_APPEND belong to the shared description, not the slot.
   Poll pins targets across sleep and checks levels without taking a staging
   lease or consuming data. Deduplicate queues, never result entries.

@@ -267,22 +267,23 @@ does not set the userspace PC.
 - Raw errors are negative. Standard C/POSIX wrappers use libc errno conventions.
 - `<unistd.h>` exposes `dup` and `dup2`. All 32 slots, including
   0, 1, and 2, can be closed, reused, and replaced. Open/dup use the lowest free
-  number; duplication shares the underlying VFS position or I/O endpoint.
+  number; duplication shares the underlying VFS description and position.
 - Pathnames, argv/envp, I/O, and directory buffers are bounded.
 - Use `malloc`, `calloc`, `realloc` and `free` from `<stdlib.h>`.
   The allocator owns the [program break](c/aarch64/README.md#process-heap);
   applications may query it but must not move it.
 - `fork` eagerly copies process memory. `execve` captures a static AArch64 ELF
   from a regular VFS file (including FAT32) before replacing the process image.
-- [Runtime UART file transfer](../docs/uart-transfer.md) uses `send FILE` and
-  `recv NEW_FILE`. The raw UART endpoint is not inherited across fork or exec.
+- [Runtime UART file transfer](../docs/uart-transfer.md) uses `send [-d DEVICE] FILE`
+  and `recv [-d DEVICE] NEW_FILE`. The default `/dev/uart0` session is
+  image-private. `/dev/console` opens are ordinary inheritable descriptors.
 - Ordinary forked descriptors share open file descriptions and positions; independent
   opens have independent positions. Exec preserves cwd and unmarked ordinary
   descriptors. Use `O_CLOEXEC` or `fcntl(fd, F_SETFD, FD_CLOEXEC)` to opt out.
   Rebuild old programs with the [matching ABI](c/aarch64/README.md#directory-streams-and-relative-operations). The production VFS root remains readonly.
 - [Descriptor readiness](c/common/README.md#descriptor-readiness) uses
   `<poll.h>`. F_GETFL and F_SETFL expose shared file status. O_NONBLOCK
-  does not make storage asynchronous or change legacy UART timeouts.
+  enables short UART transfers or EAGAIN; storage stays synchronous.
 - Writable FAT32 mounts on QEMU and Pi support ordinary file I/O and
   `fsync(fd)` through `<unistd.h>`. File requests are not capped at 1024 bytes;
   short results still require the usual retry loop. See [storage](../docs/storage.md).

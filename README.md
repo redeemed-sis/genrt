@@ -173,7 +173,7 @@ and [docs/releases.md](docs/releases.md).
 - The kernel mounts [devfs](kernel/src/fs/README.md#device-nodes) and
   [procfs](kernel/src/fs/README.md#generated-files) before userspace starts.
   Disks and primary MBR partitions support read-only raw access via `/dev`.
-- Raw UART stdin rather than a terminal/TTY subsystem.
+- Text `/dev/console` and exclusive `/dev/uart0`, without termios or job control.
 - Fixed bootstrap heap and limited kernel VM mapping granularity.
 - x86_64 and RISC-V ports are structural placeholders, not active targets.
 

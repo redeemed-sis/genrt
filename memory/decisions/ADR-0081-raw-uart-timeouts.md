@@ -7,6 +7,8 @@ Accepted
 [ADR-0083](ADR-0083-raw-uart-admission.md) supersedes the write timeout's
 scope and revocation policy. The three arguments are unchanged.
 
+Superseded by [ADR-0109](ADR-0109-devfs-uart.md).
+
 ## Context
 
 The raw endpoint needs finite waits, but YMODEM peer timing is not a kernel

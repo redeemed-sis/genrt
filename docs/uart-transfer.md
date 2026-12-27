@@ -1,7 +1,13 @@
 # Transfer a file over the running console
 
-Use `recv NEW_PATH` to upload one file and `send PATH` to download one
-file. These are runtime commands, not U-Boot's `loady`. No new FIT or reboot
+Use `recv [-d DEVICE] NEW_PATH` to upload one file and `send [-d DEVICE] PATH`
+to download one file. Both default to `/dev/uart0`. Select another registered
+raw UART with e.g. `send -d /dev/uart1 /etc/banner` if present. The tools
+check the opened character device family before sending any protocol bytes.
+A regular file or `/dev/console` selected with `-d` fails with `UART unavailable`
+before the first protocol byte. The current boards expose only `/dev/uart0`.
+
+These are runtime commands, not U-Boot's `loady`. No new FIT or reboot
 is needed. The Pi boot partition and initramfs can be sources; the stock
 writable destination is the second FAT32 partition, `/mnt/disk/DATA`.
 
@@ -57,10 +63,10 @@ the line has been quiet for 12 seconds. Each late burst restarts that wait.
 The port, baud rate and pin configuration stay the same. The kernel changes
 who owns the byte stream:
 
-1. **Text:** stdin receives keystrokes, output expands LF to CRLF.
+1. **Text:** `/dev/console` stdin receives keystrokes, output expands LF to CRLF.
 2. **Opening:** reserve the line, reject new text I/O, drain queued output
    and wait for the UART to finish transmitting. Discard stale input.
-3. **Raw:** one private descriptor reads and writes unmodified bytes.
+3. **Raw:** one private open description reads and writes unmodified bytes.
    Normal logs are suppressed. The last close discards residual raw input
    and restores text mode. The receiver's final ACK window runs in userspace
    *before* this close.
@@ -71,13 +77,17 @@ An empty software queue does not mean the last stop bit has left the wire.
 Only raw open waits for hardware idle. Both text and raw writes return once
 queued. Normal last close leaves pending raw bytes ahead of the shell prompt,
 without translating them. The protocol still waits for the peer's ACK.
-The [UART API](../user/c/aarch64/README.md#exclusive-uart) takes three
-timeouts in milliseconds. Both YMODEM tools choose them in
-[`ymodem.h`](../user/c/ymodem.h): `genrt_uart_open(3000, 1000, 1000)`
-allows three seconds per read, one second to get queue space per write and
-one second to drain prior output on open. Read and write timeouts permit
-retry on the same FD; a timed-out write admitted no bytes.
-These limits apply per operation, not to the whole file.
+
+Both tools [open the device](../user/c/aarch64/README.md#exclusive-uart)
+with `O_RDWR | O_NONBLOCK`. Open reserves the UART but need not wait for
+the last stop bit. The first `POLLOUT` signals that the raw stream can send.
+An alarm checks hardware idle if the UART generates no final interrupt.
+
+[`ymodem.h`](../user/c/ymodem.h) sets monotonic deadlines in userspace:
+one second to acquire the line, three seconds for a receive operation and
+one second for a transmit operation. Short transfers, interrupted waits and
+`EAGAIN` use the remaining time. Already accepted bytes stay queued. These
+are operation deadlines, not a time limit on the file.
 
 ## Protocol and file handling
 

@@ -4,6 +4,9 @@
 
 Accepted
 
+Partially superseded by [ADR-0109](ADR-0109-devfs-uart.md)
+for legacy endpoint readiness.
+
 ## Context
 
 A descriptor can expose distinct input and output queues. Several entries in
