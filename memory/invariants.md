@@ -253,6 +253,10 @@ Changes that invalidate one require architecture review and an ADR.
   ownership and retain the original absolute deadline across retries.
 - Completion signals are latched with release/acquire ordering. Timeout ends
   the wait only. Quiesce the producer and pending IRQs before exclusive reset.
+- [Wait sets](decisions/ADR-0108-descriptor-readiness.md) publish one exact
+  wait per attempt to distinct, retained queues. Prepare storage before
+  publication. Never nest queue locks. The task removes all subscriptions
+  and disarms the losing timer; a producer cannot claim a later retry.
 - EL0 sleep may hold scheduler ownership across its bounded exact timer
   publication and commit; the nested time lock is released before selection.
   No usercopy or allocation occurs while this scheduler guard is held.
@@ -317,6 +321,9 @@ Changes that invalidate one require architecture review and an ADR.
   descriptions and offsets; independent opens do not. Fork copies slot-local
   FD_CLOEXEC bits. Successful exec retains cwd but detaches marked slots and
   image-private UART aliases. Failed exec preserves all descriptors and flags.
+- O_NONBLOCK and O_APPEND belong to the shared description, not the slot.
+  Poll pins targets across sleep and checks levels without taking a staging
+  lease or consuming data. Deduplicate queues, never result entries.
 - [Directory batches](decisions/ADR-0100-directory-streams.md) commit only
   whole records after successful copyout. Buffered names are not node pins.
   Directory-relative calls pin the starting location without changing cwd.

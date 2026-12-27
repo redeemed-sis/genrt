@@ -36,7 +36,10 @@ All slots, including initial UART descriptors 0 through 2, are replaceable.
 Fork clones those references, sharing file/directory offsets and endpoint state;
 independent opens remain independent. Dup2 replaces a destination atomically
 under table ownership and releases its old reference after unlocking.
-Fork also copies the slot-local FD_CLOEXEC bits, not a shared flag word.
+Fork copies each slot's FD_CLOEXEC bit. By contrast, O_APPEND and O_NONBLOCK
+belong to the [shared description](../fs/README.md#readiness-and-file-status).
+Poll pins its targets before waiting and never holds the process lock across
+a readiness check.
 Exec retains the mount-aware cwd. It detaches marked descriptors and private
 UART aliases only at successful image commit. Clearing a bit never changes
 UART inheritance. See [ADR-0100](../../../memory/decisions/ADR-0100-directory-streams.md).

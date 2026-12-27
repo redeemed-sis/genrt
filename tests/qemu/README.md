@@ -57,6 +57,10 @@ remain uninstrumented and reject diagnostic kernel markers.
   and binary result verify one accepted write, including refusal of a child
   using an inherited descriptor. `userspace-contract` separately checks
   the five production reports, metadata and namespace protection.
+  The `poll` step uses two testfs streams, each with separate RX/TX queues.
+  A fork peer signals both without publishing data, then supplies input and
+  output capacity. The step checks retries, aliases and independent opens,
+  timeout cleanup, partial I/O, EOF, hangup and errors.
   The final `unmount-rollback` step injects a test-only sync failure,
   reads the still-attached filesystem, then removes it successfully.
   Pending reads remain blocked until the controller writes `1` to the fixture's
@@ -131,7 +135,9 @@ remain uninstrumented and reject diagnostic kernel markers.
   the shared SPI probe from CPU1, verifies both callbacks on CPU0 and
   compares the test SPI priority with the console's. `direct-waits` checks
   competing consumers, timed waits, stale signals and cross-CPU thread/IRQ
-  notification. `dma-lifecycle` uses test-only device status and an actual
+  notification. It also mixes single-queue and wait-any tasks, checks an
+  early two-source race and verifies both queues after timeout.
+  `dma-lifecycle` uses test-only device status and an actual
   CPU0 timer IRQ to complete a blocked CPU1 transfer. A second wait combines
   a peripheral fault and DMA completion: cancel on the independent fault,
   then reuse the same channel for a longer transfer. It checks frame return,

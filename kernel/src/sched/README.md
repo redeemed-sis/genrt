@@ -213,12 +213,19 @@ ownership, then joins its main thread outside that lock. The same syscall
 resumes, consumes status and revalidates the output address. No replay or
 process-side wait registration is needed.
 
-[WaitQueue and Completion](../sync/wait.rs) hide explicit wait consumption:
+[WaitQueue, WaitSet and Completion](../sync/wait.rs) hide explicit wait consumption:
 
 - Publish a FIFO registration and recheck the predicate on the waiting CPU
   outside both queue and scheduler locks. Cancel if ready; otherwise commit.
   Notifications detach one registration or a bounded snapshot before waking.
-  A timeout can win first; single wake skips stale registrations.
+  A timeout can win first; single wake skips stale registrations without
+  ever claiming a retry that arrived after its snapshot.
+- A task builds a `WaitSet` from borrowed queues, deduplicated by address.
+  This is the only fallible step. One exact token then fits in every queue
+  (one slot per thread). Check again after publishing to the last source.
+  Cancel or consume the winner before removing registrations, one lock at
+  a time. Reuse the sources and absolute deadline on spurious wakes.
+  Single-queue waits pass one stack reference to the same algorithm.
 - Publish resource changes under their own synchronization before notification.
   A wake grants no ownership. Mailbox send/receive retry the ring operation
   under its lock, preserving the original deadline if another caller wins.

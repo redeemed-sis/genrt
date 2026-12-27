@@ -13,6 +13,7 @@ The writable test backend is enabled only for controlled tests.
 | `vfs` | Pinned locations, component traversal and [mount lifecycle](vfs/table.rs) |
 | `dirent` | Pack ordered directory batches into the leased OFD buffer |
 | `fd` | Bounded descriptor table and shared open descriptions |
+| `poll` | Level observations and task-owned wait sets over pinned descriptors |
 | `io` | Descriptor transactions, staging and position commit |
 | `call` | Preemptible syscall dispatch and checked usercopy |
 | [sync::Slot](../sync/slot.rs) | Blocking ownership transfer without keeping a lock across I/O |
@@ -323,6 +324,30 @@ callback, allocation, usercopy, or last-reference destruction runs beneath them.
 Description serialization likewise does not hold a spinlock over backend I/O
 or userspace copies. Failed copies do not consume offsets.
 
+### Readiness and file status
+
+The open description has immutable access rights and two atomically updated
+status bits, `O_APPEND` and `O_NONBLOCK`. Dup and fork aliases share them.
+A transfer snapshots both before leasing its buffer. Append still selects
+EOF under backend serialization; changing flags does not seek.
+
+An open stream supplies a shared [Readiness](poll.rs) handle separate from
+the mutable session. Its `events()` observes levels even while a reader holds
+the buffer. Its `sources()` adds the queues that can change those levels,
+including errors and hangups when no direction was requested. Publish changes
+before waking, with no owner lock held. The caller pins the original targets,
+stages records, checks levels and, only if necessary, builds a
+[WaitSet](../sync/wait.rs). Each scan samples a shared handle once and
+applies every entry's own mask. A final scan after timeout observes levels
+published before the producer could notify.
+
+Nonblocking streams use immediate admission and transfer attempts. A busy
+lease or lack of progress returns `EAGAIN`; short transfers, EOF and permanent
+errors are distinct. Readiness does not reserve anything. Synchronous files
+and block devices report requested IN/OUT even at EOF, without doing I/O.
+The [ABI](../../../user/c/aarch64/README.md#descriptor-readiness) specifies
+limits and the legacy endpoint policy.
+
 ### Reusable I/O storage
 
 Before creating a file, open reserves one buffer of at least 4096 bytes.
@@ -350,7 +375,8 @@ A syscall enters once and runs on its thread's preemptible kernel stack.
 For example, a file read follows this sequence:
 
 1. Clone the descriptor under the process lock, then release the lock.
-2. Take its open state, staging and offset. A busy slot sleeps on a `WaitQueue`.
+2. Take its open state, staging and offset. Blocking callers wait for a busy
+   slot on a `WaitQueue`.
 3. Call the backend. FAT takes the volume, then the disk. It returns both
    before handing back the result, including on errors.
 4. Copy the completed prefix to userspace. Commit the new file offset only
@@ -396,10 +422,12 @@ together. OPENAT (33), MKDIRAT (34) and UNLINKAT (35) reuse the metadata
 base selection: absolute paths ignore dirfd; relative paths start at the
 actual pinned directory or cwd. No path-string reconstruction or change of
 cwd is involved. OPENAT preflights table capacity before creation or truncation
-and installs O_CLOEXEC atomically. FCNTL (36) supports F_GETFD and F_SETFD only.
+and installs O_CLOEXEC atomically. FCNTL (36) supports F_GETFD/F_SETFD
+for slot flags and F_GETFL/F_SETFL for shared status.
 [File lifecycle calls](../../../user/c/aarch64/README.md#file-lifecycle)
 add RENAMEAT (37), TRUNCATE (38), FTRUNCATE (39) and SYNC (40).
-UMOUNT (41) takes a target and optional expected source.
+UMOUNT (41) takes a target and optional expected source. POLL (42) waits
+for descriptor readiness.
 
 `lseek` (27) acts on the shared regular-file description. Directories support
 only a reset to cookie zero via `lseek(fd, 0, SEEK_SET)`. `O_CREAT | O_EXCL`

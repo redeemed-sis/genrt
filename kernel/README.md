@@ -74,8 +74,10 @@ thread to that process in O(1) without adding process metadata to the scheduler.
 
 Timer IRQs collect expired typed events and may select another thread.
 Sleep and join retain exact wait identity inside scheduling. Mailboxes use
-`WaitQueue`; `Completion` latches operation results. Both primitives hide
-registration, first-wins arbitration and cleanup. VFS and UART operations
+`WaitQueue`; `Completion` latches operation results. `WaitSet` lets a task
+wait on several queues with one deadline, as used by [poll](src/fs/poll.rs).
+These primitives hide registration, first-wins arbitration and cleanup.
+VFS and UART operations
 sleep on the original syscall stack using the same queues. See [blocking](src/sched/README.md#wait-registration-and-completion).
 
 Clock sleep branches before the out-of-line dispatcher for other syscalls.

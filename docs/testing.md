@@ -379,6 +379,26 @@ the object model. The remaining check on writable DATA is to create a
 temporary directory, list it, copy and read back a file, execute a copied
 ELF from that directory and remove only the temporary entries.
 
+## Descriptor readiness
+
+- `cargo test -p kernel --lib --locked` covers deduplication, stale wake
+  snapshots, shared status flags and readiness during an exclusive transfer.
+- `cargo xtask test-aarch64 --case smp-boot`: `direct-waits` exercises
+  WaitSet without descriptors, including competing notifications before
+  commit, timeout cleanup and mixed single/multiple-source consumers.
+- `cargo xtask test-aarch64 --case userspace-contract` exercises the public
+  Picolibc interface on the production kernel, including invalid and ignored
+  entries. No extra production device is installed.
+- `cargo xtask test-aarch64 --case vfs-contract`: the
+  [poll scenario](../tests/qemu/user/poll_case.h) uses independently
+  controlled testfs streams on two mounts. A remote peer forces spurious
+  wakes only after both subscriptions are visible. It also publishes input
+  without notifying a blocked task to exercise the final scan on timeout.
+  Checks include multiple masks for one target, shared flags through
+  fork/dup, atomic append selection,
+  bad arrays, repeated timeouts, partial progress and terminal conditions.
+  The separate devfs step observes a block device without advancing it.
+
 ## Blocking VFS verification
 
 The four-CPU `vfs-contract` checks kernel stack headroom after the deferred

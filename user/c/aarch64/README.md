@@ -198,6 +198,31 @@ Raw F_GETFD=1 and F_SETFD=2 operate on FD_CLOEXEC=1 in one slot.
 Use [directory streams](../common/README.md#directory-streams) instead of
 parsing raw records in applications. See [ADR-0100](../../../memory/decisions/ADR-0100-directory-streams.md).
 
+## Descriptor readiness
+
+Raw `SYS_POLL=42`: x0 points to a readable and writable array, x1 is an
+unsigned LP64 count (0..32, the FD table capacity), x2 is a sign-extended
+32-bit timeout in milliseconds. Each 8-byte record contains signed fd
+(32 bits at 0), events (16 at 4) and revents (16 at 6), in native byte
+order. Negative fds are ignored and cleared. Invalid fds return POLLNVAL
+in that entry. Masks are IN=1, OUT=4, ERR=8, HUP=16, NVAL=32. Only IN/OUT
+are selectable. Other input bits are ignored; ERR/HUP/NVAL are unconditional.
+
+Zero timeout observes once; positive values use one rounded-up monotonic
+deadline; negative values have no deadline. With count zero x0 is ignored
+and only the timeout can wake the task. The result counts nonzero entries,
+including aliases separately. Raw failures are -EINVAL (count/timeout),
+-EFAULT (array), -EOVERFLOW (deadline) or -ENOMEM (source list). The
+[libc wrapper](../common/path.c) returns -1 with errno on failure.
+
+Raw OPENAT accepts O_NONBLOCK=04000. FCNTL F_GETFL=3 returns access mode
+(0, 1 or 2), O_APPEND=02000 and O_NONBLOCK. F_SETFL=4 replaces the two
+status bits, ignoring a valid access mode. Unknown bits and mode 3 fail
+with EINVAL; invalid descriptors fail with EBADF. Picolibc flag values
+are translated. FD_CLOEXEC is unaffected. Storage I/O stays synchronous.
+Legacy console and private UART endpoints still use their original blocking
+and timeout rules; they have no readiness provider and report POLLERR.
+
 ## File lifecycle
 
 [ADR-0102](../../../memory/decisions/ADR-0102-file-lifecycle.md) adds four

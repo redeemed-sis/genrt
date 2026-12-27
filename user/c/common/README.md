@@ -35,13 +35,27 @@ except for pointer results (NULL or `(void *)-1` for sbrk),
 `sleep` (unslept seconds). The void sync wrapper sets errno only on
 failure; see [file lifecycle](../aarch64/README.md#file-lifecycle) for
 rename, truncate and sync. An unsupported open flag fails with EINVAL.
-Only F_GETFD and F_SETFD are supported by fcntl. There is no permission
+F_GETFD and F_SETFD operate on one descriptor. F_GETFL and F_SETFL operate
+on its shared file status. There is no permission
 enforcement or signal delivery. A reaped fault retains terminal status
 0x7f; it is neither a stop nor a normal exit.
 
 Genrt-specific raw UART, mount, reboot, affinity and profiling APIs retain
 their direct negative error convention. Use `<genrt/errno.h>` only for
 these interfaces, the strict parsers and explicit raw calls.
+
+## Descriptor readiness
+
+Include [`<poll.h>`](../include/poll.h) for `poll(fds, nfds, timeout_ms)`.
+The result counts array entries with nonzero `revents`, not event bits.
+Zero means timeout, -1 sets errno. Check POLLERR, POLLHUP and POLLNVAL
+even if not requested. A negative timeout waits indefinitely, zero checks
+once and a positive timeout is in milliseconds.
+
+Open a stream with O_NONBLOCK or use `fcntl(fd, F_SETFL, flags | O_NONBLOCK)`
+after a successful `flags = fcntl(fd, F_GETFL)`. Another reader may consume
+the data between poll and read: handle EAGAIN and short transfers.
+See the [raw ABI and supported objects](../aarch64/README.md#descriptor-readiness).
 
 ## Directory streams
 

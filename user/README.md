@@ -280,6 +280,9 @@ does not set the userspace PC.
   opens have independent positions. Exec preserves cwd and unmarked ordinary
   descriptors. Use `O_CLOEXEC` or `fcntl(fd, F_SETFD, FD_CLOEXEC)` to opt out.
   Rebuild old programs with the [matching ABI](c/aarch64/README.md#directory-streams-and-relative-operations). The production VFS root remains readonly.
+- [Descriptor readiness](c/common/README.md#descriptor-readiness) uses
+  `<poll.h>`. F_GETFL and F_SETFL expose shared file status. O_NONBLOCK
+  does not make storage asynchronous or change legacy UART timeouts.
 - Writable FAT32 mounts on QEMU and Pi support ordinary file I/O and
   `fsync(fd)` through `<unistd.h>`. File requests are not capped at 1024 bytes;
   short results still require the usual retry loop. See [storage](../docs/storage.md).

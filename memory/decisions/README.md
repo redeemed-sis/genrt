@@ -126,5 +126,6 @@ growth.
 | [0105](ADR-0105-block-devices.md) | Shared block views and devfs mount sources | Accepted | Block ownership, VFS, device registration and init | [0070](ADR-0070-fstab-boot-mounts-and-shared-disks.md), [0072](ADR-0072-runtime-mounts-and-userspace-init.md), [0103](ADR-0103-devfs.md) (partial; see decision) | - |
 | [0106](ADR-0106-panic-recovery.md) | One-shot recovery on kernel failure | Accepted | Panic, exceptions and platform power control | [0004](ADR-0004-aarch64-boot-exception-separation-and-fatal-path.md) (terminal action) | - |
 | [0107](ADR-0107-dynamic-unmount.md) | Dynamic unmount and live mount reports | Accepted | VFS, FAT, procfs, syscall ABI and userspace | [0072](ADR-0072-runtime-mounts-and-userspace-init.md) (mount lifetime), [0102](ADR-0102-file-lifecycle.md) (unmount checkpoint) | - |
+| [0108](ADR-0108-descriptor-readiness.md) | Wait sets and descriptor readiness | Accepted | Synchronization, VFS, device sessions, syscall ABI and libc | - | - |
 
 Use [`TEMPLATE.md`](TEMPLATE.md) for new decisions.

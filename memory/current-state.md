@@ -338,6 +338,9 @@ accepted ADRs remain authoritative when details differ.
   `waitpid` joins once on its original syscall stack. Filesystem and UART
   operations sleep on that same stack. Scheduler tokens stay inside
   scheduling, synchronization, timer and profiling code.
+- [WaitSet](decisions/ADR-0108-descriptor-readiness.md) waits on several
+  distinct queues with a single scheduler wait and optional absolute deadline.
+  Single-queue waits share the algorithm without building a source list.
 
 ## Processes and userspace
 
@@ -412,7 +415,7 @@ accepted ADRs remain authoritative when details differ.
   initialization errors and kernel allocation failure.
 - The syscall ABI supports `openat`, `read`, `write`, `close`, `dup`, `dup2`,
   `fsync`, `lseek`, `genrt_uart_open`, `getdents64`, `mount`, `mkdirat`, `unlinkat`, `fcntl`,
-  `renameat`, `truncate`, `ftruncate`, `sync`, `umount`,
+  `renameat`, `truncate`, `ftruncate`, `sync`, `umount`, `poll`,
   `fstat`, `fstatat`, `faccessat`, `chdir`, `getcwd`, `brk`, `fork`, `execve`, `waitpid`, `sched_setforkaffinity`,
   `sched_getaffinity`, `clock_gettime`, `clock_getres`, `clock_nanosleep`,
   Linux-shaped `reboot`, and `exit` with negative errno returns. Restart and
@@ -561,8 +564,11 @@ accepted ADRs remain authoritative when details differ.
   including initial UART stdio. Open and dup select the lowest free slot;
   dup2 atomically replaces a validated destination. Fork shares descriptions,
   file/directory positions and ordinary endpoint state. Fork copies FD_CLOEXEC
-  per slot. Successful exec detaches marked slots; F_GETFD and F_SETFD are
-  the only fcntl commands.
+  per slot. Successful exec detaches marked slots. F_GETFD/F_SETFD operate
+  on slots; F_GETFL/F_SETFL expose access and change shared O_APPEND and
+  O_NONBLOCK. [Poll](../kernel/src/fs/README.md#readiness-and-file-status)
+  observes pinned targets without taking the I/O lease. Files and block
+  devices are synchronous; legacy UART endpoints report POLLERR.
   The exclusive raw UART descriptor stays private to the acquiring process
   and is closed on successful exec. Syscall 28 takes positive read, write
   and open timeouts in milliseconds ([ADR-0081](decisions/ADR-0081-raw-uart-timeouts.md)).
