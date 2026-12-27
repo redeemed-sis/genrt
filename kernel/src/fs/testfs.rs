@@ -1,6 +1,8 @@
 //! Feature-only fixture. Suspend after observable effects to test exactly-once calls.
 #[cfg(feature = "qemu-test-vfs")]
 mod devices;
+#[cfg(feature = "qemu-test-vfs")]
+mod proc;
 
 use super::backend::*;
 use super::inode::{Dentry, Inode};
@@ -539,6 +541,7 @@ impl FileOps for TestFile {
 #[cfg(feature = "qemu-test-vfs")]
 pub(crate) fn install(namespace: &mut Namespace) -> Result<(), Errno> {
     devices::install()?;
+    proc::install()?;
     namespace.mount(b"/.__genrt_test__/mount-a", Arc::new(TestFs::new("a")))?;
     namespace.mount(b"/.__genrt_test__/mount-b", Arc::new(TestFs::new("b")))
 }

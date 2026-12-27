@@ -145,6 +145,55 @@ static int paths(void) {
     return 0;
 }
 
+static int procfs(void) {
+    char text[1024], second[1024];
+    int fd = open("/proc/cpuinfo", O_RDONLY);
+    CHECK(fd >= 3);
+    int alias = dup(fd);
+    CHECK(alias >= 3 && read(fd, text, 3) == 3);
+    CHECK(FAILS(read(alias, BAD, sizeof(text)), EFAULT));
+    ssize_t used = read(alias, text + 3, sizeof(text) - 4);
+    CHECK(used > 0 && read(fd, second, 1) == 0);
+    text[used + 3] = 0;
+    CHECK(strstr(text, "processor: 0\n") == text && strstr(text, "processor: 1\n")
+        && strstr(text, "processor: 2\n") && strstr(text, "processor: 3\n")
+        && strstr(text, "hardware_id: ") && strstr(text, "counter_hz: "));
+    CHECK(lseek(fd, 0, SEEK_SET) == 0 && read(alias, second, sizeof(second)) == used + 3);
+    CHECK(!memcmp(text, second, used + 3) && close(alias) == 0 && close(fd) == 0);
+
+    fd = open("/proc/test-only/command", O_WRONLY);
+    CHECK(fd >= 3 && FAILS(write(fd, "go", 2), EINVAL));
+    CHECK(FAILS(write(fd, "go\ngo\n", 6), E2BIG) && FAILS(write(fd, BAD, 3), EFAULT));
+    CHECK(FAILS(ftruncate(fd, 0), EROFS));
+    pid_t child = fork();
+    if (!child) {
+        CHECK(FAILS(write(fd, "go\n", 3), EPERM));
+        exit(0);
+    }
+    CHECK(wait_ok(child) == 0 && write(fd, "go\n", 3) == 3 && close(fd) == 0);
+    fd = open("/proc/test-only/result", O_RDONLY);
+    CHECK(fd >= 3 && read(fd, text, 1) == 1 && read(fd, text + 1, 2) == 2);
+    CHECK(!memcmp(text, "\0\xff\1", 3) && read(fd, text, 1) == 0 && close(fd) == 0);
+
+    /* Compare the same live set after warming the weak-cache capacity. */
+    for (unsigned round = 0; round < 3; ++round) {
+        for (unsigned i = 0; i < 32; ++i) {
+            fd = open("/proc/cpuinfo", O_RDONLY);
+            CHECK(fd >= 3 && read(fd, second, sizeof second) > 0 && close(fd) == 0);
+        }
+        fd = open("/proc/meminfo", O_RDONLY);
+        CHECK(fd >= 3);
+        ssize_t n = read(fd, second, sizeof(second) - 1);
+        CHECK(n > 0 && close(fd) == 0);
+        second[n] = 0;
+        const char *usage = strstr(second, "KernelHeapUsed: ");
+        CHECK(usage != NULL);
+        if (round == 1) strcpy(text, usage);
+        if (round == 2) CHECK(!strcmp(text, usage));
+    }
+    return 0;
+}
+
 static int devfs(void) {
     const char *ch = "/dev/test-char", *blk = "/dev/test-block";
     struct stat root, c, b, st;
@@ -688,6 +737,7 @@ int main(int argc, char **argv) {
     if (argc != 2) return 2;
     if (!strcmp(argv[1], "mount-paths")) return paths();
     if (!strcmp(argv[1], "devfs")) return devfs();
+    if (!strcmp(argv[1], "procfs")) return procfs();
     if (!strcmp(argv[1], "generated-instances")) return generated();
     if (!strcmp(argv[1], "writable-io")) return writable();
     if (!strcmp(argv[1], "bounded-io")) return large_io();

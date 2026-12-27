@@ -81,6 +81,7 @@ const PRODUCTION_THREADS: [sched::StaticThread; 1] = [sched::StaticThread::new(
 /// The architecture must call this exactly once on the boot CPU with global
 /// BSS and platform state initialized and with `boot` resident forever.
 pub extern "C" fn kernel_main(boot: &'static BootInfo) -> ! {
+    time::mark_boot();
     crate::info!("kernel_main entered");
     crate::info!("bootinfo: arch=aarch64");
 

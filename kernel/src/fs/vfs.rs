@@ -10,8 +10,8 @@ use crate::{
 };
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 
-// One permanent /dev plus the existing sixteen additional mount slots.
-const MAX_MOUNTS: usize = 1 + 16;
+// Permanent /dev and /proc plus the existing sixteen runtime mount slots.
+const MAX_MOUNTS: usize = 2 + 16;
 
 // Retain the backend allocation identity solely to reject duplicate attachment.
 trait Instance: Send + Sync {}
@@ -33,6 +33,17 @@ pub(crate) struct Location {
 }
 
 impl Location {
+    // Only the publishing backend can commit a removal by exact identity.
+    pub(super) fn withdraw(
+        &self,
+        node: Node,
+        mut remove: impl FnMut() -> Result<(), Errno>,
+    ) -> Result<(), Errno> {
+        self.mount
+            .topology
+            .with(|_| self.dentry.inode.withdraw(node, &mut remove))
+    }
+
     pub(super) fn device(&self) -> u64 {
         self.mount.device
     }

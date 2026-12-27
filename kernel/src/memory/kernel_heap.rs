@@ -125,6 +125,18 @@ pub fn heap_is_initialized() -> bool {
     KERNEL_HEAP.is_initialized()
 }
 
+/// Observe the underlying allocator counters together in task context.
+/// # Returns
+/// Used and free bytes, or none before initialization. Copies two counters
+/// under the allocator spinlock; no formatting, allocation or blocking.
+pub(crate) fn usage() -> Option<(usize, usize)> {
+    if !KERNEL_HEAP.is_initialized() {
+        return None;
+    }
+    let heap = KERNEL_HEAP.heap.lock();
+    Some((heap.used(), heap.free()))
+}
+
 pub fn run_heap_smoke_tests() -> Result<(), HeapSmokeError> {
     run_vec_smoke_test()?;
     run_vecdeque_smoke_test()?;

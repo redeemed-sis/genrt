@@ -8,6 +8,7 @@ pub mod initramfs;
 mod inode;
 pub(crate) mod io;
 mod mounts;
+pub mod procfs;
 pub mod ramfs;
 pub(crate) mod read;
 #[cfg(any(test, feature = "qemu-test-vfs"))]
@@ -16,11 +17,11 @@ pub(crate) mod testfs;
 mod tests;
 pub mod vfs;
 
-/// Mount devfs on the initramfs root and retain stable disks in the init task.
+/// Mount devfs and procfs on the initramfs root and retain disks in the init task.
 /// Discovery runs with IRQs enabled outside shared locks. No partition I/O,
 /// disk filesystem construction or mount configuration parsing occurs here.
 /// # Returns
-/// Success with initramfs and devfs (plus feature-gated test fixtures).
+/// Success with initramfs, devfs and procfs (plus feature-gated test fixtures).
 /// # Errors
 /// Returns root/device-registry errors or `EBUSY` on duplicate publication.
 /// No disks and an empty device registry are both supported.
@@ -32,6 +33,7 @@ pub(crate) fn initialize_namespace() -> Result<(), crate::errno::Errno> {
     let mut namespace = vfs::Namespace::new(ramfs::root_backend().ok_or(errno::EINVAL)?)?;
     let registry = crate::device::initialize()?;
     namespace.mount(b"/dev", alloc::sync::Arc::new(devfs::DevFs(registry)))?;
+    procfs::initialize(&mut namespace)?;
     // SAFETY: called once in ordinary initialization task context, after the
     // allocator, runtime mappings, CPU registry and local IRQ setup are live.
     let count = usize::try_from(unsafe { arch_storage_init() }).map_err(|_| errno::EIO)?;

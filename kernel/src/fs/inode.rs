@@ -202,6 +202,11 @@ pub(super) struct Rename<'a> {
 /// recover the other typed participant from this same filesystem's cache.
 pub(super) trait InodeOps: Send + Sync {
     fn node(&self) -> Node;
+    fn withdraw(
+        &self,
+        node: Node,
+        remove: &mut dyn FnMut() -> Result<(), Errno>,
+    ) -> Result<(), Errno>;
     fn rename(&self, op: Rename<'_>) -> Result<(), Errno>;
     fn sync_volume(&self) -> Result<(), Errno>;
     fn unpin(&self);
@@ -233,6 +238,32 @@ impl<B: Backend> InodeOps for Inode<B> {
     }
     fn unpin(&self) {
         self.pins.fetch_sub(1, Ordering::Release);
+    }
+
+    // Kernel-owned names use the same publication lease as path lookup.
+    // A mounted directory is pinned by its covering mount, just like cwd.
+    fn withdraw(
+        &self,
+        node: Node,
+        remove: &mut dyn FnMut() -> Result<(), Errno>,
+    ) -> Result<(), Errno> {
+        self.fs.namespace.with(|cache| {
+            cache.sweep();
+            let live = cache.inode(node.id);
+            if let Some(inode) = &live {
+                if inode.node != node {
+                    return Err(errno::EIO);
+                }
+                if node.kind == Kind::Directory && inode.pins.load(Ordering::Acquire) != 0 {
+                    return Err(errno::EBUSY);
+                }
+            }
+            remove()?;
+            if let Some(inode) = live {
+                cache.detach(&inode);
+            }
+            Ok(())
+        })
     }
 
     fn child(

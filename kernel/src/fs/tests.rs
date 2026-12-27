@@ -1,6 +1,7 @@
 //! Focused pure host contracts for namespace, backend, OFD and failure ownership.
 
 mod devfs;
+mod procfs;
 
 use super::{
     backend::*,
@@ -229,7 +230,7 @@ fn concurrent_mounts_publish_once_and_preserve_bounded_capacity() {
     use std::sync::Barrier;
     let directories = (0..17)
         .map(|index| alloc::format!("/d{index}").into_bytes())
-        .chain([b"/dev".to_vec()])
+        .chain([b"/dev".to_vec(), b"/proc".to_vec()])
         .collect();
     let mut ns = Namespace::new(root(directories)).unwrap();
     ns.mount(
@@ -239,6 +240,7 @@ fn concurrent_mounts_publish_once_and_preserve_bounded_capacity() {
         )),
     )
     .unwrap();
+    super::procfs::mount(&mut ns).unwrap();
     let barrier = Barrier::new(2);
     let successes = std::thread::scope(|scope| {
         let attempt = || {
@@ -264,7 +266,7 @@ fn concurrent_mounts_publish_once_and_preserve_bounded_capacity() {
             });
         }
     });
-    assert_eq!(ns.mount_count(), 17);
+    assert_eq!(ns.mount_count(), 18);
     let target = resolve(&ns, ns.root(), b"/d16").unwrap();
     assert_eq!(ns.attach(target, root(Vec::new())), Err(errno::ENOMEM));
     assert!(matches!(

@@ -250,6 +250,11 @@ pub(super) trait Backend: Send + Sync + Sized + 'static {
 /// Typed per-open object, erased only after construction. Drop releases local
 /// resources without I/O. Each method borrows the OFD's exclusive staging.
 pub(super) trait FileOps: Send + 'static {
+    // Admission before staging growth. Reads may be short; reject rather
+    // than clip writes so a provider never receives a partial command.
+    fn transfer_len(&self, _write: bool, requested: usize) -> Result<usize, Errno> {
+        Ok(requested)
+    }
     fn read(&mut self, _offset: u64, _out: &mut [u8]) -> Result<Progress, Errno> {
         Err(errno::ENOTSUP)
     }

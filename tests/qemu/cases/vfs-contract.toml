@@ -23,6 +23,11 @@ subject = "devfs"
 [[steps]]
 action = "expect_case"
 producer = "vfs-supervisor"
+subject = "procfs"
+
+[[steps]]
+action = "expect_case"
+producer = "vfs-supervisor"
 subject = "generated-instances"
 
 [[steps]]

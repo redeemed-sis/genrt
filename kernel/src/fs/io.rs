@@ -261,6 +261,18 @@ impl<'a> IoTransaction<'a> {
         };
         if length != 0 {
             let state = tx.lease.insert(tx.target.slot().take());
+            let length = if let Some(file) = &state.file
+                && transfer != Transfer::Readdir
+            {
+                let write = transfer == Transfer::Write;
+                let admitted = file.transfer_len(write, length)?;
+                if admitted > length || (write && admitted != length) {
+                    return Err(errno::EIO);
+                }
+                admitted
+            } else {
+                length
+            };
             if length > state.buffer.capacity() {
                 state
                     .buffer

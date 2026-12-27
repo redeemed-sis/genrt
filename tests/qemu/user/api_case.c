@@ -2,6 +2,8 @@
 #include "affinity.h"
 #include "syscall.h"
 #include <sys/stat.h>
+#include <dirent.h>
+#include <stdio.h>
 #include <time.h>
 #include <unistd.h>
 #include "support_case.h"
@@ -63,8 +65,55 @@ static int metadata(void) {
     return 0;
 }
 
+static int procfs_files(void) {
+    static const char *names[] = {"uptime", "version", "meminfo", "cpuinfo"};
+    static const char *labels[] = {".", "genrt kernel ", "FramesFree: ", "processor: 0\n"};
+    struct stat root, mount, file, opened;
+    if (stat("/", &root) || stat("/proc", &mount) || !S_ISDIR(mount.st_mode)
+        || mount.st_dev == root.st_dev || (mount.st_mode & 0777) != 0555) return 16;
+    DIR *dir = opendir("/proc");
+    if (!dir) return 17;
+    for (unsigned i = 0; i < sizeof(names) / sizeof(*names); ++i) {
+        struct dirent *entry = readdir(dir);
+        if (!entry || entry->d_type != DT_REG || strcmp(entry->d_name, names[i])) return 18;
+        int fd = openat(dirfd(dir), names[i], O_RDONLY);
+        if (fd < 0 || fstat(fd, &opened) || fstatat(dirfd(dir), names[i], &file, 0)
+            || opened.st_ino != entry->d_ino || opened.st_ino != file.st_ino
+            || file.st_dev != mount.st_dev || !S_ISREG(file.st_mode)
+            || (file.st_mode & 0777) != 0444 || file.st_size || file.st_blocks) return 19;
+        char text[1024];
+        size_t used = 0;
+        ssize_t n;
+        while (used + 7 < sizeof(text) && (n = read(fd, text + used, 7)) > 0) used += (size_t)n;
+        if (!used || used + 7 >= sizeof(text) || n != 0 || read(fd, text, 1) != 0
+            || text[used - 1] != '\n' || close(fd)) return 20;
+        text[used] = 0;
+        if (!strstr(text, labels[i])) return 21;
+        if (i == 0 && (used < 12 || text[used-11] != '.'
+            || strspn(text + used-10, "0123456789") != 9)) return 22;
+        if (i == 2) {
+            unsigned long frame_size, total, available, heap_used, heap_free;
+            if (sscanf(text, "FrameSize: %lu B\nFramesTotal: %lu\nFramesFree: %lu\n"
+                       "KernelHeapUsed: %lu B\nKernelHeapFree: %lu B\n",
+                       &frame_size, &total, &available, &heap_used, &heap_free) != 5
+                || !frame_size || !available || available > total || !heap_used || !heap_free
+                || heap_used + heap_free != 16 * 1024 * 1024) return 23;
+        }
+    }
+    if (readdir(dir) || closedir(dir)) return 24;
+    if (open("/proc/version", O_WRONLY) != -1 || errno != EROFS
+        || open("/proc/new", O_CREAT | O_WRONLY, 0644) != -1 || errno != EROFS
+        || mkdir("/proc/new", 0755) != -1 || errno != EROFS
+        || unlink("/proc/uptime") != -1 || errno != EROFS
+        || truncate("/proc/cpuinfo", 0) != -1 || errno != EROFS
+        || rename("/proc/version", "/proc/moved") != -1 || errno != EROFS) return 25;
+    return 0;
+}
+
 static int file_io(void) {
     int result = metadata();
+    if (result) return result;
+    result = procfs_files();
     if (result) return result;
     static const char expected[] = "fixture-content-41\n";
     char data[sizeof(expected)];

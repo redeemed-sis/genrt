@@ -440,6 +440,15 @@ pub(crate) fn expected_count() -> usize {
     EXPECTED_COUNT.load(Ordering::Acquire)
 }
 
+/// Snapshot opaque hardware identities by logical index.
+/// # Returns
+/// Registered slots contain their architecture-provided key. Copies only
+/// fixed-capacity data under brief IRQ exclusion, without allocation or sleep.
+pub(crate) fn hardware_ids() -> [Option<u64>; KERNEL_CPU_CAPACITY] {
+    let records = REGISTRY.lock().records;
+    records.map(|record| record.map(|r| r.hardware.0))
+}
+
 /// Return the number of registered logical CPUs.
 ///
 /// # Returns

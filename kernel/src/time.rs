@@ -557,6 +557,28 @@ pub fn ms_to_counts(ms: u64) -> u64 {
     scale_to_counts(ms, 1_000)
 }
 
+static BOOT_COUNTER: crate::sync::OncePublication<u64> = crate::sync::OncePublication::new();
+
+/// Establish the kernel epoch on CPU0, independent of the firmware clock epoch.
+/// # Returns
+/// After one ordered publication; no allocation or sleep.
+/// # Panics
+/// If called more than once.
+pub(crate) fn mark_boot() {
+    BOOT_COUNTER
+        .publish(now_counter())
+        .expect("duplicate kernel epoch");
+}
+
+/// Observe elapsed time since kernel entry without changing CLOCK_MONOTONIC.
+/// # Returns
+/// A normalized duration, or none before publication or with an invalid
+/// counter frequency. No allocation, locks, or scheduler calls.
+pub(crate) fn since_boot() -> Option<MonotonicTime> {
+    let start = *BOOT_COUNTER.get()?;
+    counter_to_monotonic_time(now_counter().wrapping_sub(start)).ok()
+}
+
 #[inline(always)]
 pub fn uptime_ms() -> u64 {
     now_counter() / ms_to_counts(1)

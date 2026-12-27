@@ -102,12 +102,15 @@ fn parse_newc(image: &'static [u8]) -> Result<MountedRamfs, InitramfsError> {
         return Err(InitramfsError::MissingInit);
     }
 
-    // Prebuilt archives may predate the mandatory mountpoint. Synthesize
-    // only the directory; the ramfs index still rejects a conflicting file.
-    if !dirs.iter().any(|(path, _)| path == b"/dev") {
-        dirs.try_reserve(1)
-            .map_err(|_| InitramfsError::OutOfMemory)?;
-        dirs.push((canonical_archive_path("dev")?, Attributes::synthetic(0o755)));
+    // Prebuilt archives may predate the mandatory mountpoints. Synthesize
+    // only directories; the ramfs index still rejects conflicting files.
+    for name in ["dev", "proc"] {
+        let mount = canonical_archive_path(name)?;
+        if !dirs.iter().any(|(path, _)| path == &mount) {
+            dirs.try_reserve(1)
+                .map_err(|_| InitramfsError::OutOfMemory)?;
+            dirs.push((mount, Attributes::synthetic(0o755)));
+        }
     }
     MountedRamfs::new(files, dirs).map_err(mount_index_error)
 }
