@@ -43,7 +43,7 @@ static int transfer(int uart, int source, const char *name, unsigned size,
     for (uint8_t seq = 1; r == 0 && size; ++seq) {
         n = size > YM_SHORT ? YM_LONG : YM_SHORT;
         size_t used = size > n ? n : size;
-        r = ym_read(source, data, used);
+        r = ym_exact(source, data, NULL, used, 0);
         if (r < 0) return r;
         memset(data + used, YM_PAD, n - used);
         ym_frame(pkt, seq, n);
@@ -60,17 +60,21 @@ static int transfer(int uart, int source, const char *name, unsigned size,
 }
 
 int main(int argc, char **argv) {
-    if (argc != 2) { dprintf(2, "usage: send FILE\n"); return 1; }
-    int fd = open(argv[1], O_RDONLY);
+    const char *device, *path;
+    if (ym_paths(argc, argv, &device, &path)) {
+        dprintf(2, "usage: send [-d DEVICE] FILE\n");
+        return 1;
+    }
+    int fd = open(path, O_RDONLY);
     if (fd < 0) { dprintf(2, "send: open failed (%d)\n", -errno); return 1; }
     long size = lseek(fd, 0, SEEK_END);
     int r = size < 0 ? -errno : size > YM_LIMIT ? -EOVERFLOW : (int)lseek(fd, 0, SEEK_SET);
     if (!r) {
-        const char *name = argv[1];
+        const char *name = path;
         for (const char *p = name; *p; ++p) if (*p == '/') name = p+1;
         struct ym_packet *pkt = calloc(1, sizeof(*pkt));
         if (!pkt) { close(fd); dprintf(2, "send: out of memory\n"); return 1; }
-        int uart = genrt_uart_open(YM_READ_MS, YM_WRITE_MS, YM_OPEN_MS);
+        int uart = ym_open(device);
         if (uart < 0) r = uart;
         else {
             r = transfer(uart, fd, name, (unsigned)size, pkt);

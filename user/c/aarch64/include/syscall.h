@@ -26,13 +26,6 @@ struct genrt_dirent64 {
 
 long getdents64(int fd, void *dirp, size_t count);
 
-/* Positive milliseconds per raw read, TX queue admission, and open.
- * A timed-out write queued nothing and may be retried on this FD.
- * A busy UART returns -EBUSY immediately; open_ms bounds prior TX drain. */
-static inline int genrt_uart_open(int read_ms, int write_ms, int open_ms) {
-    return (int)genrt_syscall3(SYS_UART_OPEN, read_ms, write_ms, open_ms);
-}
-
 static inline int sched_setforkaffinity(int cpu) {
     return (int)genrt_syscall1(SYS_SCHED_SETFORKAFFINITY, cpu);
 }

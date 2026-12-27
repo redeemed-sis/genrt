@@ -292,7 +292,7 @@ fn mountpoints_follow_fat_case_and_short_name_aliases() {
             },
         )
         .unwrap();
-        let mut read = IoTransaction::file(&description, Transfer::Read, 32).unwrap();
+        let mut read = IoTransaction::new(&description, Transfer::Read, 32).unwrap();
         let Ok(Progress { count, .. }) = read.execute() else {
             panic!("mounted file read failed");
         };
@@ -910,7 +910,7 @@ fn racing_alias_opens_share_an_inode_until_last_close_but_not_positions() {
     assert_eq!(a.location().path().unwrap(), b"/Shared long filename.bin");
     let inode = a.location().weak_inode();
     {
-        let mut write = IoTransaction::file(&a, Transfer::Write, 3).unwrap();
+        let mut write = IoTransaction::new(&a, Transfer::Write, 3).unwrap();
         write.buffer_mut().copy_from_slice(b"abc");
         assert_eq!(write.execute().unwrap().next, 3);
         write.commit();
@@ -918,7 +918,7 @@ fn racing_alias_opens_share_an_inode_until_last_close_but_not_positions() {
     drop(a);
     assert_eq!(b.location().stat().unwrap().size, 3);
     {
-        let mut read = IoTransaction::file(&b, Transfer::Read, 3).unwrap();
+        let mut read = IoTransaction::new(&b, Transfer::Read, 3).unwrap();
         assert_eq!(read.execute().unwrap().count, 3);
         assert_eq!(read.buffer(), b"abc");
         read.commit();
@@ -975,7 +975,7 @@ fn unlink_pins_the_current_chain_not_the_reused_name_or_slot() {
 fn inherited_description_and_active_transfer_outlive_the_last_name() {
     use crate::fs::{
         fd::{FdTable, open},
-        io::{Descriptor, IoTransaction, Transfer},
+        io::{IoTransaction, Transfer},
     };
     let fs = Arc::new(fixture().0);
     let ns = Namespace::new(fs.clone()).unwrap();
@@ -990,9 +990,7 @@ fn inherited_description_and_active_transfer_outlive_the_last_name() {
         },
     )
     .unwrap();
-    let fd = table
-        .install(&mut Some(Arc::new(Descriptor::Vfs(file))))
-        .unwrap();
+    let fd = table.install(&mut Some(file)).unwrap();
     let other = table.dup(fd).unwrap();
     let child = table.for_fork();
     drop(table);
@@ -1004,9 +1002,7 @@ fn inherited_description_and_active_transfer_outlive_the_last_name() {
     assert_eq!(tx.execute().unwrap().count, 4);
     tx.commit();
     drop(tx);
-    let Descriptor::Vfs(file) = &*active else {
-        unreachable!()
-    };
+    let file = &*active;
     assert_eq!(file.seek(0, 1), Ok(4));
     file.truncate(1).unwrap();
     assert_eq!(file.seek(0, 1), Ok(4));

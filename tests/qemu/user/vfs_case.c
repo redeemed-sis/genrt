@@ -67,16 +67,17 @@ static int wait_ok(pid_t child) {
 }
 
 static int contents(const char *path, const char *expected) {
-    char data[128];
+    char data[3];
     int fd = open(path, O_RDONLY);
     CHECK(fd >= 3);
     size_t length = strlen(expected), done = 0;
     while (done < length) {
-        long n = read(fd, data + done, 3);
+        long n = read(fd, data, sizeof(data));
         CHECK(n > 0 && (size_t)n <= length - done);
+        CHECK(memcmp(data, expected + done, (size_t)n) == 0);
         done += (size_t)n;
     }
-    CHECK(memcmp(data, expected, length) == 0 && read(fd, data, 1) == 0);
+    CHECK(read(fd, data, 1) == 0);
     CHECK(close(fd) == 0);
     return 0;
 }
@@ -210,12 +211,18 @@ static int devfs(void) {
     CHECK(access(ch, R_OK | W_OK) == 0 && FAILS(access(blk, W_OK), EACCES));
     int dir = open("/dev", O_DIRECTORY);
     char bytes[64];
-    CHECK(dir >= 3 && entry(dir, "test-char", 1, GENRT_DT_CHR) == 0);
-    CHECK(entry(dir, "test-block", 2, GENRT_DT_BLK) == 0);
+    CHECK(dir >= 3 && entry(dir, "console", 1, GENRT_DT_CHR) == 0);
+    CHECK(entry(dir, "uart0", 2, GENRT_DT_CHR) == 0);
+    CHECK(entry(dir, "test-char", 3, GENRT_DT_CHR) == 0);
+    CHECK(entry(dir, "test-block", 4, GENRT_DT_BLK) == 0);
     CHECK(getdents64(dir, bytes, sizeof bytes) == 0 && close(dir) == 0);
     DIR *stream = opendir("/dev");
     CHECK(stream);
     struct dirent *e = readdir(stream);
+    CHECK(e && !strcmp(e->d_name, "console") && e->d_type == DT_CHR);
+    e = readdir(stream);
+    CHECK(e && !strcmp(e->d_name, "uart0") && e->d_type == DT_CHR);
+    e = readdir(stream);
     CHECK(e && e->d_ino == c.st_ino && e->d_type == DT_CHR);
     e = readdir(stream);
     CHECK(e && e->d_ino == b.st_ino && e->d_type == DT_BLK);
@@ -279,7 +286,9 @@ static int devfs(void) {
         return 1;
     }
     CHECK(wait_ok(child) == 0);
-    return contents(A "/devices", "crw-rw-rw- 1 0 0 240,7 - test-char\n"
+    return contents(A "/devices", "crw-rw-rw- 1 0 0 5,1 - console\n"
+                                "crw-rw-rw- 1 0 0 4,0 - uart0\n"
+                                "crw-rw-rw- 1 0 0 240,7 - test-char\n"
                                 "br--r--r-- 1 0 0 241,9 - test-block\n");
 }
 

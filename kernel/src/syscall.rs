@@ -44,9 +44,7 @@ pub const SYS_DUP2: usize = 22;
 pub const SYS_MOUNT: usize = 23;
 /// Seek a regular file or rewind a directory to its first entry.
 pub const SYS_LSEEK: usize = 27;
-/// Acquire exclusive binary UART ownership and return a read/write FD.
-/// Arguments: read, write and acquisition timeouts in positive milliseconds.
-pub const SYS_UART_RAW_OPEN: usize = 28;
+// 28 retired: raw UART access uses devfs.
 /// Query or set the current image's absolute program break.
 pub const SYS_BRK: usize = 29;
 /// Read metadata from a pinned descriptor without advancing its position.
@@ -184,7 +182,7 @@ fn dispatch_other(
         }
         SYS_RENAMEAT | SYS_TRUNCATE | SYS_FTRUNCATE | SYS_SYNC | SYS_FSYNC | SYS_MOUNT
         | SYS_UMOUNT | SYS_OPENAT | SYS_MKDIRAT | SYS_UNLINKAT | SYS_FCNTL | SYS_LSEEK
-        | SYS_UART_RAW_OPEN | SYS_FSTAT | SYS_FSTATAT | SYS_FACCESSAT | SYS_POLL => {
+        | SYS_FSTAT | SYS_FSTATAT | SYS_FACCESSAT | SYS_POLL => {
             fs::call::dispatch(context, request);
             Ok(())
         }

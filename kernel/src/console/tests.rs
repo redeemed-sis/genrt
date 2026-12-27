@@ -1,6 +1,5 @@
 use super::transport::{RX_CAPACITY, Rx};
 use super::*;
-use crate::fs::io::Descriptor;
 use crate::{
     console::try_write_fmt,
     fs::{
@@ -9,20 +8,27 @@ use crate::{
     },
     test_arch_stubs::COUNTER_NOW,
 };
+use crate::{
+    errno,
+    fs::{
+        fd::OpenDescription,
+        poll::{ERR, HUP, IN, OUT},
+    },
+};
 use std::{cell::RefCell, vec::Vec};
 
 struct Tx {
     room: usize,
     idle: i32,
-    idle_delay: u64,
     bytes: Vec<u8>,
     corrupt_on_admission: bool,
 }
 
 std::thread_local! {
+    static ALARM: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     static FIFO: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     static TX: RefCell<Tx> = const { RefCell::new(Tx {
-        room: 0, idle: 1, idle_delay:0, bytes: Vec::new(), corrupt_on_admission: false,
+        room: 0, idle: 1,  bytes: Vec::new(), corrupt_on_admission: false,
     }) };
 }
 
@@ -40,15 +46,22 @@ pub(super) fn receive(bytes: &mut [u8; 64], error: &mut bool) -> usize {
     })
 }
 
-fn open_raw() -> Result<Arc<Descriptor>, Errno> {
-    super::open_raw(17, 29, 41)
+pub(super) fn arm(_: crate::time::Alarm, deadline: u64) {
+    ALARM.set(Some(deadline));
 }
+
+fn fire() {
+    COUNTER_NOW.set(ALARM.take().unwrap());
+    on_alarm();
+}
+
+use crate::fs::tests::{events, open_raw};
 
 fn finish_recovery() {
     assert!(matches!(open_raw(), Err(errno::EBUSY)));
-    let until = CONSOLE.lock().recover_until;
+    let until = CONSOLE.line.lock().recover_until;
     assert_eq!(until, COUNTER_NOW.get() + 12_000_000);
-    COUNTER_NOW.set(until);
+    fire();
 }
 
 pub(super) fn try_tx(byte: u8) -> i32 {
@@ -64,26 +77,23 @@ pub(super) fn try_tx(byte: u8) -> i32 {
         (1, core::mem::take(&mut tx.corrupt_on_admission))
     });
     if corrupt {
-        CONSOLE.lock().receive(b"broken", true);
+        CONSOLE.line.lock().receive(b"broken", true);
     }
     result
 }
 
 pub(super) fn tx_idle() -> i32 {
-    TX.with_borrow(|tx| {
-        COUNTER_NOW.set(COUNTER_NOW.get() + tx.idle_delay);
-        tx.idle
-    })
+    TX.with_borrow(|tx| tx.idle)
 }
 
-fn read(fd: &Descriptor, out: &mut [u8]) -> Result<usize, Errno> {
+fn read(fd: &OpenDescription, out: &mut [u8]) -> Result<usize, Errno> {
     let mut tx = IoTransaction::new(fd, Transfer::Read, out.len())?;
     let count = tx.execute()?.count;
     out[..count].copy_from_slice(&tx.buffer()[..count]);
     Ok(count)
 }
 
-fn write(fd: &Descriptor, bytes: &[u8]) -> Result<usize, Errno> {
+fn write(fd: &OpenDescription, bytes: &[u8]) -> Result<usize, Errno> {
     let mut tx = IoTransaction::new(fd, Transfer::Write, bytes.len())?;
     tx.buffer_mut().copy_from_slice(bytes);
     let count = tx.execute()?.count;
@@ -91,38 +101,24 @@ fn write(fd: &Descriptor, bytes: &[u8]) -> Result<usize, Errno> {
 }
 
 #[test]
-fn raw_rx_deadline_is_decided_at_arrival_and_late_bytes_are_retained() {
-    for arrival in [99, 100, 101] {
-        let mut rx = Rx::new();
-        rx.arm_read(100);
-        assert_eq!(rx.binary(b"a", false, arrival), arrival < 100);
-        assert_eq!(rx.read_notified(), arrival < 100);
-        rx.disarm_read();
-        let mut out = [0];
-        assert_eq!(rx.read(&mut out), 1);
-        assert_eq!(&out, b"a");
-    }
-}
-
-#[test]
 fn raw_rx_preserves_a_packet_across_wrap_and_latches_both_kinds_of_overrun() {
     let mut rx = Rx::new();
     let mut scratch = [0; RX_CAPACITY];
-    rx.binary(&[0; RX_CAPACITY - 5], false, 0);
+    rx.binary(&[0; RX_CAPACITY - 5], false);
     assert_eq!(rx.read(&mut scratch), RX_CAPACITY - 5);
     let packet: [u8; 1029] = core::array::from_fn(|i| i as u8);
     for batch in packet.chunks(64) {
-        rx.binary(batch, false, 1);
+        rx.binary(batch, false);
     }
     assert_eq!(rx.read(&mut scratch), 1029);
     assert_eq!(&scratch[..1029], &packet);
-    rx.binary(&scratch, false, 2);
-    rx.binary(b"x", false, 3);
+    rx.binary(&scratch, false);
+    rx.binary(b"x", false);
     assert_eq!(rx.check(true), Err(errno::EIO));
     rx.clear();
-    rx.binary(b"buffered", false, 4);
-    rx.binary(b"bad", true, 5);
-    rx.binary(b"later", false, 6);
+    rx.binary(b"buffered", false);
+    rx.binary(b"bad", true);
+    rx.binary(b"later", false);
     assert_eq!(rx.check(true), Err(errno::EIO));
 
     assert!(!rx.ready());
@@ -143,19 +139,36 @@ fn text_rx_is_bounded_and_preserves_input_order() {
 #[test]
 fn raw_descriptor_exclusivity_retry_tx_drain_and_lifecycle() {
     COUNTER_NOW.set(0);
-    CONSOLE.lock().runtime = true;
-    let parent = stdio().unwrap();
+    CONSOLE.line.lock().runtime = true;
+    let parent = FdTable::stdio(&crate::fs::tests::console_namespace()).unwrap();
+    let stdout = parent.get(1).unwrap();
+    assert_eq!(events(&stdout), OUT);
     assert!(try_write_bytes(b"x"));
-    assert!(matches!(open_raw(), Err(errno::ETIMEDOUT)));
-    assert_eq!(COUNTER_NOW.get(), 41_000);
-    assert!(matches!(CONSOLE.lock().phase, Phase::Text));
-    TX.with_borrow_mut(|tx| tx.room = 1);
-    on_uart_irq();
-    TX.with_borrow_mut(|tx| assert_eq!(tx.bytes.pop(), Some(b'x')));
-    TX.with_borrow_mut(|tx| tx.idle_delay = 41_000);
-    assert!(matches!(open_raw(), Err(errno::ETIMEDOUT)));
-    TX.with_borrow_mut(|tx| tx.idle_delay = 0);
+    let pending = open_raw().unwrap();
+    assert_eq!(events(&pending), 0);
+    assert_eq!(events(&stdout), 0);
+    assert_eq!(read(&pending, &mut [0]), Err(errno::EAGAIN));
+    assert_eq!(write(&pending, b"x"), Err(errno::EAGAIN));
+    drop(pending);
+    assert_eq!(events(&stdout), OUT);
     let fd = open_raw().unwrap();
+    TX.with_borrow_mut(|tx| {
+        tx.room = 1;
+        tx.idle = 1;
+    });
+    push_rx(&[0; 65]);
+    on_uart_irq();
+    FIFO.with_borrow(|f| assert_eq!(f.len(), 1)); // One RX batch, even at TX completion.
+    TX.with_borrow_mut(|tx| {
+        assert_eq!(tx.bytes.pop(), Some(b'x'));
+        tx.idle = 0;
+    });
+    fire();
+    assert_eq!(events(&fd), 0);
+    TX.with_borrow_mut(|tx| tx.idle = 1);
+    push_rx(b"stale");
+    fire(); // Physical idle without another UART interrupt.
+    assert_eq!(events(&fd), OUT);
     let mut fds = FdTable::new();
     fds.install(&mut Some(fd.clone())).unwrap();
     assert_eq!(fds.dup(0), Ok(1));
@@ -165,12 +178,15 @@ fn raw_descriptor_exclusivity_retry_tx_drain_and_lifecycle() {
     assert!(!try_write_fmt(format_args!("suppressed")));
     assert_eq!(read(&parent.get(0).unwrap(), &mut [0]), Err(errno::EBUSY));
     let mut data = [0; 4];
-    assert_eq!(read(&fd, &mut data), Err(errno::ETIMEDOUT));
-    assert_eq!(COUNTER_NOW.get(), 99_000);
+    assert_eq!(read(&fd, &mut data), Err(errno::EAGAIN));
     let bytes = b"\0\r\n\xff";
     push_rx(bytes);
     on_uart_irq();
-    assert_eq!(read(&fd, &mut data), Ok(4));
+    assert_eq!(events(&fd), IN | OUT);
+    let (result, allocs) = crate::test_arch_stubs::allocations(|| read(&fd, &mut data));
+    assert_eq!(result, Ok(4));
+    assert_eq!(allocs, (0, 0, 0));
+    assert_eq!(events(&fd), OUT);
     assert_eq!(&data, bytes);
     TX.with_borrow_mut(|tx| tx.room = 2);
     assert_eq!(write(&fd, bytes), Ok(4));
@@ -182,7 +198,7 @@ fn raw_descriptor_exclusivity_retry_tx_drain_and_lifecycle() {
     assert!(fds.is_empty());
     assert!(matches!(open_raw(), Err(errno::EBUSY)));
     drop(fd);
-    assert!(matches!(CONSOLE.lock().phase, Phase::Text));
+    assert!(matches!(CONSOLE.line.lock().phase, Phase::Text));
 
     let old = open_raw().unwrap();
     assert_eq!(write(&old, b"queued"), Ok(6));
@@ -191,15 +207,26 @@ fn raw_descriptor_exclusivity_retry_tx_drain_and_lifecycle() {
     on_uart_irq();
     assert_eq!(write(&old, b"x"), Err(errno::EIO));
     TX.with_borrow(|tx| assert_eq!(tx.bytes, bytes));
-    finish_recovery();
-    let current = open_raw().unwrap();
+    assert_eq!(events(&old), HUP);
     drop(old);
+    // RX can observe the deadline first. Keep the alarm responsible for
+    // publishing the writer wakeup even when a text byte has arrived.
+    assert_eq!(events(&stdout), 0);
+    COUNTER_NOW.set(ALARM.get().unwrap());
+    push_rx(b"x");
+    on_uart_irq();
+    assert_ne!(CONSOLE.line.lock().recover_until, 0);
+    fire();
+    assert_eq!(events(&stdout), OUT);
+    assert_eq!(read(&parent.get(0).unwrap(), &mut data), Ok(1));
+    let current = open_raw().unwrap();
     assert!(matches!(open_raw(), Err(errno::EBUSY)));
     TX.with_borrow_mut(|tx| {
         tx.room = 1;
         tx.corrupt_on_admission = true;
     });
     assert_eq!(write(&current, b"x"), Ok(1));
+    assert_ne!(events(&current) & ERR, 0);
     assert_eq!(read(&current, &mut data), Err(errno::EIO));
     TX.with_borrow_mut(|tx| tx.room = 4);
     assert_eq!(write(&current, &[0x18; 4]), Ok(4));
@@ -211,9 +238,9 @@ fn raw_descriptor_exclusivity_retry_tx_drain_and_lifecycle() {
     TX.with_borrow_mut(|tx| tx.idle = -1);
     assert_eq!(write(&current, b"x"), Ok(1));
     assert_eq!(read(&current, &mut data), Err(errno::EIO));
-    finish_recovery();
     drop(current);
-    check_write_expiry();
+    finish_recovery();
+    check_partial_write();
     TX.with_borrow_mut(|tx| {
         tx.bytes.clear();
         tx.room = 1;
@@ -239,16 +266,16 @@ fn raw_descriptor_exclusivity_retry_tx_drain_and_lifecycle() {
     // At 64 wire bytes per IRQ a full ring of plain text drains exactly here.
     TX.with_borrow_mut(|tx| tx.room = TX_CAPACITY);
     for _ in 0..TX_CAPACITY / 64 {
-        transport::refill();
+        transport::refill(&CONSOLE);
     }
-    assert!(CONSOLE.lock().tx.idle());
+    assert!(CONSOLE.line.lock().tx.idle());
     TX.with_borrow(|tx| {
         assert_eq!(&tx.bytes[3..3 + bytes.len()], bytes);
         assert_eq!(&tx.bytes[3 + bytes.len()..], b"yz");
     });
 }
 
-fn check_write_expiry() {
+fn check_partial_write() {
     TX.with_borrow_mut(|tx| {
         tx.idle = 1;
         tx.room = 0;
@@ -259,19 +286,20 @@ fn check_write_expiry() {
     for _ in 0..TX_CAPACITY / block.len() {
         assert_eq!(write(&fd, &block), Ok(block.len()));
     }
-    let until = COUNTER_NOW.get() + 29_000;
-    assert_eq!(write(&fd, b"\n\x06"), Err(errno::ETIMEDOUT));
-    assert_eq!(COUNTER_NOW.get(), until);
+    assert_eq!(events(&fd), 0);
+    assert_eq!(write(&fd, b"\n\x06"), Err(errno::EAGAIN));
     TX.with_borrow_mut(|tx| tx.room = 1);
-    assert!(!transport::refill());
+    assert!(transport::refill(&CONSOLE));
+    assert_eq!(events(&fd), OUT);
+    assert_eq!(write(&fd, b"\n\x06"), Ok(1));
     TX.with_borrow_mut(|tx| tx.room = 3);
-    assert!(transport::refill());
-    assert_eq!(write(&fd, b"\n\x06"), Ok(2));
+    on_uart_irq();
+    assert_eq!(write(&fd, b"\x06"), Ok(1));
     drop(fd);
     assert!(try_write_bytes(b"\n>"));
     TX.with_borrow_mut(|tx| tx.room = TX_CAPACITY + 5);
     for _ in 0..=TX_CAPACITY / 64 {
-        transport::refill();
+        transport::refill(&CONSOLE);
     }
     TX.with_borrow(|tx| {
         assert!(tx.bytes[..TX_CAPACITY].iter().all(|&b| b == 0xff));

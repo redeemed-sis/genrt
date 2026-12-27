@@ -2,21 +2,20 @@
 use super::{
     backend::{Kind, OpenFlags},
     fd::open,
-    io::{Descriptor, IoTransaction, O_APPEND, O_NONBLOCK, Transfer},
+    io::{IoTransaction, O_APPEND, O_NONBLOCK, Transfer},
     mounts::mount,
     read::read_file,
     vfs::{Location, MutationKind, namespace},
 };
 use crate::{
     arch::{ActiveContext, SyscallRequest},
-    console,
     errno::{self, Errno},
     memory::user,
     process,
     sync::preempt::PreemptGuard,
     syscall::*,
 };
-use alloc::{sync::Arc, vec::Vec};
+use alloc::vec::Vec;
 
 const O_CLOEXEC: usize = 0o2000000;
 const AT_FDCWD: isize = -100;
@@ -66,31 +65,24 @@ fn path_base(dirfd: isize, path: &[u8]) -> Result<Location, Errno> {
         return process::current_cwd_dir();
     }
     let entry = process::current_fd(dirfd as usize)?;
-    match &*entry {
-        Descriptor::Vfs(file) if file.location().node().kind == Kind::Directory => {
-            Ok(file.location().clone())
-        }
-        _ => Err(errno::ENOTDIR),
+    if entry.location().node().kind != Kind::Directory {
+        return Err(errno::ENOTDIR);
     }
+    Ok(entry.location().clone())
 }
 
 /// Execute on the preemptible syscall stack, keeping the original EL0 frame.
 fn execute(context: &mut ActiveContext<'_>, request: SyscallRequest) -> Result<usize, Errno> {
     match request.number() {
         SYS_FSTAT | SYS_FSTATAT | SYS_FACCESSAT => metadata::query(request),
-        SYS_UART_RAW_OPEN => {
-            process::current_next_fd()?;
-            let endpoint = console::open_raw(request.arg(0), request.arg(1), request.arg(2))?;
-            process::install_current_fd(&mut Some(endpoint), false)
-        }
         SYS_POLL => super::poll::poll(request.arg(0), request.arg(1), request.arg(2)),
         SYS_FCNTL => {
             let fd = request.arg(0);
             match request.arg(1) {
                 F_GETFD => Ok(usize::from(process::current_fd_cloexec(fd, None)?)),
-                F_GETFL => Ok(process::current_fd(fd)?.status().get()),
+                F_GETFL => Ok(process::current_fd(fd)?.flags.get()),
                 F_SETFL => {
-                    process::current_fd(fd)?.status().set(request.arg(2))?;
+                    process::current_fd(fd)?.flags.set(request.arg(2))?;
                     Ok(0)
                 }
                 F_SETFD if request.arg(2) & !FD_CLOEXEC == 0 => {
@@ -109,10 +101,7 @@ fn execute(context: &mut ActiveContext<'_>, request: SyscallRequest) -> Result<u
             let path = copy_path(request.arg(1))?;
             let base = path_base(request.arg(0) as isize, &path)?;
             let description = open(namespace()?, base, &path, flags)?;
-            process::install_current_fd(
-                &mut Some(Arc::new(Descriptor::Vfs(description))),
-                raw & O_CLOEXEC != 0,
-            )
+            process::install_current_fd(&mut Some(description), raw & O_CLOEXEC != 0)
         }
         SYS_RENAMEAT => {
             let old = copy_path(request.arg(1))?;
@@ -128,10 +117,7 @@ fn execute(context: &mut ActiveContext<'_>, request: SyscallRequest) -> Result<u
         SYS_TRUNCATE | SYS_FTRUNCATE => {
             let length = u64::try_from(request.arg(1) as i64).map_err(|_| errno::EINVAL)?;
             if request.number() == SYS_FTRUNCATE {
-                match &*process::current_fd(request.arg(0))? {
-                    Descriptor::Vfs(file) => file.truncate(length)?,
-                    Descriptor::Endpoint(_) => return Err(errno::EINVAL),
-                }
+                process::current_fd(request.arg(0))?.truncate(length)?;
             } else {
                 let path = copy_path(request.arg(0))?;
                 let location = namespace()?.resolve(
@@ -232,16 +218,10 @@ fn execute(context: &mut ActiveContext<'_>, request: SyscallRequest) -> Result<u
             if whence > 2 {
                 return Err(errno::EINVAL);
             }
-            match &*description {
-                Descriptor::Vfs(file) => file.seek(request.arg(1) as i64, whence as u8),
-                Descriptor::Endpoint(_) => Err(errno::ESPIPE),
-            }
+            description.seek(request.arg(1) as i64, whence as u8)
         }
         SYS_FSYNC => {
-            match &*process::current_fd(request.arg(0))? {
-                Descriptor::Vfs(file) => file.sync()?,
-                Descriptor::Endpoint(_) => return Err(errno::EINVAL),
-            }
+            process::current_fd(request.arg(0))?.sync()?;
             Ok(0)
         }
         SYS_READ | SYS_WRITE | SYS_GETDENTS64 => {

@@ -20,11 +20,10 @@ use super::{
 };
 
 pub(crate) fn spawn_first_user_process() -> Result<ProcessId, ProcessError> {
-    let cwd_dir = vfs::namespace()
-        .map_err(|_| ProcessError::InvalidProcess)?
-        .root();
+    let namespace = vfs::namespace().map_err(|_| ProcessError::InvalidProcess)?;
+    let cwd_dir = namespace.root();
     let owner_cpu = crate::cpu::current_id().map_err(|_| ProcessError::InvalidProcess)?;
-    let fds = crate::console::stdio().map_err(|_| ProcessError::OutOfFrames)?;
+    let fds = crate::fs::fd::FdTable::stdio(namespace).map_err(|_| ProcessError::OutOfFrames)?;
     let pid = allocate_process_slot(None, fds, cwd_dir, owner_cpu)?;
     let mut staged_address_space = Some(vm::create_user_address_space().map_err(|err| {
         free_process_slot(pid);

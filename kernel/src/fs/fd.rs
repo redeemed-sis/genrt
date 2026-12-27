@@ -1,7 +1,7 @@
 //! Descriptor tables and shared open descriptions.
 use super::{
     backend::{Kind, OpenFlags},
-    io::{Descriptor, OpenState, Status},
+    io::{OpenState, Status},
     poll::Readiness,
     vfs::{Location, Namespace},
 };
@@ -20,6 +20,7 @@ pub(crate) struct OpenDescription {
     // Release private state while the namespace binding is still pinned.
     pub(super) state: Slot<Box<OpenState>>,
     pub(super) readiness: Option<Arc<dyn Readiness>>,
+    private: Option<Arc<dyn crate::device::ImagePrivate>>,
     location: Location,
     pub(super) flags: Status,
 }
@@ -36,20 +37,42 @@ impl OpenDescription {
 /// Fixed-size descriptor table. Cloning only increments shared references.
 #[derive(Clone)]
 pub(crate) struct FdTable {
-    entries: [Option<Arc<Descriptor>>; MAX_FDS],
+    entries: [Option<Arc<OpenDescription>>; MAX_FDS],
     // Vacant slots always have their bit cleared, including after fork.
     cloexec: u32,
 }
 
 impl FdTable {
-    /// Snapshot slots for a child without sharing image-private endpoints.
+    /// Open standard streams through devfs before publishing the initial process.
+    /// # Arguments
+    /// * `ns` - Boot namespace with the console already registered.
+    /// # Returns
+    /// Three independent descriptions at 0, 1 and 2. Task context; may sleep
+    /// and allocate. No process or descriptor-table lock is held.
+    /// # Errors
+    /// Propagates path, device open, staging or installation errors.
+    pub(crate) fn stdio(ns: &Namespace) -> Result<Self, Errno> {
+        let mut table = Self::new();
+        for fd in 0..3 {
+            let flags = OpenFlags {
+                read: fd == 0,
+                write: fd != 0,
+                ..OpenFlags::default()
+            };
+            let console = open(ns, ns.root(), b"/dev/console", flags)?;
+            table.install(&mut Some(console))?;
+        }
+        Ok(table)
+    }
+
+    /// Snapshot slots for a child without sharing image-private sessions.
     /// # Returns
     /// Same slot numbers for inherited references, holes for private aliases.
     /// Bounded reference cloning, with no callbacks or allocation.
     pub(crate) fn for_fork(&self) -> Self {
         let mut child = Self::new();
         for (i, entry) in self.entries.iter().enumerate() {
-            if let Some(fd) = entry.as_ref().filter(|fd| !fd.is_image_private()) {
+            if let Some(fd) = entry.as_ref().filter(|fd| fd.private.is_none()) {
                 child.entries[i] = Some(fd.clone());
                 child.cloexec |= self.cloexec & (1 << i);
             }
@@ -57,12 +80,14 @@ impl FdTable {
         child
     }
 
-    /// Signal loss of the owner to private endpoints in a detached table.
+    /// Signal loss of the owner to private sessions in a detached table.
     /// # Returns
     /// Nothing. Bounded and allocation-free; invoke only outside process locks.
     pub(crate) fn abandon_private(&self) {
         for descriptor in self.entries.iter().flatten() {
-            descriptor.abandon_private();
+            if let Some(owner) = &descriptor.private {
+                owner.abandon();
+            }
         }
     }
 
@@ -76,7 +101,7 @@ impl FdTable {
                 if self.cloexec & (1 << i) != 0
                     || self.entries[i]
                         .as_ref()
-                        .is_some_and(|fd| fd.is_image_private())
+                        .is_some_and(|fd| fd.private.is_some())
                 {
                     self.entries[i].take()
                 } else {
@@ -117,12 +142,12 @@ impl FdTable {
     /// # Arguments
     /// * `description` - Taken only on success, left owned by caller on failure.
     /// # Returns
-    /// Lowest free descriptor; no allocation or endpoint/backend calls.
+    /// Lowest free descriptor; no allocation or backend calls.
     /// # Errors
     /// `EMFILE` if full, `EBADF` if no input description.
     pub(crate) fn install(
         &mut self,
-        description: &mut Option<Arc<Descriptor>>,
+        description: &mut Option<Arc<OpenDescription>>,
     ) -> Result<usize, Errno> {
         self.install_with_flags(description, false)
     }
@@ -137,7 +162,7 @@ impl FdTable {
     /// `EMFILE` for a full table, `EBADF` for missing input.
     pub(crate) fn install_with_flags(
         &mut self,
-        description: &mut Option<Arc<Descriptor>>,
+        description: &mut Option<Arc<OpenDescription>>,
         cloexec: bool,
     ) -> Result<usize, Errno> {
         let fd = self.next_free()?;
@@ -176,10 +201,10 @@ impl FdTable {
     /// # Arguments
     /// * `fd` - Descriptor, including stdio.
     /// # Returns
-    /// Shared VFS/endpoint target without allocation or callbacks.
+    /// Shared VFS target without allocation or callbacks.
     /// # Errors
     /// `EBADF` for closed or out-of-range descriptors.
-    pub(crate) fn get(&self, fd: usize) -> Result<Arc<Descriptor>, Errno> {
+    pub(crate) fn get(&self, fd: usize) -> Result<Arc<OpenDescription>, Errno> {
         self.entries
             .get(fd)
             .and_then(Clone::clone)
@@ -193,7 +218,7 @@ impl FdTable {
     /// Removed target reference; no destruction or callbacks occur here.
     /// # Errors
     /// `EBADF` for invalid or closed descriptors.
-    pub(crate) fn take(&mut self, fd: usize) -> Result<Arc<Descriptor>, Errno> {
+    pub(crate) fn take(&mut self, fd: usize) -> Result<Arc<OpenDescription>, Errno> {
         let descriptor = self
             .entries
             .get_mut(fd)
@@ -233,7 +258,7 @@ impl FdTable {
         &mut self,
         fd: usize,
         target: usize,
-    ) -> Result<Option<Arc<Descriptor>>, Errno> {
+    ) -> Result<Option<Arc<OpenDescription>>, Errno> {
         if target >= MAX_FDS || self.entries.get(fd).is_none_or(Option::is_none) {
             return Err(errno::EBADF);
         }
@@ -300,14 +325,17 @@ fn open_resolved(
     let mut file = location.open(flags)?;
     // Creation already published an empty file. Another open can write it
     // as soon as the namespace lease is released; do not erase that write.
-    if flags.truncate && !created {
+    if flags.truncate && !created && location.node().kind == Kind::File {
         file.truncate(0)?;
     }
+    state.reserve(file.staging_capacity(flags))?;
+    let private = file.private_owner();
     let readiness = file.readiness();
     state.file = Some(file);
     Ok(Arc::new(OpenDescription {
         location,
         readiness,
+        private,
         flags: Status::new(flags.read, flags.write, flags.append, flags.nonblock),
         state: Slot::new(state),
     }))

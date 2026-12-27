@@ -28,7 +28,7 @@
 #define SYS_DUP2 22
 #define SYS_MOUNT 23
 #define SYS_LSEEK 27
-#define SYS_UART_OPEN 28
+/* 28 retired: use /dev/uart0. */
 #define SYS_BRK 29
 #define SYS_FSTAT 30
 #define SYS_FSTATAT 31

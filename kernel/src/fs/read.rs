@@ -22,7 +22,7 @@ pub(super) fn read_file(description: &OpenDescription) -> Result<Vec<u8>, Errno>
     image.try_reserve_exact(length).map_err(|_| errno::ENOMEM)?;
     while image.len() < length {
         let chunk = (length - image.len()).min(IO_CAPACITY);
-        let mut tx = IoTransaction::file(description, Transfer::Read, chunk)?;
+        let mut tx = IoTransaction::new(description, Transfer::Read, chunk)?;
         let Progress { count, next } = tx.execute()?;
         if count == 0 || count > chunk || next != (image.len() + count) as u64 {
             return Err(errno::EIO);

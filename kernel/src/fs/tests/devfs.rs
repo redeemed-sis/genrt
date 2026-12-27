@@ -36,7 +36,7 @@ impl Drop for Session {
     }
 }
 
-fn mounted() -> (Namespace, Arc<Registry>) {
+pub(super) fn mounted() -> (Namespace, Arc<Registry>) {
     let registry = Arc::new(Registry::new());
     let mut ns = Namespace::new(root(vec![b"/dev".to_vec()])).unwrap();
     ns.mount(b"/dev", Arc::new(crate::fs::devfs::DevFs(registry.clone())))
@@ -62,7 +62,7 @@ fn live_directory_preserves_cookies_and_never_opens_devices() {
     let next = || {
         let mut record = [0; 64];
         let (count, allocations) = crate::test_arch_stubs::allocations(|| {
-            let mut tx = Transaction::file(&dir, Transfer::Readdir, record.len()).unwrap();
+            let mut tx = Transaction::new(&dir, Transfer::Readdir, record.len()).unwrap();
             let count = tx.execute().unwrap().count;
             record[..count].copy_from_slice(&tx.buffer()[..count]);
             tx.commit();
@@ -120,13 +120,13 @@ fn session_follows_last_alias_and_reuses_staging() {
     };
     let path = b"/dev/port";
     let mut table = FdTable::new();
-    let fd = table.install(&mut Some(descriptor(&ns, path, rw))).unwrap();
+    let fd = table.install(&mut Some(open(&ns, path, rw))).unwrap();
     let alias = table.dup(fd).unwrap();
     let child = table.clone();
     let separate = open(&ns, path, rw);
     assert_eq!(driver.opens.load(SeqCst), 2);
     let (_, allocations) = crate::test_arch_stubs::allocations(|| {
-        write(table_vfs(&table, fd), b"X");
+        write(table.get(fd).unwrap(), b"X");
         let target = child.get(alias).unwrap();
         let mut tx = Transaction::new(&target, Transfer::Read, IO_CAPACITY).unwrap();
         assert_eq!(tx.consuming_read_len(), Some(IO_CAPACITY));

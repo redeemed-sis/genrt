@@ -17,8 +17,8 @@ fn shared_status_and_stream_observation_do_not_lease_staging() {
     };
     let control = open(&ns, b"/m/stream-control", rw);
     write(control.clone(), b"enable");
-    let file = descriptor(&ns, b"/m/stream", rw);
-    let other = descriptor(&ns, b"/m/stream", rw);
+    let file = open(&ns, b"/m/stream", rw);
+    let other = open(&ns, b"/m/stream", rw);
     let mut table = FdTable::new();
     table
         .install_with_flags(&mut Some(file.clone()), true)
@@ -26,13 +26,13 @@ fn shared_status_and_stream_observation_do_not_lease_staging() {
     let dup = table.dup(0).unwrap();
     let child = table.for_fork();
     let alias = child.get(dup).unwrap();
-    alias.status().set(O_NONBLOCK | O_APPEND | 1).unwrap();
-    assert_eq!(file.status().get(), 2 | O_NONBLOCK | O_APPEND);
-    assert_eq!(other.status().get(), 2);
+    alias.flags.set(O_NONBLOCK | O_APPEND | 1).unwrap();
+    assert_eq!(file.flags.get(), 2 | O_NONBLOCK | O_APPEND);
+    assert_eq!(other.flags.get(), 2);
     assert!(table.cloexec(0, None).unwrap());
     assert!(!table.cloexec(dup, None).unwrap());
 
-    let description = table_vfs(&table, 0);
+    let description = table.get(0).unwrap();
     let source = description.readiness.as_ref().unwrap();
     let mut tx = Transaction::new(&file, Transfer::Read, 1).unwrap();
     assert_eq!(source.events(), 0);
@@ -54,7 +54,7 @@ fn shared_status_and_stream_observation_do_not_lease_staging() {
 use super::{
     backend::*,
     fd::FdTable,
-    io::{Descriptor, IoTransaction as Transaction, Transfer},
+    io::{IoTransaction as Transaction, Transfer},
     ramfs::{MountedRamfs, RamFile},
     testfs::TestFs,
     vfs::{Location, Namespace},
@@ -79,6 +79,31 @@ fn root(directories: Vec<Vec<u8>>) -> Arc<MountedRamfs> {
     )
 }
 
+pub(crate) fn open_raw() -> Result<Arc<super::fd::OpenDescription>, isize> {
+    let ns = console_namespace();
+    super::fd::open(
+        &ns,
+        ns.root(),
+        b"/dev/uart0",
+        OpenFlags {
+            read: true,
+            write: true,
+            nonblock: true,
+            ..OpenFlags::default()
+        },
+    )
+}
+
+pub(crate) fn events(fd: &super::fd::OpenDescription) -> i16 {
+    fd.readiness.as_ref().unwrap().events()
+}
+
+pub(crate) fn console_namespace() -> Namespace {
+    let (ns, registry) = devfs::mounted();
+    crate::console::register(&registry).unwrap();
+    ns
+}
+
 fn fixture() -> (Namespace, Arc<TestFs>, Arc<TestFs>) {
     let mut namespace = Namespace::new(root(vec![b"/m".to_vec(), b"/n".to_vec()])).unwrap();
     let a = Arc::new(TestFs::new("a"));
@@ -101,20 +126,8 @@ fn flags() -> OpenFlags {
 fn open(ns: &Namespace, path: &[u8], flags: OpenFlags) -> Arc<super::fd::OpenDescription> {
     super::fd::open(ns, ns.root(), path, flags).unwrap()
 }
-fn descriptor(ns: &Namespace, path: &[u8], flags: OpenFlags) -> Arc<Descriptor> {
-    Arc::new(Descriptor::Vfs(open(ns, path, flags)))
-}
-
-fn table_vfs(table: &FdTable, fd: usize) -> Arc<super::fd::OpenDescription> {
-    let descriptor = table.get(fd).unwrap();
-    let Descriptor::Vfs(description) = descriptor.as_ref() else {
-        panic!("VFS descriptor")
-    };
-    description.clone()
-}
-
 fn read(fd: Arc<super::fd::OpenDescription>, count: usize, commit: bool) -> Vec<u8> {
-    let mut tx = Transaction::file(&fd, Transfer::Read, count).unwrap();
+    let mut tx = Transaction::new(&fd, Transfer::Read, count).unwrap();
     let Progress { count, .. } = tx.execute().unwrap();
     let result = tx.buffer()[..count].to_vec();
     if commit {
@@ -124,7 +137,7 @@ fn read(fd: Arc<super::fd::OpenDescription>, count: usize, commit: bool) -> Vec<
 }
 
 fn write(fd: Arc<super::fd::OpenDescription>, data: &[u8]) {
-    let mut tx = Transaction::file(&fd, Transfer::Write, data.len()).unwrap();
+    let mut tx = Transaction::new(&fd, Transfer::Write, data.len()).unwrap();
     tx.buffer_mut().copy_from_slice(data);
     assert!(matches!(tx.execute(), Ok(Progress { count, .. }) if count == data.len()));
     tx.commit();
@@ -260,7 +273,7 @@ fn runtime_mount_keeps_old_locations_and_rejects_stale_publication() {
         Err(errno::ENOENT)
     ));
     assert!(resolve(&ns, ns.root(), b"/m/dynamic").is_ok());
-    let mut directory = Transaction::file(&old_dir, Transfer::Readdir, 512).unwrap();
+    let mut directory = Transaction::new(&old_dir, Transfer::Readdir, 512).unwrap();
     assert!(matches!(
         directory.execute(),
         Ok(Progress { count: 48, next: 2 })
@@ -438,7 +451,7 @@ fn readonly_errors_and_ordinary_reads_preserve_archive_bytes() {
     assert!(matches!(op, Err(errno::EROFS)));
     let fd = open(&ns, b"/hello", flags());
     assert!(matches!(
-        Transaction::file(&fd, Transfer::Write, 1),
+        Transaction::new(&fd, Transfer::Write, 1),
         Err(errno::EBADF)
     ));
 
@@ -449,32 +462,29 @@ fn readonly_errors_and_ordinary_reads_preserve_archive_bytes() {
 #[test]
 fn fork_tables_share_exact_offsets_but_separate_opens_do_not() {
     let (ns, _, _) = fixture();
-    let mut parent = crate::console::stdio().unwrap();
+    let mut parent = FdTable::stdio(&console_namespace()).unwrap();
     assert_eq!(
-        parent.install(&mut Some(descriptor(&ns, b"/hello", flags()))),
+        parent.install(&mut Some(open(&ns, b"/hello", flags()))),
         Ok(3)
     );
     let mut child = parent.clone();
     assert!(Arc::ptr_eq(&parent.get(3).unwrap(), &child.get(3).unwrap()));
-    assert_eq!(read(table_vfs(&parent, 3), 2, true), b"he");
-    assert_eq!(read(table_vfs(&child, 3), 2, true), b"ll");
+    assert_eq!(read(parent.get(3).unwrap(), 2, true), b"he");
+    assert_eq!(read(child.get(3).unwrap(), 2, true), b"ll");
     assert_eq!(read(open(&ns, b"/hello", flags()), 2, true), b"he");
     drop(parent.take(3).unwrap());
-    assert_eq!(read(table_vfs(&child, 3), 2, true), b"o");
+    assert_eq!(read(child.get(3).unwrap(), 2, true), b"o");
     drop(child.take(3).unwrap());
-    assert_eq!(
-        child.install(&mut Some(descriptor(&ns, b"/m", flags()))),
-        Ok(3)
-    );
+    assert_eq!(child.install(&mut Some(open(&ns, b"/m", flags()))), Ok(3));
     let copied = child.clone();
-    let dir = table_vfs(&child, 3);
-    let mut tx = Transaction::file(&dir, Transfer::Readdir, 32).unwrap();
+    let dir = child.get(3).unwrap();
+    let mut tx = Transaction::new(&dir, Transfer::Readdir, 32).unwrap();
     assert!(matches!(tx.execute(), Ok(Progress { count: 32, next: 1 })));
     assert_eq!(&tx.buffer()[19..27], b"dynamic\0");
     tx.commit();
     drop(tx);
-    let dir = table_vfs(&copied, 3);
-    let mut tx = Transaction::file(&dir, Transfer::Readdir, 64).unwrap();
+    let dir = copied.get(3).unwrap();
+    let mut tx = Transaction::new(&dir, Transfer::Readdir, 64).unwrap();
     assert!(matches!(tx.execute(), Ok(Progress { count: 64, next: 3 })));
     assert_eq!(&tx.buffer()[19..26], b"errors\0");
     assert_eq!(&tx.buffer()[51..62], b"open-error\0");
@@ -483,14 +493,14 @@ fn fork_tables_share_exact_offsets_but_separate_opens_do_not() {
 #[test]
 fn dup_and_child_stdout_replacement_share_vfs_offsets_without_changing_parent_console() {
     let (ns, backend, _) = fixture();
-    let mut parent = crate::console::stdio().unwrap();
+    let mut parent = FdTable::stdio(&console_namespace()).unwrap();
     let console = parent.get(1).unwrap();
     let file = parent
-        .install(&mut Some(descriptor(&ns, b"/m/dynamic", flags())))
+        .install(&mut Some(open(&ns, b"/m/dynamic", flags())))
         .unwrap();
     let duplicate = parent.dup(file).unwrap();
-    assert_eq!(read(table_vfs(&parent, file), 2, true), b"dy");
-    assert_eq!(read(table_vfs(&parent, duplicate), 2, true), b"na");
+    assert_eq!(read(parent.get(file).unwrap(), 2, true), b"dy");
+    assert_eq!(read(parent.get(duplicate).unwrap(), 2, true), b"na");
     let mut child = parent.clone();
     drop(child.dup2(file, 1).unwrap());
     assert!(Arc::ptr_eq(&console, &parent.get(1).unwrap()));
@@ -501,7 +511,7 @@ fn dup_and_child_stdout_replacement_share_vfs_offsets_without_changing_parent_co
     drop(child.take(file).unwrap());
     drop(parent.take(file).unwrap());
     drop(parent.take(duplicate).unwrap());
-    assert_eq!(read(table_vfs(&child, 1), 3, true), b"mic");
+    assert_eq!(read(child.get(1).unwrap(), 3, true), b"mic");
     let before = backend.counts();
     drop(child.take(duplicate).unwrap());
     assert_eq!(backend.counts(), before);
@@ -509,10 +519,10 @@ fn dup_and_child_stdout_replacement_share_vfs_offsets_without_changing_parent_co
     assert_eq!(backend.counts().1, before.1 + 1);
     drop(parent.take(0).unwrap());
     assert_eq!(
-        parent.install(&mut Some(descriptor(&ns, b"/hello", flags()))),
+        parent.install(&mut Some(open(&ns, b"/hello", flags()))),
         Ok(0)
     );
-    assert_eq!(read(table_vfs(&parent, 0), 5, true), b"hello");
+    assert_eq!(read(parent.get(0).unwrap(), 5, true), b"hello");
 }
 
 #[test]
@@ -522,11 +532,11 @@ fn unsuccessful_copy_rolls_back_file_and_directory_positions() {
     assert_eq!(read(fd.clone(), 2, false), b"he");
     assert_eq!(read(fd, 2, true), b"he");
     let fd = open(&ns, b"/m", flags());
-    let mut tx = Transaction::file(&fd, Transfer::Readdir, 64).unwrap();
+    let mut tx = Transaction::new(&fd, Transfer::Readdir, 64).unwrap();
     assert!(matches!(tx.execute(), Ok(Progress { count: 64, next: 2 })));
     let first = tx.buffer().to_vec();
     drop(tx); // Failed copyout never calls commit.
-    let mut tx = Transaction::file(&fd, Transfer::Readdir, 64).unwrap();
+    let mut tx = Transaction::new(&fd, Transfer::Readdir, 64).unwrap();
     assert!(matches!(tx.execute(), Ok(Progress { count: 64, next: 2 })));
     assert_eq!(first, tx.buffer());
 }
@@ -650,7 +660,7 @@ fn bounded_names_reject_before_creation_and_remain_enumerable() {
     assert_eq!(read(open(&ns, &path, flags()), 32, true), b"boundary");
     assert_eq!(a.creates(), 1);
     let directory = open(&ns, b"/m", flags());
-    let mut tx = Transaction::file(&directory, Transfer::Readdir, IO_CAPACITY).unwrap();
+    let mut tx = Transaction::new(&directory, Transfer::Readdir, IO_CAPACITY).unwrap();
     let Progress { count, .. } = tx.execute().unwrap();
     assert!(
         tx.buffer()[..count]
@@ -666,7 +676,7 @@ fn large_directory_batch_reuses_grown_staging_after_copyout_failure() {
         .collect();
     let ns = Namespace::new(root(dirs)).unwrap();
     let fd = open(&ns, b"/", flags());
-    let read = || Transaction::file(&fd, Transfer::Readdir, 8192).unwrap();
+    let read = || Transaction::new(&fd, Transfer::Readdir, 8192).unwrap();
     let mut first = read();
     // 200 four-byte directory names plus the five-byte file name "hello".
     assert!(matches!(
@@ -727,7 +737,7 @@ fn ramfs_validates_components_and_preserves_nonzero_inode_identity() {
     let file = resolve(&ns, ns.root(), b"/hello").unwrap();
     assert_eq!(file.node().id, 1);
     let root_dir = open(&ns, b"/", flags());
-    let mut tx = Transaction::file(&root_dir, Transfer::Readdir, 32).unwrap();
+    let mut tx = Transaction::new(&root_dir, Transfer::Readdir, 32).unwrap();
     assert!(matches!(tx.execute(), Ok(Progress { count: 32, next: 1 })));
     assert_eq!(&tx.buffer()[19..25], b"hello\0");
     assert_eq!(&tx.buffer()[..8], &file.node().id.to_ne_bytes());
@@ -752,21 +762,21 @@ fn shared_description_serializes_offset_across_host_threads() {
 #[test]
 fn fixed_fd_capacity_rejection_keeps_owned_description_for_unlocked_cleanup() {
     let (ns, _, _) = fixture();
-    let mut fds = crate::console::stdio().unwrap();
+    let mut fds = FdTable::stdio(&console_namespace()).unwrap();
     for expected in 3..32 {
         assert_eq!(
-            fds.install(&mut Some(descriptor(&ns, b"/m/dynamic", flags()))),
+            fds.install(&mut Some(open(&ns, b"/m/dynamic", flags()))),
             Ok(expected)
         );
     }
     assert_eq!(fds.next_free(), Err(errno::EMFILE));
-    let mut staged = Some(descriptor(&ns, b"/m/dynamic", flags()));
+    let mut staged = Some(open(&ns, b"/m/dynamic", flags()));
     assert_eq!(fds.install(&mut staged), Err(errno::EMFILE));
     assert!(staged.is_some());
-    assert!(matches!(
-        fds.get(0).unwrap().as_ref(),
-        Descriptor::Endpoint(_)
-    ));
+    assert_eq!(
+        fds.get(0).unwrap().location().path().unwrap(),
+        b"/dev/console"
+    );
     drop(fds.take(7).unwrap());
     assert_eq!(fds.install(&mut staged), Ok(7));
     assert!(staged.is_none());
@@ -794,7 +804,7 @@ fn final_reference_and_partial_open_failure_release_private_state_exactly_once()
             ..flags()
         },
     );
-    let mut tx = Transaction::file(&errors, Transfer::Read, 1).unwrap();
+    let mut tx = Transaction::new(&errors, Transfer::Read, 1).unwrap();
     assert!(matches!(tx.execute(), Err(errno::EIO)));
     drop(tx);
     drop(errors);
@@ -873,11 +883,11 @@ fn deferred_operations_execute_once() {
 }
 
 fn read_transaction(fd: &Arc<super::fd::OpenDescription>, length: usize) -> Transaction<'_> {
-    Transaction::file(fd, Transfer::Read, length).unwrap()
+    Transaction::new(fd, Transfer::Read, length).unwrap()
 }
 
 fn write_transaction(fd: &Arc<super::fd::OpenDescription>, length: usize) -> Transaction<'_> {
-    Transaction::file(fd, Transfer::Write, length).unwrap()
+    Transaction::new(fd, Transfer::Write, length).unwrap()
 }
 
 #[test]
@@ -939,7 +949,7 @@ fn first_and_repeated_small_io_reuse_staging_without_any_heap_operations() {
             tx.buffer_mut()[0] = 1;
             assert!(matches!(tx.execute(), Err(errno::EIO)));
             assert!(matches!(
-                Transaction::file(&archive, Transfer::Write, 0),
+                Transaction::new(&archive, Transfer::Write, 0),
                 Err(errno::EBADF)
             ));
         }
@@ -1040,7 +1050,7 @@ fn large_io_grows_once_then_reuses_both_staging_and_backing_capacity() {
         }
         // Deterministic capacity overflow must return the acquired lease on drop.
         assert!(matches!(
-            Transaction::file(&fd, Transfer::Read, usize::MAX),
+            Transaction::new(&fd, Transfer::Read, usize::MAX),
             Err(errno::ENOMEM)
         ));
         let mut tx = read_transaction(&fd, 1);
@@ -1079,7 +1089,7 @@ fn allocation_failure_precedes_create_and_growth_failure_returns_the_lease() {
     let (_, counts) = crate::test_arch_stubs::allocations(|| {
         crate::test_arch_stubs::failing_allocation(IO_CAPACITY + 1, || {
             assert!(matches!(
-                Transaction::file(&fd, Transfer::Read, IO_CAPACITY + 1),
+                Transaction::new(&fd, Transfer::Read, IO_CAPACITY + 1),
                 Err(errno::ENOMEM)
             ));
         });
@@ -1091,4 +1101,35 @@ fn allocation_failure_precedes_create_and_growth_failure_returns_the_lease() {
     assert_eq!(counts, (0, 1, 0));
     drop(fd);
     assert_eq!(backend.counts(), (1, 1, 0));
+}
+
+#[test]
+fn dup_replacement_detaches_the_last_reference_for_unlocked_cleanup() {
+    let (ns, _, _) = fixture();
+    let mut table = FdTable::new();
+    let source = open(&ns, b"/hello", flags());
+    let replaced = open(&ns, b"/m/dynamic", flags());
+    let weak = Arc::downgrade(&replaced);
+    assert_eq!(table.install(&mut Some(source)), Ok(0));
+    assert_eq!(table.install(&mut Some(replaced)), Ok(1));
+    let limit = super::fd::MAX_FDS;
+    assert!(table.dup2(limit, 1).is_err());
+    assert!(table.dup2(0, limit).is_err());
+    let removed = table.dup2(0, 1).unwrap();
+    assert!(weak.upgrade().is_some());
+    drop(removed);
+    assert!(weak.upgrade().is_none());
+    assert!(table.dup2(0, 0).unwrap().is_none());
+    drop(table.take(0).unwrap());
+    assert!(matches!(table.dup2(0, 0), Err(errno::EBADF)));
+    assert_eq!(table.dup(1), Ok(0));
+    for expected in 2..limit {
+        assert_eq!(table.dup(0), Ok(expected));
+    }
+    assert_eq!(table.dup(limit), Err(errno::EBADF));
+    assert_eq!(table.dup(0), Err(errno::EMFILE));
+    assert_eq!(
+        core::mem::size_of::<FdTable>(),
+        (limit + 1) * core::mem::size_of::<usize>()
+    );
 }

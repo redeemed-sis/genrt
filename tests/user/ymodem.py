@@ -11,7 +11,7 @@ import tempfile
 def build(root, name):
     executable = root / name
     subprocess.run(["clang", "-std=gnu11", "-Wall", "-Wextra", "-Werror",
-                    "-Itests/user/ymodem_host_include", f"user/c/{name}.c",
+                    "-include", "tests/user/ymodem_host_include/syscall.h", f"user/c/{name}.c",
                     "-o", executable], check=True)
     return executable
 def tool(name):
@@ -55,7 +55,7 @@ def receiver_faults(recv, dest, mode):
     guest, line = socket.socketpair()
     line.settimeout(4)
     env = dict(os.environ, YM_TEST_FAULT=mode)
-    job = subprocess.Popen([recv, dest], stdin=guest, stdout=guest, env=env)
+    job = subprocess.Popen([recv, "-d", "/dev/uart1", dest], stdin=guest, stdout=guest, env=env)
     try:
         assert exact(line, 1) == b"C"
         if mode == "timeout":
@@ -98,7 +98,7 @@ def sender_retry(send, source):
     """Lose one ACK, then explicitly NAK: both retries must be identical."""
     guest, line = socket.socketpair()
     line.settimeout(4)
-    job = subprocess.Popen([send, source], stdin=guest, stdout=guest,
+    job = subprocess.Popen([send, "-d", "/dev/uart1", source], stdin=guest, stdout=guest,
                            env=dict(os.environ, YM_TEST_FAULT="retry"))
     try:
         line.sendall(b"C")
@@ -143,6 +143,12 @@ with tempfile.TemporaryDirectory() as tmp:
             f.unlink()
         print(f"PASS: {size} bytes both directions", flush=True)
     source.write_bytes(bytes(range(256)))
+    result = subprocess.run([recv, "-d", source, copy], capture_output=True, timeout=2)
+    assert result.returncode == 1 and source.read_bytes() == bytes(range(256))
+    result = subprocess.run([recv, copy], stdin=subprocess.DEVNULL, capture_output=True,
+                            env=dict(os.environ, YM_TEST_FAULT="late"), timeout=3)
+    assert result.returncode == 1 and b"UART unavailable" in result.stderr
+    assert not copy.exists()
     sender_retry(send, source)
     for mode in ("timeout", "size", "exists", "cancel", "nospace", "sync", "duplicate"):
         dest = root / mode

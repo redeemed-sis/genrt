@@ -2,6 +2,7 @@
 #include "affinity.h"
 #include "syscall.h"
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <dirent.h>
 #include <poll.h>
 #include <stdio.h>
@@ -57,12 +58,15 @@ static int metadata(void) {
         || genrt_syscall4(SYS_FACCESSAT, -1, (long)path, R_OK, 2) != -GENRT_EINVAL
         || genrt_syscall2(SYS_FSTAT, 0, (long)path) != -GENRT_EFAULT
         || genrt_syscall2(SYS_FSTAT, 0, 0) != -GENRT_EFAULT) return 14;
-    /* Production kernel: a real mount, with no synthetic device nodes. */
-    int dev = open("/dev", O_RDONLY | O_DIRECTORY);
-    char records[128];
-    if (dev < 0 || fstat(dev, &other) || !S_ISDIR(other.st_mode)
-        || other.st_dev == file.st_dev || other.st_rdev != 0
-        || getdents64(dev, records, sizeof records) != 0 || close(dev)) return 15;
+    DIR *dev = opendir("/dev");
+    if (!dev || fstat(dirfd(dev), &other) || !S_ISDIR(other.st_mode)
+        || other.st_dev == file.st_dev || other.st_rdev != 0) return 15;
+    const char *names[] = {"console", "uart0"};
+    for (unsigned i = 0; i < 2; ++i) {
+        struct dirent *entry = readdir(dev);
+        if (!entry || entry->d_type != DT_CHR || strcmp(entry->d_name, names[i])) return 16;
+    }
+    if (readdir(dev) || closedir(dev)) return 17;
     return 0;
 }
 
@@ -149,33 +153,53 @@ static int fd_exec_probe(void) {
 }
 
 static int open_test_uart(void) {
-    return genrt_uart_open(10, 250, 1000);
+    return open("/dev/uart0", O_RDWR | O_NONBLOCK);
+}
+
+static int busy_uart(void) {
+    return open_test_uart() == -1 && errno == EBUSY;
 }
 
 static int raw_descriptors(void) {
     char byte;
-    if (genrt_uart_open(0, 250, 1000) != -GENRT_EINVAL
-        || genrt_uart_open(10, -1, 1000) != -GENRT_EINVAL
-        || genrt_syscall3(SYS_UART_OPEN, 10, 250, (1L << 32) + 1) != -GENRT_EINVAL)
-        return 8;
+    struct stat console, raw, stdio;
+    if (stat("/dev/console", &console) || !S_ISCHR(console.st_mode)
+        || console.st_rdev != makedev(5, 1)) return 8;
+    for (int i = 0; i < 3; ++i) {
+        if (fstat(i, &stdio) || stdio.st_dev != console.st_dev || stdio.st_ino != console.st_ino
+            || fcntl(i, F_GETFL) != (i ? O_WRONLY : O_RDONLY)) return 8;
+    }
+    int terminal = open("/dev/console", O_RDWR | O_NONBLOCK);
+    int input = open("/dev/console", O_RDONLY);
+    int output = open("/dev/console", O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (terminal < 0 || input < 0 || output < 0 || read(terminal, &byte, 1) != -1
+        || errno != EAGAIN || close(input) || close(output)) return 8;
+    struct pollfd text = {terminal, POLLIN | POLLOUT, 0};
+    if (poll(&text, 1, 1000) != 1 || text.revents != POLLOUT) return 8;
     int fd = open_test_uart();
     int alias = dup(fd);
-    if (fd < 0 || alias < 0 || open_test_uart() != -GENRT_EBUSY
-        || !(write(1, "!", 1) == -1 && errno == EBUSY) || !(read(0, &byte, 1) == -1 && errno == EBUSY))
-        return 1;
-    struct stat console, raw;
-    if (fstat(1, &console) || !S_ISCHR(console.st_mode) || fstat(alias, &raw)
-        || !S_ISCHR(raw.st_mode) || raw.st_rdev != console.st_rdev || !raw.st_rdev) return 10;
-    /* No serial input in this contract. A timeout must not revoke the session. */
-    if (!(read(fd, &byte, 1) == -1 && errno == ETIMEDOUT)
-        || !(read(alias, &byte, 1) == -1 && errno == ETIMEDOUT)) return 9;
+    if (fd < 0 || alias < 0 || dup2(alias, 12) != 12 || !busy_uart()
+        || poll(&text, 1, 0) || write(terminal, "!", 1) != -1 || errno != EAGAIN
+        || write(1, "!", 1) != -1 || errno != EBUSY
+        || read(0, &byte, 1) != -1 || errno != EBUSY) return 1;
+    if (fstat(alias, &raw) || !S_ISCHR(raw.st_mode) || raw.st_rdev != makedev(4, 0)
+        || raw.st_ino == console.st_ino || lseek(fd, 0, SEEK_SET) != -1 || errno != ESPIPE)
+        return 10;
+    struct pollfd p = {alias, POLLOUT, 0};
+    if (poll(&p, 1, 1000) != 1 || p.revents != POLLOUT) return 9;
+    p.events = POLLIN;
+    if (poll(&p, 1, 10) || read(fd, &byte, 1) != -1 || errno != EAGAIN
+        || read(alias, &byte, 1) != -1 || errno != EAGAIN) return 9;
     pid_t pid = fork();
     if (pid < 0) return 2;
     if (pid == 0) _exit((close(alias) == -1 && errno == EBADF) && (close(fd) == -1 && errno == EBADF)
-                        && open_test_uart() == -GENRT_EBUSY ? 0 : 1);
+                        && busy_uart() ? 0 : 1);
     int status;
     if (waitpid(pid, &status, 0) != pid || status || close(fd)
-        || open_test_uart() != -GENRT_EBUSY || close(alias)) return 3;
+        || close(alias) || !busy_uart() || close(12)
+        || poll(&text, 1, 0) != 1 || text.revents != POLLOUT || close(terminal)) return 3;
+    fd = open("/dev/uart0", O_RDWR);
+    if (fd < 0 || close(fd)) return 3;
     for (int fault = 0; fault <= 1; ++fault) {
         pid = fork();
         if (pid < 0) return 4;
@@ -404,8 +428,8 @@ static int syscall_boundaries(void) {
      * terminate only this child, and leave the parent's syscall path working. */
     /* Number 19 belonged to the withdrawn, unpublished counter-sleep trial.
      * Zero would return success if its handler accidentally remained. */
-    /* The old path-only filesystem entry points have no ABI shims. */
-    const long unknown_calls[] = {3, 19, 24, 25, 26, 0x7fffffff};
+    /* No shims for path-only operations or the retired raw UART open (28). */
+    const long unknown_calls[] = {3, 19, 24, 25, 26, 28, 0x7fffffff};
     for (size_t i = 0; i < sizeof(unknown_calls) / sizeof(*unknown_calls); i++) {
         pid_t child = fork();
         if (child < 0) return 7;

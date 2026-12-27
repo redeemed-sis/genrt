@@ -88,7 +88,7 @@ static int receive(int uart, const char *path, int *out, struct ym_packet *pkt) 
         } else {
             if (id != seq || !left) return -EIO;
             unsigned used = left < (unsigned)n ? left : (unsigned)n;
-            int r = ym_write(*out, data, used);
+            int r = ym_exact(*out, NULL, data, used, 0);
             if (r < 0) return r;
             left -= used;
             ++seq;
@@ -103,13 +103,17 @@ static int receive(int uart, const char *path, int *out, struct ym_packet *pkt) 
 }
 
 int main(int argc, char **argv) {
-    if (argc != 2) { dprintf(2, "usage: recv NEW_FILE\n"); return 1; }
+    const char *device, *path;
+    if (ym_paths(argc, argv, &device, &path)) {
+        dprintf(2, "usage: recv [-d DEVICE] NEW_FILE\n");
+        return 1;
+    }
     struct ym_packet *pkt = malloc(sizeof(*pkt));
     if (!pkt) { dprintf(2, "recv: out of memory\n"); return 1; }
-    int uart = genrt_uart_open(YM_READ_MS, YM_WRITE_MS, YM_OPEN_MS);
+    int uart = ym_open(device);
     if (uart < 0) { free(pkt); dprintf(2, "recv: UART unavailable (%d)\n", uart); return 1; }
     int out = -1;
-    int r = receive(uart, argv[1], &out, pkt);
+    int r = receive(uart, path, &out, pkt);
     if (r < 0) ym_cancel(uart);
     int closed = close(uart) < 0 ? -errno : 0;
     free(pkt);
@@ -118,7 +122,7 @@ int main(int argc, char **argv) {
     if (r < 0) {
         if (out != -1) {
             if (out >= 0) close(out);
-            dprintf(2, "recv: inspect possibly incomplete file: %s\n", argv[1]);
+            dprintf(2, "recv: inspect possibly incomplete file: %s\n", path);
         }
         dprintf(2, "recv: transfer failed (%d)\n", r);
     }

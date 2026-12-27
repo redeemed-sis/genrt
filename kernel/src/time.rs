@@ -27,6 +27,40 @@ unsafe extern "C" {
 /// capacity before any local timer IRQ is enabled.
 pub(crate) const TIMED_EVENT_CAPACITY_PER_THREAD: usize = 3;
 
+/// Boot-known device callbacks. Each has one coalescing slot per CPU,
+/// separate from scheduler waits. A callback observes current device state;
+/// a notification left over from an earlier owner grants no rights.
+#[derive(Clone, Copy)]
+pub(crate) enum Alarm {
+    /// Final physical TX drain or end of line recovery.
+    Uart0,
+}
+
+const ALARMS: [fn(); 1] = [crate::console::on_alarm];
+
+impl Alarm {
+    /// Request a one-shot notification on the executing CPU.
+    /// # Arguments
+    /// * `deadline` - Absolute counter value. The earliest request wins;
+    ///   the callback must rearm any remaining work after inspecting state.
+    /// # Returns
+    /// Nothing. Bounded and allocation-free; caller holds no driver lock.
+    /// # Panics
+    /// Before local timer initialization.
+    #[cfg(not(test))]
+    pub(crate) fn request(self, deadline: u64) {
+        with_time_mut(current_cpu(), |time| {
+            let slot = &mut time.alarms[self as usize];
+            if slot.is_none_or(|old| deadline < old) {
+                *slot = Some(deadline);
+                if !time.dispatching_irq {
+                    time.rearm_timer();
+                }
+            }
+        });
+    }
+}
+
 /// Errors from publishing one CPU's bounded deadline queue.
 ///
 /// These diagnostics are copy-only and never carry allocator-owned state.
@@ -280,6 +314,7 @@ struct TimeState {
     // The deadline queue is heap-backed but fully reserved during bootstrap so
     // timer IRQ handling never grows it at runtime.
     queue: DeadlineQueue,
+    alarms: [Option<u64>; ALARMS.len()],
     armed_timer_deadline: Option<u64>,
     dispatching_irq: bool,
     expired: Option<ExpiredEvents>,
@@ -355,6 +390,7 @@ impl TimeState {
     fn try_new(deadline_capacity: usize) -> Result<Self, TimeInitError> {
         Ok(Self {
             queue: DeadlineQueue::try_with_capacity(deadline_capacity)?,
+            alarms: [None; ALARMS.len()],
             armed_timer_deadline: None,
             dispatching_irq: false,
             expired: Some(ExpiredEvents::try_new(deadline_capacity)?),
@@ -406,7 +442,12 @@ impl TimeState {
     }
 
     fn rearm_timer(&mut self) {
-        let next_deadline = self.queue.next_deadline();
+        let next_deadline = self
+            .queue
+            .next_deadline()
+            .into_iter()
+            .chain(self.alarms.iter().flatten().copied())
+            .min();
         if next_deadline != self.armed_timer_deadline {
             match next_deadline {
                 Some(deadline) => {
@@ -778,7 +819,21 @@ pub fn on_timer_interrupt(context: &mut Handoff) {
     // timed-event dispatch itself must stay on preallocated, bounded state.
     let now = now_counter();
     let mut expired = time.take_expired(cpu, now);
+    let mut due = [false; ALARMS.len()];
+    for (slot, fire) in time.alarms.iter_mut().zip(&mut due) {
+        if slot.is_some_and(|at| at <= now) {
+            *slot = None;
+            *fire = true;
+        }
+    }
     drop(owner);
+
+    // Device callbacks can notify queues and rearm without nesting owners.
+    for (fire, handler) in due.into_iter().zip(ALARMS) {
+        if fire {
+            handler();
+        }
+    }
 
     let quantum = crate::sched::finish_timer_interrupt(context, now, &expired);
 

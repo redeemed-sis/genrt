@@ -1,7 +1,7 @@
 use super::table::{current_process_id, table_mut};
 use crate::{
     errno::{self, Errno},
-    fs::{backend::Kind, io::Descriptor, vfs::Location},
+    fs::{backend::Kind, fd::OpenDescription, vfs::Location},
 };
 use alloc::sync::Arc;
 
@@ -62,7 +62,7 @@ pub(crate) fn current_next_fd() -> Result<usize, Errno> {
         .next_free()
 }
 
-/// Install a staged VFS/endpoint target by bounded ownership transfer only.
+/// Install a staged open description by bounded ownership transfer only.
 /// # Arguments
 /// * `description` - Taken only on success; caller drops failures outside locks.
 /// * `cloexec` - Close this slot at successful image replacement.
@@ -71,7 +71,7 @@ pub(crate) fn current_next_fd() -> Result<usize, Errno> {
 /// # Errors
 /// `EBADF` outside process, `EMFILE` for capacity.
 pub(crate) fn install_current_fd(
-    description: &mut Option<Arc<Descriptor>>,
+    description: &mut Option<Arc<OpenDescription>>,
     cloexec: bool,
 ) -> Result<usize, Errno> {
     let pid = current_process_id().ok_or(errno::EBADF)?;
@@ -112,7 +112,7 @@ pub(crate) fn current_fd_cloexec(fd: usize, set: Option<bool>) -> Result<bool, E
 /// Shared target reference; caller owns its destruction in task context.
 /// # Errors
 /// `EBADF` outside process or for invalid descriptors.
-pub(crate) fn current_fd(fd: usize) -> Result<Arc<Descriptor>, Errno> {
+pub(crate) fn current_fd(fd: usize) -> Result<Arc<OpenDescription>, Errno> {
     let pid = current_process_id().ok_or(errno::EBADF)?;
     table_mut()
         .slot(pid)

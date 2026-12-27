@@ -3,7 +3,7 @@ use crate::fs::procfs::{self, Caller, File, Mode};
 use alloc::boxed::Box;
 use core::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
-fn mounted() -> (Namespace, procfs::Registration) {
+pub(super) fn mounted() -> (Namespace, procfs::Registration) {
     let mut ns = Namespace::new(root(vec![b"/proc".to_vec()])).unwrap();
     let reg = procfs::mount(&mut ns).unwrap();
     (ns, reg)
@@ -55,7 +55,7 @@ fn directory_batches_use_the_requested_size_not_the_report_buffer() {
         root.create_dir(&alloc::format!("d{i:03}")).unwrap();
     }
     let dir = open(&ns, b"/proc", flags());
-    let mut batch = Transaction::file(&dir, Transfer::Readdir, 2 * IO_CAPACITY).unwrap();
+    let mut batch = Transaction::new(&dir, Transfer::Readdir, 2 * IO_CAPACITY).unwrap();
     let progress = batch.execute().unwrap();
     assert!(progress.count > IO_CAPACITY);
     assert_eq!(progress.next, 200);
@@ -86,18 +86,16 @@ fn sequential_report_retries_from_committed_cursor_without_replaying_prefixes() 
     .unwrap();
     let path = b"/proc/report";
     let mut table = FdTable::new();
-    let fd = table
-        .install(&mut Some(descriptor(&ns, path, flags())))
-        .unwrap();
+    let fd = table.install(&mut Some(open(&ns, path, flags()))).unwrap();
     let alias = table.dup(fd).unwrap();
-    let file = table_vfs(&table, fd);
+    let file = table.get(fd).unwrap();
     assert_eq!(read(file.clone(), 2, true), b"he");
-    assert_eq!(read(table_vfs(&table, alias), 8, false), b"ad\nxxxxx");
-    assert_eq!(read(table_vfs(&table.clone(), alias), 5, true), b"ad\nxx");
+    assert_eq!(read(table.get(alias).unwrap(), 8, false), b"ad\nxxxxx");
+    assert_eq!(read(table.clone().get(alias).unwrap(), 5, true), b"ad\nxx");
     let before = renders.load(SeqCst);
     let (_, allocations) = crate::test_arch_stubs::allocations(|| {
         for _ in 0..32 {
-            let mut tx = Transaction::file(&file, Transfer::Read, 1).unwrap();
+            let mut tx = Transaction::new(&file, Transfer::Read, 1).unwrap();
             assert_eq!(tx.execute().unwrap().count, 1);
             assert_eq!(tx.buffer(), b"x");
             tx.commit();
@@ -168,10 +166,10 @@ fn control_rejects_oversize_before_growth_and_commits_one_whole_message() {
     assert_eq!(read(fd.clone(), 2, true), b"st");
     let (_, allocations) = crate::test_arch_stubs::allocations(|| {
         assert!(matches!(
-            Transaction::file(&fd, Transfer::Write, IO_CAPACITY + 1),
+            Transaction::new(&fd, Transfer::Write, IO_CAPACITY + 1),
             Err(errno::E2BIG)
         ));
-        let mut tx = Transaction::file(&fd, Transfer::Write, 2).unwrap();
+        let mut tx = Transaction::new(&fd, Transfer::Write, 2).unwrap();
         tx.buffer_mut().copy_from_slice(b"on");
         assert_eq!(tx.execute(), Err(errno::EINVAL));
         drop(tx);

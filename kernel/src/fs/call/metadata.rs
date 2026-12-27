@@ -1,8 +1,8 @@
 //! Metadata ABI (ADR-0099). Encode directly into the verified public buffer
 //! layout so an invalid destination fails usercopy, not a later EL0 store.
 use super::{
-    Descriptor, Kind, PreemptGuard, SyscallRequest, copy_errno, copy_path, errno, namespace,
-    path_base, process, user,
+    Kind, PreemptGuard, SyscallRequest, copy_errno, copy_path, errno, namespace, path_base,
+    process, user,
 };
 use crate::{
     device::DeviceKind,
@@ -80,21 +80,6 @@ impl WireStat {
         })
     }
 
-    fn descriptor(descriptor: &Descriptor) -> Result<Self, Errno> {
-        match descriptor {
-            Descriptor::Vfs(file) => Self::file(file.location().device(), file.location().stat()?),
-            // Both text and raw endpoints refer to the same physical UART.
-            Descriptor::Endpoint(_) => Ok(Self {
-                inode: 1,
-                mode: S_IFCHR | 0o666,
-                links: 1,
-                rdev: 1,
-                block_size: 1,
-                ..Self::default()
-            }),
-        }
-    }
-
     fn bytes(&self) -> &[u8] {
         // SAFETY: repr(C), all fields are initialized integers, both alignment
         // gaps are explicit reserved words and the fields total exactly 120 bytes.
@@ -121,7 +106,8 @@ pub(super) fn query(request: SyscallRequest) -> Result<usize, Errno> {
         user::validate_user_write_range(out, size_of::<WireStat>()).map_err(copy_errno)?;
     }
     let wire = if descriptor {
-        WireStat::descriptor(&*process::current_fd(request.arg(0))?)?
+        let file = process::current_fd(request.arg(0))?;
+        WireStat::file(file.location().device(), file.location().stat()?)?
     } else {
         let path = copy_path(request.arg(1))?;
         let base = path_base(request.arg(0) as isize, &path)?;

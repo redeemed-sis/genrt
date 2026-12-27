@@ -8,7 +8,7 @@ use crate::fs::{
     vfs::Namespace,
 };
 use core::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 const ROOT: Node = Node {
     id: 1,
@@ -223,8 +223,8 @@ fn owned_capture_accepts_empty_small_multichunk_and_positive_short_reads() {
 
 fn exec_private_open_ignores_fd_capacity() {
     let (namespace, source) = fixture(IO_CAPACITY + 17, 777, Fault::None);
-    let mut table = crate::console::stdio().unwrap();
-    let stdio = table.get(0).unwrap();
+    let mut table = crate::fs::fd::FdTable::new();
+    let stdio = open_reader(&namespace);
     while table.next_free().is_ok() {
         table.install(&mut Some(stdio.clone())).unwrap();
     }

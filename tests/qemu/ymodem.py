@@ -300,6 +300,14 @@ def run(args, out):
             uart.scan(DSR, 20)
             uart.send(b"\x1b[24;80R", uart.deadline(2))
 
+            phase = "devfs listing and terminal redirection"
+            uart.command("/bin/ls /dev")
+            # The VFS contract checks entries. Here only synchronize on the
+            # next shell handoff, independently of other registered devices.
+            uart.command("/bin/echo hello > /dev/console")
+            uart.scan(b"\nhello\r\n", 8)
+            print("PASS shell handoff and devfs console CRLF redirection")
+
             def receive(name, source, autostart=False):
                 uart.recv_start(f"{DATA}/{name}")
                 if autostart:

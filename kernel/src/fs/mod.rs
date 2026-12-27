@@ -15,17 +15,17 @@ pub(crate) mod read;
 #[cfg(any(test, feature = "qemu-test-vfs"))]
 pub(crate) mod testfs;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 pub mod vfs;
 
-/// Mount devfs and procfs on the initramfs root and register disks in the init task.
+/// Mount devfs and procfs on the initramfs root and register devices in the init task.
 /// Discovery runs with IRQs enabled outside shared locks. No
 /// disk filesystem construction or mount configuration parsing occurs here.
 /// # Returns
 /// Success with initramfs, devfs and procfs (plus feature-gated test fixtures).
 /// # Errors
 /// Returns root/device-registry errors or `EBUSY` on duplicate publication.
-/// No disks and an empty device registry are both supported.
+/// A UART is required, disks are optional.
 pub(crate) fn initialize_namespace() -> Result<(), crate::errno::Errno> {
     use crate::errno;
     unsafe extern "C" {
@@ -33,6 +33,7 @@ pub(crate) fn initialize_namespace() -> Result<(), crate::errno::Errno> {
     }
     let mut namespace = vfs::Namespace::new(ramfs::root_backend().ok_or(errno::EINVAL)?)?;
     let registry = crate::device::initialize()?;
+    crate::console::register(&registry)?;
     namespace.mount_system(
         b"/dev",
         alloc::sync::Arc::new(devfs::DevFs(registry)),

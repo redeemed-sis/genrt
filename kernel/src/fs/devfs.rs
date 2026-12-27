@@ -100,7 +100,7 @@ impl Backend for DevFs {
         let Some(entry) = &inode.data else {
             return Ok(Open::Directory(self.0.clone()));
         };
-        if flags.truncate {
+        if flags.truncate && !matches!(&entry.driver, Driver::Device(d) if d.is_terminal()) {
             return Err(errno::EINVAL);
         }
         let access = match (flags.read, flags.write) {
@@ -161,6 +161,25 @@ fn progress(offset: u64, count: usize) -> Result<Progress, Errno> {
 }
 
 impl FileOps for Open {
+    fn private_owner(&self) -> Option<Arc<dyn crate::device::ImagePrivate>> {
+        match self {
+            Self::Device(session) => session.private_owner(),
+            _ => None,
+        }
+    }
+
+    fn staging_capacity(&self, flags: OpenFlags) -> usize {
+        let mut size = super::backend::IO_CAPACITY;
+        if let Self::Device(session) = self {
+            for (enabled, write) in [(flags.read, false), (flags.write, true)] {
+                if enabled && let Some(n) = session.transfer_limit(write) {
+                    size = size.max(n);
+                }
+            }
+        }
+        size
+    }
+
     fn readiness(&self) -> Option<Arc<dyn super::poll::Readiness>> {
         match self {
             Self::Device(session) => session.readiness(),
@@ -177,6 +196,11 @@ impl FileOps for Open {
     }
 
     fn transfer_len(&self, offset: u64, write: bool, length: usize) -> Result<usize, Errno> {
+        if let Self::Device(session) = self
+            && let Some(n) = session.transfer_limit(write)
+        {
+            return Ok(length.min(n));
+        }
         if let Self::Storage(raw) = self
             && !write
         {

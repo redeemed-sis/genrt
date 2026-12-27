@@ -1,7 +1,7 @@
 //! Level readiness is independent of the exclusive I/O lease. A description
 //! pins the observation handle and its queues even while a transfer sleeps.
 
-use super::{fd::MAX_FDS, io::Descriptor};
+use super::fd::{MAX_FDS, OpenDescription};
 use crate::{
     errno::{self, Errno},
     memory::user,
@@ -51,7 +51,7 @@ fn interest(entry: &Record) -> i16 {
 
 #[derive(Default)]
 struct Watch {
-    pin: Option<Arc<Descriptor>>,
+    pin: Option<Arc<OpenDescription>>,
     // First entry observing this same handle. Fixed responses name themselves.
     origin: usize,
     fixed: i16,
@@ -59,18 +59,15 @@ struct Watch {
 
 impl Watch {
     fn source(&self) -> Option<&Arc<dyn Readiness>> {
-        match self.pin.as_deref()? {
-            Descriptor::Vfs(file) => file.readiness.as_ref(),
-            Descriptor::Endpoint(_) => None,
-        }
+        self.pin.as_ref()?.readiness.as_ref()
     }
 
-    fn new(pin: Option<Arc<Descriptor>>, ignored: bool, previous: &[Self]) -> Self {
+    fn new(pin: Option<Arc<OpenDescription>>, ignored: bool, previous: &[Self]) -> Self {
         let mut origin = previous.len();
         let fixed = match pin.as_deref() {
             None if ignored => 0,
             None => NVAL,
-            Some(Descriptor::Vfs(file)) => match &file.readiness {
+            Some(file) => match &file.readiness {
                 None => IO,
                 Some(handle) => {
                     if let Some(first) = previous
@@ -82,8 +79,6 @@ impl Watch {
                     0
                 }
             },
-            // Legacy endpoints have no readiness contract.
-            Some(Descriptor::Endpoint(_)) => ERR,
         };
         Self { pin, origin, fixed }
     }

@@ -261,8 +261,14 @@ pub(super) trait Backend: Send + Sync + Sized + 'static {
 }
 
 /// Typed per-open object, erased only after construction. Drop releases local
-/// resources without I/O. Each method borrows the OFD's exclusive staging.
+/// resources without blocking or flushing. Transfers borrow the OFD's staging.
 pub(super) trait FileOps: Send + 'static {
+    fn private_owner(&self) -> Option<Arc<dyn crate::device::ImagePrivate>> {
+        None
+    }
+    fn staging_capacity(&self, _flags: OpenFlags) -> usize {
+        IO_CAPACITY
+    }
     // Called once on open, before the exclusive state moves into the OFD.
     // Synchronous files use ordinary I/O regardless of O_NONBLOCK.
     fn readiness(&self) -> Option<Arc<dyn super::poll::Readiness>> {
@@ -276,8 +282,8 @@ pub(super) trait FileOps: Send + 'static {
     fn try_write(&mut self, _offset: u64, _append: bool, _bytes: &[u8]) -> Result<Progress, Errno> {
         Err(errno::ENOTSUP)
     }
-    // Admission before staging growth. Reads may be short; reject rather
-    // than clip writes so a provider never receives a partial command.
+    // Admission before staging growth. Streams may clip writes; synchronous
+    // providers must not receive partial commands.
     fn transfer_len(&self, _offset: u64, _write: bool, requested: usize) -> Result<usize, Errno> {
         Ok(requested)
     }

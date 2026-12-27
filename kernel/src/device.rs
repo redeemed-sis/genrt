@@ -42,12 +42,19 @@ pub enum Access {
 
 /// Driver factory. Called once per independent open, never for descriptor aliases.
 pub trait Device: Send + Sync + 'static {
+    /// Identify terminals for which shell O_TRUNC redirection is harmless.
+    /// # Returns
+    /// True for a text terminal. Constant, allocation-free and nonblocking.
+    fn is_terminal(&self) -> bool {
+        false
+    }
+
     /// Establish private state outside registry and VFS locks. May allocate
     /// and sleep in task context.
     /// # Arguments
     /// * `self` - Owned reference to the selected implementation.
     /// * `access` - Directions already checked against registration capabilities.
-    /// * `nonblock` - For streams, return EAGAIN instead of waiting for readiness.
+    /// * `nonblock` - Allow a stream to reserve its resource before it is ready.
     /// # Returns
     /// One session. Its destructor releases resources on last close or failed open.
     /// # Errors
@@ -55,10 +62,36 @@ pub trait Device: Send + Sync + 'static {
     fn open(self: Arc<Self>, access: Access, nonblock: bool) -> Result<Box<dyn DeviceFile>, Errno>;
 }
 
+/// Lifecycle hook for a session restricted to the opening process image.
+pub trait ImagePrivate: Send + Sync {
+    /// Release abandoned ownership on exec, exit or fault, outside table locks.
+    /// # Returns
+    /// Nothing. Idempotent across aliases; must not allocate or block.
+    fn abandon(&self);
+}
+
 /// Exclusively borrowed by one open description, including across sleeps.
 /// Transfers borrow existing kernel staging; do not retain slices or allocate
-/// per transfer. Drop must not block or issue I/O.
+/// per transfer. Drop must not block, flush or submit I/O. UART teardown
+/// may mask TX and discard one bounded FIFO batch.
 pub trait DeviceFile: Send {
+    /// # Returns
+    /// A shared cleanup handle for non-inheritable sessions, otherwise None.
+    /// Captured once during open, without waiting or performing I/O.
+    fn private_owner(&self) -> Option<Arc<dyn ImagePrivate>> {
+        None
+    }
+
+    /// Bound a stream transfer before usercopy.
+    /// # Arguments
+    /// * `write` - True for output, false for input.
+    /// # Returns
+    /// Maximum bytes per call or None for unrestricted I/O. Nonblocking,
+    /// allocation-free. Finite limits also size reusable staging at open.
+    fn transfer_limit(&self, _write: bool) -> Option<usize> {
+        None
+    }
+
     /// Capture the observation side before lending the session to transfers.
     /// # Returns
     /// Shared stream readiness or None for synchronous I/O. Called once at
