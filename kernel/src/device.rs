@@ -47,28 +47,38 @@ pub trait Device: Send + Sync + 'static {
     /// # Arguments
     /// * `self` - Owned reference to the selected implementation.
     /// * `access` - Directions already checked against registration capabilities.
+    /// * `nonblock` - For streams, return EAGAIN instead of waiting for readiness.
     /// # Returns
     /// One session. Its destructor releases resources on last close or failed open.
     /// # Errors
     /// Driver-specific admission or initialization failure.
-    fn open(self: Arc<Self>, access: Access) -> Result<Box<dyn DeviceFile>, Errno>;
+    fn open(self: Arc<Self>, access: Access, nonblock: bool) -> Result<Box<dyn DeviceFile>, Errno>;
 }
 
 /// Exclusively borrowed by one open description, including across sleeps.
 /// Transfers borrow existing kernel staging; do not retain slices or allocate
 /// per transfer. Drop must not block or issue I/O.
 pub trait DeviceFile: Send {
+    /// Capture the observation side before lending the session to transfers.
+    /// # Returns
+    /// Shared stream readiness or None for synchronous I/O. Called once at
+    /// open in task context; may allocate, never polls the hardware for I/O.
+    fn readiness(&self) -> Option<Arc<dyn crate::fs::poll::Readiness>> {
+        None
+    }
+
     /// Receive into kernel staging, possibly sleeping.
     /// # Arguments
     /// * `self` - Exclusive session.
     /// * `offset` - Shared byte position before transfer.
     /// * `out` - Writable staging.
+    /// * `nonblock` - On streams, return EAGAIN rather than wait for input.
     /// # Returns
     /// Bytes filled, zero at EOF.
     /// # Errors
     /// `ENOTSUP` by default, otherwise driver errors.
-    fn read(&mut self, offset: u64, out: &mut [u8]) -> Result<usize, Errno> {
-        let _ = (offset, out);
+    fn read(&mut self, offset: u64, out: &mut [u8], nonblock: bool) -> Result<usize, Errno> {
+        let _ = (offset, out, nonblock);
         Err(errno::ENOTSUP)
     }
 
@@ -77,12 +87,13 @@ pub trait DeviceFile: Send {
     /// * `self` - Exclusive session.
     /// * `offset` - Shared byte position before transfer.
     /// * `bytes` - Read-only staging.
+    /// * `nonblock` - On streams, return partial progress or EAGAIN instead of waiting.
     /// # Returns
     /// Accepted byte count, including partial transfers.
     /// # Errors
     /// `ENOTSUP` by default, otherwise driver errors.
-    fn write(&mut self, offset: u64, bytes: &[u8]) -> Result<usize, Errno> {
-        let _ = (offset, bytes);
+    fn write(&mut self, offset: u64, bytes: &[u8], nonblock: bool) -> Result<usize, Errno> {
+        let _ = (offset, bytes, nonblock);
         Err(errno::ENOTSUP)
     }
 

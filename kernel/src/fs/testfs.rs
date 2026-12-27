@@ -3,6 +3,7 @@
 mod devices;
 #[cfg(feature = "qemu-test-vfs")]
 mod proc;
+mod stream;
 
 use super::backend::*;
 use super::inode::{Dentry, Inode};
@@ -62,6 +63,7 @@ pub(crate) struct TestFs {
     store: Slot<Store>,
     gate: SpinLock<Gate>,
     ready: WaitQueue,
+    stream: Arc<stream::Stream>,
     opens: AtomicUsize,
     closes: AtomicUsize,
     live: AtomicUsize,
@@ -94,6 +96,7 @@ impl TestFs {
                 sleepers: 0,
             }),
             ready: WaitQueue::new(),
+            stream: Arc::new(stream::Stream::default()),
             opens: AtomicUsize::new(0),
             closes: AtomicUsize::new(0),
             live: AtomicUsize::new(0),
@@ -168,13 +171,17 @@ fn node(id: u64) -> Node {
         kind: if id <= 2 { Kind::Directory } else { Kind::File },
     }
 }
-const SPECIAL: [(&[u8], u64); 7] = [
+const STREAM: u64 = 9;
+const CONTROL: u64 = 10;
+const SPECIAL: [(&[u8], u64); 9] = [
     (b"dynamic", 3),
     (b"errors", 5),
     (b"open-error", 6),
     (b"pending", 4),
     (b"pending-control", 8),
     (b"stats", 7),
+    (b"stream", STREAM),
+    (b"stream-control", CONTROL),
     (b"sub", 2),
 ];
 
@@ -319,7 +326,10 @@ impl Backend for TestFs {
         if id == 6 {
             return Err(errno::EIO);
         }
-        if flags.write && id < 16 && !matches!(id, 5 | 8) {
+        if id == STREAM {
+            self.stream.open(flags.nonblock)?;
+        }
+        if flags.write && id < 16 && !matches!(id, 5 | 8 | STREAM | CONTROL) {
             return Err(errno::EROFS);
         }
         if id >= 16 {
@@ -347,11 +357,31 @@ impl Backend for TestFs {
 }
 
 impl FileOps for TestFile {
+    fn readiness(&self) -> Option<Arc<dyn super::poll::Readiness>> {
+        (self.0.node.id == STREAM)
+            .then(|| self.0.backend().stream.clone() as Arc<dyn super::poll::Readiness>)
+    }
+
+    fn consumes_input(&self) -> bool {
+        self.0.node.id == STREAM
+    }
+
+    fn try_read(&mut self, _: u64, out: &mut [u8]) -> Result<Progress, Errno> {
+        self.0.backend().stream.read(out, true)
+    }
+
+    fn try_write(&mut self, _: u64, _: bool, bytes: &[u8]) -> Result<Progress, Errno> {
+        self.0.backend().stream.write(bytes, true)
+    }
+
     fn read(&mut self, offset: u64, out: &mut [u8]) -> Result<Progress, Errno> {
         #[cfg(not(test))]
         assert_task_callback();
         let fs = self.0.backend();
         let id = self.0.node.id;
+        if id == STREAM {
+            return fs.stream.read(out, false);
+        }
         if id == 4 {
             fs.wait_for_peer();
         }
@@ -422,6 +452,12 @@ impl FileOps for TestFile {
         assert_task_callback();
         let fs = self.0.backend();
         let id = self.0.node.id;
+        if id == STREAM {
+            return fs.stream.write(bytes, false);
+        }
+        if id == CONTROL {
+            return fs.stream.control(bytes);
+        }
         if id == 8 {
             // The supervisor's final case has joined its workers at this point.
             #[cfg(all(feature = "qemu-test-vfs", not(test)))]

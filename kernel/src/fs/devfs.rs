@@ -113,7 +113,10 @@ impl Backend for DevFs {
             return Err(errno::EACCES);
         }
         match &entry.driver {
-            Driver::Device(driver) => driver.clone().open(access).map(Open::Device),
+            Driver::Device(driver) => driver
+                .clone()
+                .open(access, flags.nonblock)
+                .map(Open::Device),
             Driver::Storage(view) => Ok(Open::Storage(Raw(view.clone()))),
         }
     }
@@ -122,7 +125,7 @@ impl Backend for DevFs {
 pub(super) struct Raw(Arc<BlockView>);
 
 impl DeviceFile for Raw {
-    fn read(&mut self, offset: u64, out: &mut [u8]) -> Result<usize, Errno> {
+    fn read(&mut self, offset: u64, out: &mut [u8], _: bool) -> Result<usize, Errno> {
         self.0.read_at(offset, out).map_err(super::block_errno)
     }
 
@@ -158,6 +161,21 @@ fn progress(offset: u64, count: usize) -> Result<Progress, Errno> {
 }
 
 impl FileOps for Open {
+    fn readiness(&self) -> Option<Arc<dyn super::poll::Readiness>> {
+        match self {
+            Self::Device(session) => session.readiness(),
+            _ => None,
+        }
+    }
+
+    fn try_read(&mut self, offset: u64, out: &mut [u8]) -> Result<Progress, Errno> {
+        progress(offset, self.device()?.read(offset, out, true)?)
+    }
+
+    fn try_write(&mut self, offset: u64, _: bool, bytes: &[u8]) -> Result<Progress, Errno> {
+        progress(offset, self.device()?.write(offset, bytes, true)?)
+    }
+
     fn transfer_len(&self, offset: u64, write: bool, length: usize) -> Result<usize, Errno> {
         if let Self::Storage(raw) = self
             && !write
@@ -190,12 +208,12 @@ impl FileOps for Open {
     }
 
     fn read(&mut self, offset: u64, out: &mut [u8]) -> Result<Progress, Errno> {
-        progress(offset, self.device()?.read(offset, out)?)
+        progress(offset, self.device()?.read(offset, out, false)?)
     }
 
     fn write(&mut self, offset: u64, _: bool, bytes: &[u8]) -> Result<Progress, Errno> {
         // Devices have no regular-file EOF to append to.
-        progress(offset, self.device()?.write(offset, bytes)?)
+        progress(offset, self.device()?.write(offset, bytes, false)?)
     }
 
     fn seek(&mut self, current: u64, displacement: i64, whence: u8) -> Result<u64, Errno> {

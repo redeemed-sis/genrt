@@ -3,6 +3,7 @@
 #include "syscall.h"
 #include <sys/stat.h>
 #include <dirent.h>
+#include <poll.h>
 #include <stdio.h>
 #include <time.h>
 #include <unistd.h>
@@ -210,7 +211,7 @@ static int descriptors(void) {
         || dup2(alias, 1) != 1) return 1;
     if (fcntl(fd, F_GETFD) != FD_CLOEXEC || fcntl(alias, F_GETFD)
         || fcntl(fd, F_SETFD, 2) != -1 || errno != EINVAL
-        || fcntl(fd, F_GETFL) != -1 || errno != EINVAL
+        || fcntl(fd, F_GETFL) != O_RDONLY
         || fcntl(alias, F_SETFD, FD_CLOEXEC) || dup2(fd, alias) != alias
         || fcntl(alias, F_GETFD) || fcntl(fd, F_GETFD) != FD_CLOEXEC
         || genrt_syscall3(SYS_FCNTL, fd, GENRT_F_SETFD, 1L << 32) != -GENRT_EINVAL
@@ -265,8 +266,12 @@ static int directory_streams(void) {
         || genrt_syscall3(SYS_UNLINKAT, -1, (long)path, 1) != -GENRT_EINVAL
         || mkdirat(-1, "/readonly", 0755) != -1 || errno != EROFS
         || unlinkat(-1, "/bin/ls", 0) != -1 || errno != EROFS
-        || openat(-100, ".", O_DIRECTORY) != -1 || errno != EBADF
-        || openat(AT_FDCWD, ".", O_NONBLOCK) != -1 || errno != EINVAL) return 20;
+        || openat(-100, ".", O_DIRECTORY) != -1 || errno != EBADF) return 20;
+    fd = openat(AT_FDCWD, "bin/ls", O_RDONLY | O_NONBLOCK);
+    struct pollfd entries[] = {{fd, POLLIN | POLLOUT, 0}, {-3, POLLIN, 7}, {32, 0, 0}};
+    if (fd < 0 || fcntl(fd, F_GETFL) != (O_RDONLY | O_NONBLOCK)
+        || poll(entries, 3, -1) != 2 || entries[0].revents != (POLLIN | POLLOUT)
+        || entries[1].revents || entries[2].revents != POLLNVAL || close(fd)) return 20;
     fd = openat(AT_FDCWD, "bin/ls", O_RDONLY);
     if (fd < 0 || fdopendir(fd) || errno != ENOTDIR || fcntl(fd, F_GETFD)
         || openat(fd, ".", O_DIRECTORY) != -1 || errno != ENOTDIR

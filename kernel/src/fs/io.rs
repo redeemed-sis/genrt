@@ -8,6 +8,49 @@ use crate::{
     sync::Slot,
 };
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+pub(super) const O_APPEND: usize = 0o2000;
+pub(super) const O_NONBLOCK: usize = 0o4000;
+const MUTABLE: usize = O_APPEND | O_NONBLOCK;
+
+/// Access never changes. A single atomic snapshot selects the behavior of
+/// each transfer, even when another process changes flags through an alias.
+pub(super) struct Status {
+    read: bool,
+    write: bool,
+    bits: AtomicUsize,
+}
+
+impl Status {
+    pub(super) fn new(read: bool, write: bool, append: bool, nonblock: bool) -> Self {
+        let bits = (usize::from(append) * O_APPEND) | (usize::from(nonblock) * O_NONBLOCK);
+        Self {
+            read,
+            write,
+            bits: AtomicUsize::new(bits),
+        }
+    }
+
+    pub(super) fn get(&self) -> usize {
+        let mode = if !self.write {
+            0
+        } else if self.read {
+            2
+        } else {
+            1
+        };
+        mode | self.bits.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn set(&self, flags: usize) -> Result<(), Errno> {
+        if flags & !(3 | MUTABLE) != 0 || flags & 3 == 3 {
+            return Err(errno::EINVAL);
+        }
+        self.bits.store(flags & MUTABLE, Ordering::Relaxed);
+        Ok(())
+    }
+}
 
 /// Shared descriptor target. The outer Arc keeps every table slot one word.
 pub(crate) enum Descriptor {
@@ -18,6 +61,13 @@ pub(crate) enum Descriptor {
 }
 
 impl Descriptor {
+    pub(super) fn status(&self) -> &Status {
+        match self {
+            Self::Vfs(file) => &file.flags,
+            Self::Endpoint(endpoint) => &endpoint.flags,
+        }
+    }
+
     /// Notify private endpoints that the owning image has gone away.
     /// # Returns
     /// Nothing; invoked outside table locks, without allocation or blocking.
@@ -134,8 +184,7 @@ impl OpenDescription {
 /// Shared access policy, object and reusable staging for a non-VFS endpoint.
 pub(crate) struct Endpoint {
     object: Arc<dyn IoObject>,
-    read: bool,
-    write: bool,
+    flags: Status,
     inherit: bool,
     state: Slot<Box<OpenState>>,
 }
@@ -160,8 +209,7 @@ impl Endpoint {
     ) -> Result<Arc<Descriptor>, Errno> {
         Ok(Arc::new(Descriptor::Endpoint(Box::new(Self {
             object,
-            read,
-            write,
+            flags: Status::new(read, write, false, false),
             inherit,
             state: Slot::new(OpenState::new()?),
         }))))
@@ -200,6 +248,8 @@ pub(crate) struct IoTransaction<'a> {
     lease: Option<Box<OpenState>>,
     next: Option<u64>,
     transfer: Transfer,
+    append: bool,
+    nonblock: bool,
 }
 
 impl<'a> IoTransaction<'a> {
@@ -212,7 +262,8 @@ impl<'a> IoTransaction<'a> {
     /// Exclusive transaction; staging only grows beyond its retained capacity.
     /// Zero-byte reads and writes check permissions but acquire no lease.
     /// # Errors
-    /// Access, type or operation errors, or ENOMEM for staging growth.
+    /// Access, type or operation errors, EAGAIN for leased nonblocking
+    /// streams, or ENOMEM for staging growth.
     pub(crate) fn new(
         descriptor: &'a Descriptor,
         transfer: Transfer,
@@ -222,8 +273,8 @@ impl<'a> IoTransaction<'a> {
             Descriptor::Vfs(description) => Self::file(description, transfer, length),
             Descriptor::Endpoint(endpoint) => {
                 let read = match transfer {
-                    Transfer::Read if endpoint.read => true,
-                    Transfer::Write if endpoint.write => false,
+                    Transfer::Read if endpoint.flags.read => true,
+                    Transfer::Write if endpoint.flags.write => false,
                     Transfer::Readdir => return Err(errno::ENOTDIR),
                     _ => return Err(errno::EBADF),
                 };
@@ -253,14 +304,31 @@ impl<'a> IoTransaction<'a> {
     }
 
     fn acquire(target: Target<'a>, transfer: Transfer, length: usize) -> Result<Self, Errno> {
+        let (append, nonblock) = match target {
+            Target::File(file) => {
+                let flags = file.flags.get();
+                (
+                    flags & O_APPEND != 0,
+                    flags & O_NONBLOCK != 0 && file.readiness.is_some(),
+                )
+            }
+            Target::Endpoint(_) => (false, false),
+        };
         let mut tx = Self {
             target,
             transfer,
+            append,
+            nonblock,
             lease: None,
             next: None,
         };
         if length != 0 {
-            let state = tx.lease.insert(tx.target.slot().take());
+            let slot = tx.target.slot();
+            let state = tx.lease.insert(if nonblock {
+                slot.try_take().ok_or(errno::EAGAIN)?
+            } else {
+                slot.take()
+            });
             let length = if let Some(file) = &state.file
                 && transfer != Transfer::Readdir
             {
@@ -295,19 +363,24 @@ impl<'a> IoTransaction<'a> {
     /// # Returns
     /// Confirmed progress, staged for commit after copyout.
     /// # Errors
-    /// Backend errors or EIO for excess byte counts.
+    /// Backend errors (including EAGAIN for nonblocking streams with no
+    /// progress) or EIO for excess byte counts.
     pub(crate) fn execute(&mut self) -> Result<Progress, Errno> {
         let Some(state) = self.lease.as_deref_mut() else {
             return Ok(Progress { count: 0, next: 0 });
         };
         let progress = match self.target {
-            Target::File(description) => {
+            Target::File(_) => {
                 let file = state.file.as_deref_mut().expect("VFS description");
                 match self.transfer {
-                    Transfer::Read => file.read(state.offset, &mut state.buffer)?,
-                    Transfer::Write => {
-                        file.write(state.offset, description.flags.append, &state.buffer)?
+                    Transfer::Read if self.nonblock => {
+                        file.try_read(state.offset, &mut state.buffer)?
                     }
+                    Transfer::Write if self.nonblock => {
+                        file.try_write(state.offset, self.append, &state.buffer)?
+                    }
+                    Transfer::Read => file.read(state.offset, &mut state.buffer)?,
+                    Transfer::Write => file.write(state.offset, self.append, &state.buffer)?,
                     Transfer::Readdir => file.readdir(state.offset, &mut state.buffer)?,
                 }
             }

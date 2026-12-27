@@ -3,6 +3,54 @@
 mod devfs;
 mod procfs;
 
+#[test]
+fn shared_status_and_stream_observation_do_not_lease_staging() {
+    use super::{
+        io::{O_APPEND, O_NONBLOCK},
+        poll::{IN, OUT},
+    };
+    let (ns, _, _) = fixture();
+    let rw = OpenFlags {
+        read: true,
+        write: true,
+        ..OpenFlags::default()
+    };
+    let control = open(&ns, b"/m/stream-control", rw);
+    write(control.clone(), b"enable");
+    let file = descriptor(&ns, b"/m/stream", rw);
+    let other = descriptor(&ns, b"/m/stream", rw);
+    let mut table = FdTable::new();
+    table
+        .install_with_flags(&mut Some(file.clone()), true)
+        .unwrap();
+    let dup = table.dup(0).unwrap();
+    let child = table.for_fork();
+    let alias = child.get(dup).unwrap();
+    alias.status().set(O_NONBLOCK | O_APPEND | 1).unwrap();
+    assert_eq!(file.status().get(), 2 | O_NONBLOCK | O_APPEND);
+    assert_eq!(other.status().get(), 2);
+    assert!(table.cloexec(0, None).unwrap());
+    assert!(!table.cloexec(dup, None).unwrap());
+
+    let description = table_vfs(&table, 0);
+    let source = description.readiness.as_ref().unwrap();
+    let mut tx = Transaction::new(&file, Transfer::Read, 1).unwrap();
+    assert_eq!(source.events(), 0);
+    assert!(matches!(
+        Transaction::new(&alias, Transfer::Read, 1),
+        Err(errno::EAGAIN)
+    ));
+    write(control, b"supply");
+    let (_, counts) = crate::test_arch_stubs::allocations(|| {
+        assert_eq!(source.events(), IN | OUT);
+        assert_eq!(tx.execute().unwrap().count, 1);
+        assert_eq!(tx.buffer(), b"a");
+        assert_eq!(source.events(), IN | OUT);
+        drop(tx);
+    });
+    assert_eq!(counts, (0, 0, 0));
+}
+
 use super::{
     backend::*,
     fd::FdTable,

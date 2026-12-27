@@ -58,6 +58,13 @@ impl<T> Slot<T> {
         }
     }
 
+    /// Attempt a single ownership transfer without registering a waiter.
+    /// # Returns
+    /// The value to return via put, or None if leased. No allocation or sleep.
+    pub(crate) fn try_take(&self) -> Option<T> {
+        self.available.lock().take()
+    }
+
     /// Take ownership, sleeping without a guard until the transfer succeeds.
     /// The caller must put the value back on all paths unless destroying the slot.
     /// # Returns
@@ -65,7 +72,7 @@ impl<T> Slot<T> {
     pub(crate) fn take(&self) -> T {
         let mut value = None;
         self.waiters.wait_until(|| {
-            value = self.available.lock().take();
+            value = self.try_take();
             value.is_some()
         });
         value.unwrap()

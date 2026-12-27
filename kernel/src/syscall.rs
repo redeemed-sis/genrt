@@ -61,7 +61,7 @@ pub const SYS_OPENAT: usize = 33;
 pub const SYS_MKDIRAT: usize = 34;
 /// Remove a file or empty directory relative to a directory descriptor or cwd.
 pub const SYS_UNLINKAT: usize = 35;
-/// Query or update descriptor-local close-on-exec flags.
+/// Query or update slot-local close-on-exec or shared file status flags.
 pub const SYS_FCNTL: usize = 36;
 /// Move or replace a binding relative to two directory descriptors.
 pub const SYS_RENAMEAT: usize = 37;
@@ -73,6 +73,8 @@ pub const SYS_FTRUNCATE: usize = 39;
 pub const SYS_SYNC: usize = 40;
 /// Synchronize and detach an unused runtime mount by target path.
 pub const SYS_UMOUNT: usize = 41;
+/// Observe descriptor readiness, optionally waiting with a signed ms timeout.
+pub const SYS_POLL: usize = 42;
 
 const CLOCK_MONOTONIC: isize = 1;
 const TIMER_ABSTIME: usize = 1;
@@ -182,7 +184,7 @@ fn dispatch_other(
         }
         SYS_RENAMEAT | SYS_TRUNCATE | SYS_FTRUNCATE | SYS_SYNC | SYS_FSYNC | SYS_MOUNT
         | SYS_UMOUNT | SYS_OPENAT | SYS_MKDIRAT | SYS_UNLINKAT | SYS_FCNTL | SYS_LSEEK
-        | SYS_UART_RAW_OPEN | SYS_FSTAT | SYS_FSTATAT | SYS_FACCESSAT => {
+        | SYS_UART_RAW_OPEN | SYS_FSTAT | SYS_FSTATAT | SYS_FACCESSAT | SYS_POLL => {
             fs::call::dispatch(context, request);
             Ok(())
         }

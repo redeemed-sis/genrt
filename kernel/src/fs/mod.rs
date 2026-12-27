@@ -8,6 +8,7 @@ pub mod initramfs;
 mod inode;
 pub(crate) mod io;
 mod mounts;
+pub mod poll;
 pub mod procfs;
 pub mod ramfs;
 pub(crate) mod read;

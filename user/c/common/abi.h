@@ -8,6 +8,7 @@
 /* The raw ABI uses Linux numbers. Picolibc uses its own errno table. */
 static inline int genrt_errno(int code) {
     switch (code) {
+        case GENRT_EAGAIN: return EAGAIN;
         case GENRT_ENAMETOOLONG: return ENAMETOOLONG;
         case GENRT_ENOSYS: return ENOSYS;
         case GENRT_ENOTEMPTY: return ENOTEMPTY;
@@ -25,7 +26,8 @@ static inline long genrt_result(long value) {
 }
 
 static inline int genrt_open_flags(int flags) {
-    const int supported = O_ACCMODE | O_CREAT | O_EXCL | O_TRUNC | O_APPEND | O_DIRECTORY | O_CLOEXEC;
+    const int supported = O_ACCMODE | O_CREAT | O_EXCL | O_TRUNC | O_APPEND
+                          | O_NONBLOCK | O_DIRECTORY | O_CLOEXEC;
     if ((flags & ~supported) || (flags & O_ACCMODE) == O_ACCMODE)
         return -GENRT_EINVAL;
     int raw = (flags & O_ACCMODE) == O_RDONLY ? 0 : (flags & O_ACCMODE) == O_WRONLY ? 1 : 2;
@@ -33,9 +35,17 @@ static inline int genrt_open_flags(int flags) {
     if (flags & O_EXCL) raw |= 0200;
     if (flags & O_TRUNC) raw |= 01000;
     if (flags & O_APPEND) raw |= 02000;
+    if (flags & O_NONBLOCK) raw |= 04000;
     if (flags & O_DIRECTORY) raw |= 0200000;
     if (flags & O_CLOEXEC) raw |= 02000000;
     return raw;
+}
+
+static inline int genrt_status_flags(int raw) {
+    int flags = (raw & 3) == 0 ? O_RDONLY : (raw & 3) == 1 ? O_WRONLY : O_RDWR;
+    if (raw & 02000) flags |= O_APPEND;
+    if (raw & 04000) flags |= O_NONBLOCK;
+    return flags;
 }
 
 static inline int genrt_clock_id(clockid_t id) {

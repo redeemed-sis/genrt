@@ -12,19 +12,19 @@ struct Probe {
 struct Session(Arc<Probe>, u8);
 
 impl Device for Probe {
-    fn open(self: Arc<Self>, _: Access) -> Result<Box<dyn DeviceFile>, isize> {
+    fn open(self: Arc<Self>, _: Access, _: bool) -> Result<Box<dyn DeviceFile>, isize> {
         self.opens.fetch_add(1, SeqCst);
         Ok(Box::new(Session(self, 0)))
     }
 }
 
 impl DeviceFile for Session {
-    fn read(&mut self, _: u64, out: &mut [u8]) -> Result<usize, isize> {
+    fn read(&mut self, _: u64, out: &mut [u8], _: bool) -> Result<usize, isize> {
         out.fill(self.1);
         Ok(out.len())
     }
 
-    fn write(&mut self, _: u64, bytes: &[u8]) -> Result<usize, isize> {
+    fn write(&mut self, _: u64, bytes: &[u8], _: bool) -> Result<usize, isize> {
         self.1 = bytes[0];
         Ok(1)
     }

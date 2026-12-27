@@ -127,6 +127,8 @@ pub(crate) struct OpenFlags {
     pub(crate) truncate: bool,
     /// Select EOF and perform each write atomically across all opens.
     pub(crate) append: bool,
+    /// Do not wait for readiness when opening a stream.
+    pub(crate) nonblock: bool,
     /// Require a directory target.
     pub(crate) directory: bool,
 }
@@ -261,6 +263,19 @@ pub(super) trait Backend: Send + Sync + Sized + 'static {
 /// Typed per-open object, erased only after construction. Drop releases local
 /// resources without I/O. Each method borrows the OFD's exclusive staging.
 pub(super) trait FileOps: Send + 'static {
+    // Called once on open, before the exclusive state moves into the OFD.
+    // Synchronous files use ordinary I/O regardless of O_NONBLOCK.
+    fn readiness(&self) -> Option<Arc<dyn super::poll::Readiness>> {
+        None
+    }
+    // Pollable sessions must provide the supported directions. A transient
+    // lack of progress returns EAGAIN, never a fallback to blocking I/O.
+    fn try_read(&mut self, _offset: u64, _out: &mut [u8]) -> Result<Progress, Errno> {
+        Err(errno::ENOTSUP)
+    }
+    fn try_write(&mut self, _offset: u64, _append: bool, _bytes: &[u8]) -> Result<Progress, Errno> {
+        Err(errno::ENOTSUP)
+    }
     // Admission before staging growth. Reads may be short; reject rather
     // than clip writes so a provider never receives a partial command.
     fn transfer_len(&self, _offset: u64, _write: bool, requested: usize) -> Result<usize, Errno> {

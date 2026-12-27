@@ -42,9 +42,12 @@
 #define SYS_FTRUNCATE 39
 #define SYS_SYNC 40
 #define SYS_UMOUNT 41
+#define SYS_POLL 42 /* struct pollfd * (8-byte entries), nfds, sign-extended int ms */
 
 #define GENRT_F_GETFD 1
 #define GENRT_F_SETFD 2
+#define GENRT_F_GETFL 3
+#define GENRT_F_SETFL 4
 #define GENRT_FD_CLOEXEC 1
 #define GENRT_AT_REMOVEDIR 0x200
 

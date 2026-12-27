@@ -15,13 +15,13 @@ struct Rendezvous {
 }
 
 impl Device for Rendezvous {
-    fn open(self: Arc<Self>, _: Access) -> Result<Box<dyn DeviceFile>, Errno> {
+    fn open(self: Arc<Self>, _: Access, _: bool) -> Result<Box<dyn DeviceFile>, Errno> {
         Ok(Box::new(self))
     }
 }
 
 impl DeviceFile for Arc<Rendezvous> {
-    fn read(&mut self, _: u64, out: &mut [u8]) -> Result<usize, Errno> {
+    fn read(&mut self, _: u64, out: &mut [u8], _: bool) -> Result<usize, Errno> {
         #[cfg(not(test))]
         super::assert_task_callback();
         if !self.ready.wait_timeout(5 * crate::time::counter_freq_hz()) {
@@ -31,7 +31,7 @@ impl DeviceFile for Arc<Rendezvous> {
         Ok(1)
     }
 
-    fn write(&mut self, _: u64, bytes: &[u8]) -> Result<usize, Errno> {
+    fn write(&mut self, _: u64, bytes: &[u8], _: bool) -> Result<usize, Errno> {
         if !self.ready.reader_blocked_for_test() {
             return Err(errno::EAGAIN);
         }
@@ -46,13 +46,13 @@ struct ReadOnlyBlock;
 const DATA: &[u8] = b"genrt";
 
 impl Device for ReadOnlyBlock {
-    fn open(self: Arc<Self>, _: Access) -> Result<Box<dyn DeviceFile>, Errno> {
+    fn open(self: Arc<Self>, _: Access, _: bool) -> Result<Box<dyn DeviceFile>, Errno> {
         Ok(Box::new(Self))
     }
 }
 
 impl DeviceFile for ReadOnlyBlock {
-    fn read(&mut self, offset: u64, out: &mut [u8]) -> Result<usize, Errno> {
+    fn read(&mut self, offset: u64, out: &mut [u8], _: bool) -> Result<usize, Errno> {
         let data = DATA.get(offset as usize..).unwrap_or_default();
         let count = data.len().min(out.len());
         out[..count].copy_from_slice(&data[..count]);

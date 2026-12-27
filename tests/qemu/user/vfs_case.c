@@ -8,6 +8,7 @@
 #include <genrt/errno.h>
 #include <sys/sysmacros.h>
 #include <dirent.h>
+#include <poll.h>
 #include <unistd.h>
 #include <time.h>
 
@@ -141,8 +142,10 @@ static int paths(void) {
     CHECK(fd >= 3 && FAILS(getdents64(fd, cwd, sizeof(cwd)), ENOTDIR) && close(fd) == 0);
     fd = open(A, O_DIRECTORY);
     CHECK(fd >= 3);
-    const char *names[] = {"dynamic", "errors", "open-error", "pending", "pending-control", "stats", "sub"};
-    for (unsigned i = 0; i < 7; i++) CHECK(entry(fd, names[i], i + 1, i == 6 ? GENRT_DT_DIR : GENRT_DT_REG) == 0);
+    const char *names[] = {"dynamic", "errors", "open-error", "pending", "pending-control",
+                          "stats", "stream", "stream-control", "sub"};
+    for (unsigned i = 0; i < sizeof(names) / sizeof(*names); i++)
+        CHECK(entry(fd, names[i], i + 1, !strcmp(names[i], "sub") ? GENRT_DT_DIR : GENRT_DT_REG) == 0);
     CHECK(getdents64(fd, cwd, sizeof(cwd)) == 0 && close(fd) == 0);
     return 0;
 }
@@ -225,6 +228,8 @@ static int devfs(void) {
     CHECK(FAILS(execve(ch, NULL, NULL), EACCES));
 
     int fd = open(blk, O_RDONLY), independent = open(blk, O_RDONLY);
+    struct pollfd disk = {fd, POLLIN | POLLOUT, 0};
+    CHECK(poll(&disk, 1, 0) == 1 && disk.revents == (POLLIN | POLLOUT));
     CHECK(fd >= 3 && independent >= 3 && fstat(fd, &st) == 0 && !memcmp(&b, &st, sizeof b));
     CHECK(read(fd, bytes, 1) == 1 && bytes[0] == 'g');
     CHECK(read(independent, bytes, 1) == 1 && bytes[0] == 'g');
@@ -735,10 +740,13 @@ static int pending(void) {
     return 0;
 }
 
+#include "poll_case.h"
+
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
     if (!strcmp(argv[1], "mount-paths")) return paths();
     if (!strcmp(argv[1], "devfs")) return devfs();
+    if (!strcmp(argv[1], "poll")) return poll_case();
     if (!strcmp(argv[1], "procfs")) return procfs();
     if (!strcmp(argv[1], "generated-instances")) return generated();
     if (!strcmp(argv[1], "writable-io")) return writable();

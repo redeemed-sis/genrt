@@ -2,7 +2,7 @@
 use super::{
     backend::{Kind, OpenFlags},
     fd::open,
-    io::{Descriptor, IoTransaction, Transfer},
+    io::{Descriptor, IoTransaction, O_APPEND, O_NONBLOCK, Transfer},
     mounts::mount,
     read::read_file,
     vfs::{Location, MutationKind, namespace},
@@ -23,6 +23,8 @@ const AT_FDCWD: isize = -100;
 const AT_REMOVEDIR: usize = 0x200;
 const F_GETFD: usize = 1;
 const F_SETFD: usize = 2;
+const F_GETFL: usize = 3;
+const F_SETFL: usize = 4;
 const FD_CLOEXEC: usize = 1;
 
 mod metadata;
@@ -32,7 +34,7 @@ mod tests;
 fn flags(raw: usize) -> Result<OpenFlags, Errno> {
     const O_CREAT: usize = 0o100;
     const O_EXCL: usize = 0o200;
-    const ALLOWED: usize = 3 | O_CREAT | O_EXCL | 0o1000 | 0o2000 | 0o200000;
+    const ALLOWED: usize = 3 | O_CREAT | O_EXCL | 0o1000 | O_APPEND | O_NONBLOCK | 0o200000;
     if raw & !ALLOWED != 0 || raw & 3 == 3 || raw & O_EXCL != 0 && raw & O_CREAT == 0 {
         return Err(errno::EINVAL);
     }
@@ -42,7 +44,8 @@ fn flags(raw: usize) -> Result<OpenFlags, Errno> {
         create: raw & O_CREAT != 0,
         exclusive: raw & O_EXCL != 0,
         truncate: raw & 0o1000 != 0,
-        append: raw & 0o2000 != 0,
+        append: raw & O_APPEND != 0,
+        nonblock: raw & O_NONBLOCK != 0,
         directory: raw & 0o200000 != 0,
     })
 }
@@ -80,10 +83,16 @@ fn execute(context: &mut ActiveContext<'_>, request: SyscallRequest) -> Result<u
             let endpoint = console::open_raw(request.arg(0), request.arg(1), request.arg(2))?;
             process::install_current_fd(&mut Some(endpoint), false)
         }
+        SYS_POLL => super::poll::poll(request.arg(0), request.arg(1), request.arg(2)),
         SYS_FCNTL => {
             let fd = request.arg(0);
             match request.arg(1) {
                 F_GETFD => Ok(usize::from(process::current_fd_cloexec(fd, None)?)),
+                F_GETFL => Ok(process::current_fd(fd)?.status().get()),
+                F_SETFL => {
+                    process::current_fd(fd)?.status().set(request.arg(2))?;
+                    Ok(0)
+                }
                 F_SETFD if request.arg(2) & !FD_CLOEXEC == 0 => {
                     process::current_fd_cloexec(fd, Some(request.arg(2) != 0))?;
                     Ok(0)

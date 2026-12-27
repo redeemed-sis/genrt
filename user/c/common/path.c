@@ -1,4 +1,5 @@
 #include <stdarg.h>
+#include <poll.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -95,16 +96,34 @@ int open(const char *path, int flags, ...) {
     return openat(AT_FDCWD, path, flags, mode);
 }
 
+_Static_assert(sizeof(struct pollfd) == 8 && offsetof(struct pollfd, fd) == 0
+               && offsetof(struct pollfd, events) == 4 && offsetof(struct pollfd, revents) == 6
+               && sizeof(nfds_t) == 8 && sizeof(int) == 4 && sizeof(short) == 2, "poll ABI");
+
+int poll(struct pollfd *fds, nfds_t nfds, int timeout) {
+    return genrt_result(genrt_syscall3(SYS_POLL, (long)fds, (long)nfds, timeout));
+}
+
 int fcntl(int fd, int cmd, ...) {
     if (cmd == F_GETFD) {
         long flags = genrt_result(genrt_syscall2(SYS_FCNTL, fd, GENRT_F_GETFD));
         return flags > 0 ? FD_CLOEXEC : (int)flags;
     }
-    if (cmd != F_SETFD) return genrt_result(-GENRT_EINVAL);
+    if (cmd == F_GETFL) {
+        long flags = genrt_result(genrt_syscall2(SYS_FCNTL, fd, GENRT_F_GETFL));
+        return flags < 0 ? -1 : genrt_status_flags((int)flags);
+    }
+    if (cmd != F_SETFD && cmd != F_SETFL) return genrt_result(-GENRT_EINVAL);
     va_list args;
     va_start(args, cmd);
     int flags = va_arg(args, int);
     va_end(args);
+    if (cmd == F_SETFL) {
+        int raw = genrt_open_flags(flags);
+        if (raw < 0 || flags & ~(O_ACCMODE | O_APPEND | O_NONBLOCK))
+            return genrt_result(-GENRT_EINVAL);
+        return genrt_result(genrt_syscall3(SYS_FCNTL, fd, GENRT_F_SETFL, raw));
+    }
     if (flags & ~FD_CLOEXEC) return genrt_result(-GENRT_EINVAL);
     return genrt_result(genrt_syscall3(SYS_FCNTL, fd, GENRT_F_SETFD,
                                       flags ? GENRT_FD_CLOEXEC : 0));

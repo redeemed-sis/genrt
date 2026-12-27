@@ -18,7 +18,9 @@ int main(void) {
     CHECK(genrt_open_flags(O_DIRECTORY) == 0200000);
     CHECK(genrt_open_flags(O_CREAT | O_WRONLY | O_APPEND) == 02101);
     CHECK(genrt_open_flags(O_RDWR | O_CREAT | O_TRUNC | O_EXCL) == 01302);
-    CHECK(genrt_open_flags(O_NONBLOCK) == -GENRT_EINVAL);
+    CHECK(genrt_open_flags(O_NONBLOCK) == 04000);
+    CHECK(genrt_status_flags(06002) == (O_RDWR | O_APPEND | O_NONBLOCK));
+    CHECK(genrt_errno(GENRT_EAGAIN) == EAGAIN);
     CHECK(genrt_clock_id(CLOCK_MONOTONIC) == 1 && genrt_clock_id(77) < 0);
     CHECK(genrt_sleep_flags(0) == 0 && genrt_sleep_flags(TIMER_ABSTIME) == 1);
     CHECK(genrt_sleep_flags(32) < 0);

@@ -1,7 +1,8 @@
 //! Descriptor tables and shared open descriptions.
 use super::{
     backend::{Kind, OpenFlags},
-    io::{Descriptor, OpenState},
+    io::{Descriptor, OpenState, Status},
+    poll::Readiness,
     vfs::{Location, Namespace},
 };
 use crate::{
@@ -18,8 +19,9 @@ const _: () = assert!(MAX_FDS <= u32::BITS as usize);
 pub(crate) struct OpenDescription {
     // Release private state while the namespace binding is still pinned.
     pub(super) state: Slot<Box<OpenState>>,
+    pub(super) readiness: Option<Arc<dyn Readiness>>,
     location: Location,
-    pub(super) flags: OpenFlags,
+    pub(super) flags: Status,
 }
 
 impl OpenDescription {
@@ -301,10 +303,12 @@ fn open_resolved(
     if flags.truncate && !created {
         file.truncate(0)?;
     }
+    let readiness = file.readiness();
     state.file = Some(file);
     Ok(Arc::new(OpenDescription {
         location,
-        flags,
+        readiness,
+        flags: Status::new(flags.read, flags.write, flags.append, flags.nonblock),
         state: Slot::new(state),
     }))
 }
