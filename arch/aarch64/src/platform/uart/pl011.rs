@@ -196,7 +196,7 @@ mod qemu_runtime {
     static UART_INIT_STATE: AtomicU8 = AtomicU8::new(UART_UNINITIALIZED);
     static PL011_BASE: AtomicUsize = AtomicUsize::new(0);
 
-    /// Publish the UART MMIO alias before runtime console use.
+    /// Publish and initialize PL011 before runtime console use.
     ///
     /// # Arguments
     /// * `range` - Exact decoded PL011 registers, validated within the Device map.
@@ -208,6 +208,8 @@ mod qemu_runtime {
         if range.is_present() {
             PL011_BASE.store(phys_to_hva(range.start as usize), Ordering::Release);
             UART_INIT_STATE.store(UART_UNINITIALIZED, Ordering::Release);
+            // Make early diagnostics possible without lazy init on a fatal path.
+            init_once();
         }
     }
 
@@ -326,6 +328,9 @@ mod qemu_runtime {
     /// Returns nothing; drops the byte when unconfigured. Polls at most
     /// `MAX_TX_SPINS` times, allocates nothing, and does not yield.
     pub(crate) fn putc_polled(c: u8) {
+        if UART_INIT_STATE.load(Ordering::Acquire) != UART_READY {
+            return;
+        }
         let base = PL011_BASE.load(Ordering::Acquire);
         if base == 0 {
             return;

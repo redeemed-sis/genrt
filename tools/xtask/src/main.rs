@@ -4,6 +4,7 @@ mod disk;
 mod dist;
 mod hardware;
 mod initramfs;
+mod panic_policy;
 mod picolibc;
 mod product;
 mod product_contract;

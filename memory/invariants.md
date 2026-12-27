@@ -427,6 +427,10 @@ Changes that invalidate one require architecture review and an ADR.
   bounded user-copy layer.
 - Lower-EL faults are isolated to the attributed process when process ownership
   is known. Kernel faults remain fatal.
+- [Fatal recovery](decisions/ADR-0106-panic-recovery.md) claims terminal power
+  ownership before emergency output. Never service, cancel or rearm a fatal
+  watchdog. Losing CPUs park without waiting for peers. Keep this path free
+  of allocation, blocking locks, scheduler and interrupt dependencies.
 
 ## Testing and releases
 

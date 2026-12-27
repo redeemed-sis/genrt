@@ -69,6 +69,13 @@ fn power_result(status: i64) -> i64 {
     }
 }
 
+/// Check whether a firmware reset conduit is available during early boot.
+/// # Returns
+/// True after topology publication with a supported conduit. Never waits or allocates.
+pub(crate) fn reset_available() -> bool {
+    super::cpu::psci_conduit().is_some()
+}
+
 fn call(function_id: u64, arg0: u64, arg1: u64, arg2: u64) -> i64 {
     let Some(conduit) = super::cpu::psci_conduit() else {
         return PSCI_NOT_SUPPORTED;

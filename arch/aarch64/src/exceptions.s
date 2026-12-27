@@ -16,8 +16,8 @@
 // calling Rust. The extra 8 bytes are padding below the saved TrapFrame.
 //
 // Fatal exception contract:
-// - before saving a fatal TrapFrame we switch to a dedicated emergency stack;
-// - original x0/x1/sp are preserved through system registers and restored into the frame;
+// - switch to a private stack before writing the fatal frame or claiming reset;
+// - preserve x0/x1 in scratch system registers and the interrupted SP in x0;
 // - this avoids saving the fatal frame on a potentially corrupted current stack.
 
 .set TF_X0,    0
@@ -137,7 +137,8 @@
 
 .macro SAVE_FATAL_TRAPFRAME
     sub sp, sp, #TF_STACK_SIZE
-    mrs x0, TPIDR_EL1
+    str x0, [sp, #TF_SP]
+    mrs x0, TPIDR_EL0
     mrs x1, TPIDRRO_EL0
     stp x0,  x1,  [sp, #TF_X0]
     stp x2,  x3,  [sp, #TF_X2]
@@ -156,8 +157,6 @@
     stp x28, x29, [sp, #TF_X28]
     str x30,      [sp, #TF_X30]
 
-    mrs x9, TPIDR_EL0
-    str x9, [sp, #TF_SP]
     add x9, sp, #TF_STACK_SIZE
     str x9, [sp, #TF_KERNEL_SP]
     mrs x9, ELR_EL1
@@ -166,36 +165,23 @@
     str x9, [sp, #TF_SPSR]
 .endm
 
-.macro FATAL_VECTOR vec_id
+.equ FATAL_STACK_SHIFT, 13
+.macro FATAL_VECTOR vec_id, lower=0
     msr daifset, #0xf
-    msr TPIDR_EL1, x0
-    msr TPIDRRO_EL0, x1
-    mov x0, sp
     msr TPIDR_EL0, x0
-
-    adrp x0, __fatal_exception_stack_top
-    add  x0, x0, :lo12:__fatal_exception_stack_top
-    mov sp, x0
-
-    SAVE_FATAL_TRAPFRAME
-    mov x0, #\vec_id
-    mov x1, sp
-    bl exception_entry
-1:
-    wfe
-    b 1b
-.endm
-
-.macro FATAL_LOWER_VECTOR vec_id
-    msr daifset, #0xf
-    msr TPIDR_EL1, x0
     msr TPIDRRO_EL0, x1
+    // TPIDR_EL1 is logical index + 1. Only one CPU at a time can be
+    // unbound: CPU0 starts each secondary after its predecessor is online.
+    mrs x0, TPIDR_EL1
+    adrp x1, __fatal_unbound_stack_top
+    add x1, x1, :lo12:__fatal_unbound_stack_top
+    add x1, x1, x0, lsl #FATAL_STACK_SHIFT
+    .if \lower
     mrs x0, SP_EL0
-    msr TPIDR_EL0, x0
-
-    adrp x0, __fatal_exception_stack_top
-    add  x0, x0, :lo12:__fatal_exception_stack_top
-    mov sp, x0
+    .else
+    mov x0, sp
+    .endif
+    mov sp, x1
 
     SAVE_FATAL_TRAPFRAME
     mov x0, #\vec_id
@@ -287,22 +273,22 @@ trap_lower_el_aarch64_irq:
     LOWER_IRQ_VECTOR
 
 trap_lower_el_aarch64_fiq:
-    FATAL_LOWER_VECTOR 10
+    FATAL_VECTOR 10, 1
 
 trap_lower_el_aarch64_serror:
-    FATAL_LOWER_VECTOR 11
+    FATAL_VECTOR 11, 1
 
 trap_lower_el_aarch32_sync:
-    FATAL_LOWER_VECTOR 12
+    FATAL_VECTOR 12, 1
 
 trap_lower_el_aarch32_irq:
-    FATAL_LOWER_VECTOR 13
+    FATAL_VECTOR 13, 1
 
 trap_lower_el_aarch32_fiq:
-    FATAL_LOWER_VECTOR 14
+    FATAL_VECTOR 14, 1
 
 trap_lower_el_aarch32_serror:
-    FATAL_LOWER_VECTOR 15
+    FATAL_VECTOR 15, 1
 
 // x0 = outgoing continuation (null on first entry / exit), x1 = incoming.
 // IRQs stay masked. The selected stack resumes its own switch call or, on
@@ -392,6 +378,6 @@ trap_restore_gprs_and_eret:
 
 .section .bss.fatal_exception_stack, "aw", %nobits
 .align 12
-__fatal_exception_stack:
-    .space 4096
-__fatal_exception_stack_top:
+    .space (1 << FATAL_STACK_SHIFT)
+__fatal_unbound_stack_top:
+    .space GENRT_CPU_CAPACITY << FATAL_STACK_SHIFT

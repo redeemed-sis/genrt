@@ -1,0 +1,7 @@
+# Build-time fatal policy. Use action = "halt" without timeout_ms to debug.
+[raspberrypi-3b-plus]
+action = "reboot"
+timeout_ms = 3000
+
+[qemu-virt]
+action = "halt"

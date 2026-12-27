@@ -36,6 +36,36 @@ cargo xtask test-aarch64 --case smp-boot
 `--list` also shows `wake-profile-contract`. That diagnostic case is opt-in;
 listing it does not mean an ordinary CI or release run used instrumentation.
 
+## Fatal recovery
+
+`cargo test -p xtask --locked` exercises the [power and ownership checks](../tests/arch/README.md).
+The normal QEMU matrix covers process-local EL0 faults and explicit reboot
+and poweroff. Use a separate negative run for a panic, never a successful
+test-case expectation:
+
+```bash
+cargo xtask test-aarch64 --case kernel-contract
+cargo xtask qemu-cmd --arch aarch64 \
+  --initramfs tests/qemu/fixtures/initramfs/fixtures/known-content
+```
+
+Run the printed command without `-S -s` under a host timeout. The last
+kernel build must still be the test-enabled kernel. With the default QEMU
+`halt` policy the bogus archive must produce one kernel `ABORT|kernel|PANIC`
+protocol record and no reboot. The timeout stops a parked guest; it is not
+a passing exit code. For a separate reset check, set the [QEMU policy](../arch/aarch64/platform/panic.toml)
+to `reboot` with `timeout_ms = 1000`, rebuild, and repeat with
+`-action reboot=shutdown,shutdown=poweroff` replacing the printed action.
+Expect the abort followed by a reset request. Restore the policy and rebuild.
+
+For an SMP diagnostic, use the four-CPU `smp-userspace-contract` ELF, DTB
+and CPIO. In [GDB](development/debugging.md) stop at `kernel_init_thread`
+before the first EL0 launch. Set `thread apply all set $pc=0` and break at
+`*exception_entry`. Each CPU must enter on a distinct SP and only one owner
+reports the instruction abort. This is a throwaway guest, not a change to
+the production kernel. Verify [Pi recovery](../arch/aarch64/platform/raspberrypi-3b-plus/README.md#panic-recovery)
+on hardware separately.
+
 ## Test layers
 
 `vfs-contract` uses a four-CPU kernel with the `qemu-test-vfs` feature and a
@@ -516,8 +546,9 @@ In `fpsimd::init_local` stop immediately after `mrs Xn, ID_AA64PFR0_EL1`.
 In the destination register set bits 23:16 to ones (for example,
 `set $x8 = $x8 | 0xff0000` if the compiler chose X8). CPU0 must stop before
 `kernel_main`. In a separate SMP run skip the first hit and inject on a
-secondary; it must call `kernel_fail_secondary_cpu_startup` instead of
-`kernel_secondary_main`. This injects the reported features, not a CPU model.
+secondary; it must publish `kernel_fail_secondary_cpu_startup` and enter
+fatal recovery instead of `kernel_secondary_main`. This injects the reported
+features, not a CPU model.
 
 ### Physical comparison for issue 33
 

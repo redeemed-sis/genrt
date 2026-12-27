@@ -234,7 +234,7 @@ pub(crate) fn try_write_fmt(args: fmt::Arguments<'_>) -> bool {
 pub fn emergency_write(args: fmt::Arguments<'_>) {
     EMERGENCY_WRITERS.fetch_add(1, Ordering::SeqCst);
     invalidate_raw_uart();
-    console_init_once();
+    // Initialization may be the code we interrupted. Never wait for it.
     let _ = EmergencyWriter.write_fmt(args);
     console_tx_barrier();
     EMERGENCY_WRITERS.fetch_sub(1, Ordering::SeqCst);

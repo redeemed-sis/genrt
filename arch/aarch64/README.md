@@ -211,6 +211,18 @@ Current-EL synchronous exceptions are fatal; lower-EL SVC dispatches userspace
 syscalls. Lower-EL frames save `SP_EL0` while retaining a valid EL1 kernel stack.
 Restore selects EL1 or EL0 from SPSR mode bits and returns with `eret`.
 
+[Terminal ownership](src/terminal.rs) serializes explicit power requests
+and fatal recovery. [Pi](platform/raspberrypi-3b-plus/README.md#panic-recovery)
+arms PM before emergency UART output. QEMU virt halts by default. With
+`reboot`, it sets a counter deadline on entry, reports, then polls any
+remaining time and invokes PSCI. No PSCI conduit or a failed reset means
+halt. Unlike a hardware watchdog this requires the owner to reach finish.
+
+Fatal vectors save the interrupted SP and registers on private 8 KiB stacks,
+before any Rust ownership check. `TPIDR_EL1` selects the bound CPU's stack;
+zero selects a distinct early stack because only one CPU is ever entering
+before binding. The ordinary IRQ and SVC stack paths are unchanged.
+
 Successful lower-EL SVC dispatch does not read FAR or copy a diagnostic frame.
 Synchronous faults and unknown syscall numbers enter a cold helper that logs
 the original live frame before process termination. Unknown

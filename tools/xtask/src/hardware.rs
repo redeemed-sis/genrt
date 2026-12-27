@@ -95,7 +95,9 @@ fn build_inner(
     let dtb = elf.with_extension("dtb");
     let image = elf.with_extension("itb");
 
-    run(Command::new("cargo")
+    let mut cargo = Command::new("cargo");
+    crate::panic_policy::configure(&mut cargo, true)?;
+    run(cargo
         .args(["build", "--locked", "--release", "-p", "genrt-arch-aarch64"])
         .args(["--target", AARCH64_TARGET, "--no-default-features"])
         .args([

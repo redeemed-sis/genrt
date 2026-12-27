@@ -20,6 +20,7 @@ mod interrupts;
 mod mmio;
 mod mmu;
 mod platform;
+mod terminal;
 mod timer;
 mod trap_frame;
 
@@ -30,8 +31,10 @@ global_asm!(
 );
 global_asm!(
     ".equ GENRT_WAKE_PROFILE, {wake_profile}",
+    ".equ GENRT_CPU_CAPACITY, {cpu_capacity}",
     include_str!("exceptions.s"),
     wake_profile = const cfg!(feature = "wake-profile") as u32,
+    cpu_capacity = const platform::CPU_CAPACITY,
 );
 
 /// Ordered shared physical-counter read for the optional diagnostic profiler.
@@ -146,6 +149,8 @@ pub extern "C" fn rust_entry(boot_mmu_params_pa: usize, bootstrap_slot: usize) -
     let (dtb_pa, dtb_size) = platform::dtb_from_boot_params(boot_platform_params);
     let dtb_va = mmu::phys_to_hva(dtb_pa);
     let platform_info = platform::info_from_boot_params(boot_platform_params);
+    #[cfg(feature = "platform-raspberrypi-3b-plus")]
+    platform::pi_power::publish_mapping(platform_info.device_mmio);
     let dtb = unsafe { core::slice::from_raw_parts(dtb_va as *const u8, dtb_size as usize) };
     // SAFETY: CPU0 owns bootstrap with IRQs masked and a resident DTB. Runtime
     // VM/heap initialization and ordinary-task driver probing happen later.
@@ -193,7 +198,7 @@ pub extern "C" fn secondary_rust_entry(_boot_mmu_params_pa: usize, bootstrap_slo
     }
     if !init_current_cpu() {
         kernel::kernel_fail_secondary_cpu_startup();
-        hard_park_current_cpu()
+        panic!("arch: CPU{bootstrap_slot} local initialization failed");
     }
     kernel::kernel_secondary_main(bootstrap_slot)
 }
@@ -292,7 +297,7 @@ pub extern "C" fn arch_start_secondary_cpu(logical_index: usize) -> i64 {
 /// a terminal atomic claim and watchdog; other targets use their PSCI conduit.
 #[unsafe(no_mangle)]
 pub extern "C" fn arch_system_restart() -> i64 {
-    platform::system_restart()
+    terminal::request(platform::system_restart)
 }
 
 /// Request platform power off; Pi firmware halt does not remove board power.
@@ -305,7 +310,7 @@ pub extern "C" fn arch_system_restart() -> i64 {
 /// This call is allocation-free, lock-free, and valid on every initialized CPU.
 #[unsafe(no_mangle)]
 pub extern "C" fn arch_system_power_off() -> i64 {
-    platform::system_power_off()
+    terminal::request(platform::system_power_off)
 }
 
 #[unsafe(no_mangle)]
@@ -509,23 +514,6 @@ pub extern "C" fn arch_hard_fault() -> ! {
         unsafe {
             asm!("wfe", options(nomem, nostack, preserves_flags));
         }
-    }
-}
-
-/// Park a failed secondary with every asynchronous exception masked.
-fn hard_park_current_cpu() -> ! {
-    // SAFETY: failed startup is terminal and owns only this CPU's local DAIF
-    // state and bootstrap stack.
-    unsafe {
-        asm!(
-            "msr daifset, #0xf",
-            "isb",
-            options(nomem, nostack, preserves_flags)
-        );
-    }
-    loop {
-        // SAFETY: masked WFI is a terminal architecture wait state.
-        unsafe { asm!("wfi", options(nomem, nostack, preserves_flags)) };
     }
 }
 

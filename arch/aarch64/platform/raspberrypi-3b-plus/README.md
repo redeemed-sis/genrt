@@ -648,6 +648,39 @@ U-Boot. UART-only loading requires another transfer; a selected microSD
 after a watchdog reset, but the board still has supply voltage. Power-cycle to
 restart. Both commands affect the whole board, even on a secondary CPU.
 
+## Panic recovery
+
+The [Pi build policy](../panic.toml) defaults to `action = "reboot"` and
+`timeout_ms = 3000`. Change the Pi section to `action = "halt"` and remove
+`timeout_ms` to keep a failed system stopped for debugging. Rebuild with
+`cargo xtask build-raspberrypi-3b-plus`. The [PM watchdog](https://github.com/torvalds/linux/blob/master/drivers/watchdog/bcm2835_wdt.c)
+uses a 20-bit count at 65536 Hz. Delays round up to ticks; 1 through 15999
+whole milliseconds fit. This is the reset delay, not time to the next shell.
+
+After `rust_entry` publishes the mapped PM range, a fatal owner can arm the
+watchdog even before UART discovery and with IRQs masked. It requests a
+full reset, not firmware halt. The timer runs during best-effort output and
+is never refreshed. Earlier low boot and missing mappings cannot reset this
+way. Normal operation has no periodic watchdog and a hang without a fatal
+entry is not detected.
+
+For a physical check, use a disposable source copy and a RAM-only test FIT.
+Keep a working default boot image and stop autoboot in U-Boot after reset:
+a persistently broken image can reboot forever. Do not test during card
+writes. Fatal recovery does not sync filesystems.
+
+1. Rebuild with a temporary panic just after PM publication in `rust_entry`
+   to check reset **before UART setup**, with interrupts disabled. Expect
+   U-Boot to reappear even without a kernel message.
+2. Separately inject a panic at `kernel_init_thread` entry (scheduler live)
+   and on one secondary at `kernel_secondary_main` entry. Check the hardware
+   CPU ID, source location, action, delay and return to U-Boot. Keep UART
+   timestamps and the FIT hash for each run.
+3. Repeat with `halt`. Observe no automatic reset for longer than the
+   configured reboot interval. This test needs a manual power cycle.
+4. Discard the injected builds, rebuild from clean sources and check normal
+   boot, `reboot` and `poweroff` separately.
+
 ## Periodic timing
 
 To measure periodic execution, rebuild with

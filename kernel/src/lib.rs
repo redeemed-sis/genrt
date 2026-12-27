@@ -99,23 +99,17 @@ pub extern "C" fn kernel_main(boot: &'static BootInfo) -> ! {
     }
 
     if let Err(err) = memory::init(boot) {
-        crate::error!("memory: init failed: {:?}", err);
-        panic!("memory: failed to initialize physical memory subsystem");
+        panic!("memory: failed to initialize physical memory subsystem: {err:?}");
     }
 
     log_bootstrap_stack_usage("after memory init");
     if let Err(err) = unsafe { memory::vm::switch_to_runtime_kernel_tables() } {
-        crate::error!(
-            "memory: failed to switch to runtime kernel page tables: {:?}",
-            err
-        );
-        panic!("memory: failed to switch to runtime kernel page tables");
+        panic!("memory: failed to switch to runtime kernel page tables: {err:?}");
     }
     crate::info!("memory: switched to runtime kernel page tables; TTBR0 cleared");
 
     if let Err(err) = fs::initramfs::mount_from_loader_region() {
-        crate::error!("initramfs: mount failed: {:?}", err);
-        panic!("initramfs: failed to mount loader image");
+        panic!("initramfs: failed to mount loader image: {err:?}");
     }
     #[cfg(feature = "qemu-test-kernel-runtime")]
     test_support::kernel_runtime::init();

@@ -110,19 +110,6 @@ fn handle_lower_el_user_fault(
     // Successful SVC entry needs neither FAR nor a diagnostic frame copy.
     log_lower_el_user_fault(label, &fault, raw_esr, read_far_el1(), frame);
     let Err(_) = kernel::process::kill_current_process_on_user_fault(fault);
-    match fault.kind {
-        kernel::process::UserFaultKind::UnknownSyscall(nr) => {
-            kernel::error!("exception: lower EL syscall fault without current process nr={nr}");
-        }
-        _ => {
-            let ec = esr::ec(raw_esr);
-            let iss = esr::iss(raw_esr);
-            kernel::error!(
-                "exception: lower EL sync fault without current process EC=0x{ec:02x} ({}) ISS=0x{iss:08x}",
-                esr::ec_name(ec)
-            );
-        }
-    }
     exception_entry(vector, frame)
 }
 
@@ -159,16 +146,10 @@ fn log_lower_el_user_fault(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn exception_entry(vector: u64, frame: *const TrapFrame) -> ! {
-    // SAFETY: fatal exception handling is terminal; masking interrupts makes
-    // the diagnostic path deterministic even if a future caller forgets to.
-    unsafe {
-        asm!(
-            "msr daifset, #0xf",
-            options(nomem, nostack, preserves_flags)
-        );
-        asm!("isb", options(nomem, nostack, preserves_flags));
-    }
+    kernel::panic::fatal("EXCEPTION", || dump_exception(vector, frame))
+}
 
+fn dump_exception(vector: u64, frame: *const TrapFrame) {
     let (source, kind) = vector_source_kind(vector);
     let raw_esr = read_esr_el1();
     let raw_far = read_far_el1();
@@ -230,8 +211,6 @@ pub extern "C" fn exception_entry(vector: u64, frame: *const TrapFrame) -> ! {
             fatal!("exception: saved SP_EL0=0x{:016x}", tf.sp);
         }
     }
-
-    crate::arch_hard_fault()
 }
 
 #[inline(always)]

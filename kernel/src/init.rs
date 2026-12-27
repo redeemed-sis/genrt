@@ -15,7 +15,7 @@ pub(crate) fn kernel_init_thread(_arg: sched::ThreadArg) -> usize {
             }
             Err(err) => crate::error!("init: user process join failed: {err:?}"),
         },
-        Err(err) => crate::error!("init: failed to spawn first user process: {err:?}"),
+        Err(err) => panic!("init: failed to spawn first user process: {err:?}"),
     }
 
     0

@@ -571,6 +571,7 @@ pub(crate) fn build_aarch64_with_disks(
         build.args(["--target-dir", "target/wake-profile"]);
     }
     build.env("GENRT_AARCH64_DTB_PATH", &dtb_path);
+    crate::panic_policy::configure(&mut build, false)?;
 
     let mut features = Vec::new();
     if let Some(level) = log_level {

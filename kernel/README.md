@@ -152,6 +152,11 @@ Lower-EL faults become `ProcessExitStatus::Faulted` when ownership is known.
 Kernel/current-EL faults remain fatal. User pointers are accessed only through
 the user-copy layer.
 
+Rust panics and fatal exception entries share [panic::fatal](src/panic.rs).
+The architecture claims terminal ownership before the kernel emits emergency
+output, including test-only abort records. Only the owner reports; other
+faulting CPUs park. See [panic recovery](../memory/decisions/ADR-0106-panic-recovery.md).
+
 `SYS_REBOOT` validates Linux raw magic and command values before mapping
 restart or power off to a narrow architecture hook. The path allocates nothing,
 acquires no locks, and is valid on any online CPU. A successful backend call is

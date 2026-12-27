@@ -8,7 +8,9 @@ PL011 register operations), interrupt and power backends with host MMIO mocks.
 Tests check bounded UART RX/TX, independent TX masking with RX left enabled
 on both PL011 and mini UART, AUX source attribution, firmware adoption,
 CPU-local register offsets, simultaneous IRQ arbitration, mailbox clear ordering,
-and watchdog password/reset/halt fields. Interrupt mocks use relocated bases
+and watchdog password/reset/halt fields. The fatal path checks mapping,
+timeout rounding, ordered writes without firmware halt, exclusive ownership
+and failure handoff from ordinary power requests. Interrupt mocks use relocated bases
 to detect fixed-address regressions, including bank-aware mask reads. The
 real registry dispatches a PL011 shortcut without a summary bit and a
 simultaneous three-bank snapshot with an unclaimed input, timer and mailbox.
@@ -77,6 +79,13 @@ Missing-disk mount warnings are expected in this diskless smoke.
 For a separate reboot run, use `reboot`, observe a fresh boot, then `poweroff`.
 The timeout bounds failed tests and returns 124, which is not successful guest
 poweroff. On real hardware reset returns to U-Boot, not directly to genrt.
+
+For a negative smoke use `tests/qemu/fixtures/initramfs/fixtures/known-content`
+instead of the CPIO in both the size calculation and the last loader, with
+`-action reboot=shutdown,shutdown=poweroff` to stop on the first reset.
+The `raspi3b` model can reset immediately on PM writes before any fatal
+diagnostic. Do not infer the physical timeout or UART behavior from this;
+follow the [board procedure](../../arch/aarch64/platform/raspberrypi-3b-plus/README.md#panic-recovery).
 
 ## Physical Pi: CPU3 latency during a UART upload
 

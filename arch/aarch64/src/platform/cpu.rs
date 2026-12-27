@@ -231,20 +231,25 @@ pub(super) fn spin_release_address(logical_index: usize) -> Option<usize> {
         .then(|| topology.release_addresses[logical_index])
 }
 
-/// Return the firmware-advertised PSCI conduit, or `None` without PSCI.
-/// No arguments; requires published topology, allocates nothing and does not block.
+/// Read the firmware-advertised PSCI conduit without waiting or allocating.
+/// # Returns
+/// None before topology publication or when firmware does not offer PSCI.
 #[cfg(not(feature = "platform-raspberrypi-3b-plus"))]
 pub(super) fn psci_conduit() -> Option<super::psci::Conduit> {
-    topology().conduit
+    published_topology()?.conduit
 }
 
 fn topology() -> &'static CpuTopology {
+    published_topology().expect("arch: CPU topology used before publication")
+}
+
+fn published_topology() -> Option<&'static CpuTopology> {
     if TOPOLOGY.state.load(Ordering::Acquire) != READY {
-        panic!("arch: CPU topology used before publication");
+        return None;
     }
     // SAFETY: Acquire observed CPU0's Release publication of the immutable
     // topology.
-    unsafe { (&*TOPOLOGY.value.get()).assume_init_ref() }
+    Some(unsafe { (&*TOPOLOGY.value.get()).assume_init_ref() })
 }
 
 /// Return the immutable enabled CPU count.

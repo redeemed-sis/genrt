@@ -4,6 +4,9 @@
 
 Accepted
 
+Partially superseded by [ADR-0106](ADR-0106-panic-recovery.md) for the
+terminal action on kernel panic or fatal exception.
+
 ## Context
 `arch/aarch64/src/boot.s` accumulated unrelated responsibilities:
 - early boot/startup,

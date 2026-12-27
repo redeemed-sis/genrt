@@ -406,7 +406,10 @@ accepted ADRs remain authoritative when details differ.
   `waitpid` use ordinary thread join/reap to release the stack, ELF and root.
   `waitpid` supports a specific positive child PID with options `0`.
 - Lower-EL faults terminate the attributed user process and remain joinable;
-  current-EL kernel faults stay fatal.
+  current-EL kernel faults stay fatal. [Panic recovery](decisions/ADR-0106-panic-recovery.md)
+  defaults to a one-shot 3000 ms watchdog reset on Pi and halt on QEMU virt.
+  The [build policy](../arch/aarch64/platform/panic.toml) also controls fatal
+  initialization errors and kernel allocation failure.
 - The syscall ABI supports `openat`, `read`, `write`, `close`, `dup`, `dup2`,
   `fsync`, `lseek`, `genrt_uart_open`, `getdents64`, `mount`, `mkdirat`, `unlinkat`, `fcntl`,
   `renameat`, `truncate`, `ftruncate`, `sync`,

@@ -50,6 +50,13 @@ packaged board DTB. Physical evidence remains separate from these checks.
 
 ## Build artifacts
 
+Kernel builds read [panic.toml](../../arch/aarch64/platform/panic.toml).
+Set `action = "halt"` without a timeout, or `action = "reboot"` with a
+positive `timeout_ms` (u32; Pi maximum 15999). Rebuild the target after
+editing. xtask sets Cargo's tracked `GENRT_PANIC_TIMEOUT_MS` input for
+production, test and distribution images; zero encodes halt. Direct Cargo
+builds without the input halt. See [fatal recovery](../../docs/testing.md#fatal-recovery).
+
 AArch64 artifacts live below
 `target/aarch64-unknown-none-softfloat/<profile>/`. The workflow builds:
 

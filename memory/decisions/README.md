@@ -9,7 +9,7 @@ growth.
 | [0001](ADR-0001-architecture-strategy.md) | Start with AArch64 on QEMU virt | Accepted | Architecture strategy | - | - |
 | [0002](ADR-0002-aarch64-irq-path-gicv2-timer.md) | AArch64 IRQ path via GICv2 and timer | Accepted | AArch64 IRQ | - | - |
 | [0003](ADR-0003-aarch64-preemptive-irq-return-switching.md) | Preemptive IRQ-return switching | Accepted | Scheduler/ABI | - | [0093](ADR-0093-direct-kernel-switching.md) (IRQ frame replacement) |
-| [0004](ADR-0004-aarch64-boot-exception-separation-and-fatal-path.md) | Boot/exception separation | Accepted | AArch64 exceptions | - | - |
+| [0004](ADR-0004-aarch64-boot-exception-separation-and-fatal-path.md) | Boot/exception separation | Accepted | AArch64 exceptions | - | [0106](ADR-0106-panic-recovery.md) (terminal action) |
 | [0005](ADR-0005-one-shot-timer-deadline-engine.md) | One-shot timer deadline engine | Accepted | Time | - | [0037](ADR-0037-per-cpu-deadline-queues-and-direct-scheduler-dispatch.md) (per-CPU timer ownership) |
 | [0006](ADR-0006-time-owned-timed-events.md) | Time-owned timed events | Accepted | Time/scheduler | - | [0032](ADR-0032-typed-wait-registrations-and-external-wake-ownership.md) (timed wait identity only), [0037](ADR-0037-per-cpu-deadline-queues-and-direct-scheduler-dispatch.md) (per-CPU queues and direct dispatch) |
 | [0007](ADR-0007-dtb-memory-map-and-frame-allocator.md) | DTB memory map and frame allocator | Accepted | Memory | - | - |
@@ -124,5 +124,6 @@ growth.
 | [0103](ADR-0103-devfs.md) | Device registration and devfs | Accepted | Kernel devices, VFS, metadata ABI and bootstrap | [0072](ADR-0072-runtime-mounts-and-userspace-init.md) (initial namespace) | [0105](ADR-0105-block-devices.md) (production storage registration) |
 | [0104](ADR-0104-procfs.md) | Kernel-published files and procfs | Accepted | VFS, provider lifetime, generated I/O and bootstrap | - | - |
 | [0105](ADR-0105-block-devices.md) | Shared block views and devfs mount sources | Accepted | Block ownership, VFS, device registration and init | [0070](ADR-0070-fstab-boot-mounts-and-shared-disks.md), [0072](ADR-0072-runtime-mounts-and-userspace-init.md), [0103](ADR-0103-devfs.md) (partial; see decision) | - |
+| [0106](ADR-0106-panic-recovery.md) | One-shot recovery on kernel failure | Accepted | Panic, exceptions and platform power control | [0004](ADR-0004-aarch64-boot-exception-separation-and-fatal-path.md) (terminal action) | - |
 
 Use [`TEMPLATE.md`](TEMPLATE.md) for new decisions.

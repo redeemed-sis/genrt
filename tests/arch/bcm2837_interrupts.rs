@@ -153,9 +153,23 @@ mod interrupts;
 mod controller;
 #[path = "../../arch/aarch64/src/platform/pi_power.rs"]
 mod power;
+#[path = "../../arch/aarch64/src/terminal.rs"]
+mod terminal;
 
 fn reset_power_registers() {
     EVENTS.with_borrow_mut(Vec::clear);
+}
+fn assert_fatal_power_writes() {
+    EVENTS.with_borrow(|events| {
+        assert_eq!(
+            *events,
+            [
+                Event::Write(0x3f100024, 0x5a030000),
+                Event::Write(0x3f10001c, 0x5a000120),
+                Event::Complete,
+            ]
+        );
+    });
 }
 fn assert_power_writes(expected: &[(usize, u32)]) {
     EVENTS.with_borrow(|events| {
