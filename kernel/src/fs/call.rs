@@ -160,6 +160,16 @@ fn execute(context: &mut ActiveContext<'_>, request: SyscallRequest) -> Result<u
             namespace()?.mutate(base, &path, operation)?;
             Ok(0)
         }
+        SYS_UMOUNT => {
+            let path = copy_path(request.arg(0))?;
+            let source = (request.arg(1) != 0)
+                .then(|| copy_path(request.arg(1)))
+                .transpose()?;
+            let ns = namespace()?;
+            let location = ns.resolve(path_base(AT_FDCWD, &path)?, &path, OpenFlags::default())?;
+            ns.unmount(location, source.as_deref())?;
+            Ok(0)
+        }
         SYS_MOUNT => {
             if request.arg(3) > 1 || request.arg(4) != 0 {
                 return Err(errno::EINVAL);

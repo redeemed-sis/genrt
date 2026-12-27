@@ -759,8 +759,11 @@ impl<D: BlockDevice> FileSystem<D> {
             return Ok(());
         }
         // Last, and only once everything it was warning about has landed.
+        // Keep the clean-bit update pending if the final write fails. The
+        // caller must complete this sync before admitting further mutations.
+        self.set_dirty_flag(false)?;
         self.marked_dirty = false;
-        self.set_dirty_flag(false)
+        Ok(())
     }
 
     /// Syncs, and gives the block device back.

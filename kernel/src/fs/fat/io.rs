@@ -71,6 +71,21 @@ impl Disk {
         let result = self.device.as_mut().unwrap().sync();
         self.retain(result)
     }
+
+    /// Issue only the final durability barrier; no mutation is replayed on retry.
+    /// # Returns
+    /// Success after bounded task-context device sync while holding the lease.
+    /// # Errors
+    /// Existing transport failure or failure of this barrier.
+    pub(super) fn flush_for_unmount(&mut self) -> Result<(), BlockError> {
+        self.ensure_usable()?;
+        match self.device.as_mut().unwrap().sync() {
+            // A completed but unsuccessful barrier is retryable. Never
+            // resubmit after an uncertain completion or a poisoned driver.
+            Err(BlockError::Io) => Err(BlockError::Io),
+            result => self.retain(result),
+        }
+    }
 }
 
 impl resident_fat::BlockDevice for Disk {

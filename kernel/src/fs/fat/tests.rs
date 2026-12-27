@@ -1017,6 +1017,37 @@ fn inherited_description_and_active_transfer_outlive_the_last_name() {
 }
 
 #[test]
+fn failed_final_clean_bit_keeps_the_same_mount_and_retries_before_use() {
+    let (parent, _) = fixture();
+    let (child, faults, _) = traced_fixture();
+    let ns = mounted(parent);
+    mutate(&ns, b"Test mount", MutationKind::Mkdir).unwrap();
+    ns.mount_device(
+        b"/Test mount",
+        Arc::new(child),
+        b"/dev/test".to_vec(),
+        b"vfat",
+    )
+    .unwrap();
+    assert!(
+        ns.mount_report()
+            .unwrap()
+            .ends_with(b"/dev/test /Test\\040mount vfat rw 0 0\n")
+    );
+    resolve(&ns, b"Test mount/created", true);
+    let location = lookup(&ns, b"Test mount").unwrap();
+    let id = location.device();
+    faults.lock().unwrap().write_sector = Some(0);
+    assert_eq!(ns.unmount(location, None), Err(errno::EIO));
+    let before = faults.lock().unwrap().writes;
+    faults.lock().unwrap().write_sector = None;
+    assert_eq!(lookup(&ns, b"Test mount/created").unwrap().device(), id);
+    assert!(faults.lock().unwrap().writes > before);
+    ns.unmount(lookup(&ns, b"Test mount").unwrap(), None)
+        .unwrap();
+}
+
+#[test]
 fn sync_visits_each_writable_mount_even_after_a_flush_fails() {
     let (a, first, _) = traced_fixture();
     let (b, second, _) = traced_fixture();

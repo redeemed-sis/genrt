@@ -10,26 +10,42 @@ use crate::{
 };
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 
-// Permanent /dev and /proc plus the existing sixteen runtime mount slots.
+// Permanent /dev and /proc plus sixteen reusable runtime mount slots.
 const MAX_MOUNTS: usize = 2 + 16;
 
-// Retain the backend allocation identity solely to reject duplicate attachment.
-trait Instance: Send + Sync {}
-impl<B: Backend> Instance for B {}
+mod table;
+use table::{MountTable, Source};
+
+// Retain backend allocation identity and a type-erased final synchronization.
+trait Instance: Send + Sync {
+    fn prepare_unmount(&self) -> Result<(), Errno>;
+}
+impl<B: Backend> Instance for B {
+    fn prepare_unmount(&self) -> Result<(), Errno> {
+        if self.readonly() {
+            Ok(())
+        } else {
+            Backend::prepare_unmount(self)
+        }
+    }
+}
 
 struct Mount {
     instance: Arc<dyn Instance>,
     root: Arc<Dentry>,
     covered: Option<Location>,
     device: u64,
+    source: Source,
     topology: Arc<Slot<()>>,
 }
 
 /// Pinned filesystem binding and the namespace attachment used to reach it.
 #[derive(Clone)]
 pub(crate) struct Location {
-    mount: Arc<Mount>,
+    // Drop the binding (including detached file handles) before releasing
+    // admission to the mount. The last user can race a clean unmount.
     dentry: Arc<Dentry>,
+    mount: Arc<Mount>,
 }
 
 impl Location {
@@ -131,56 +147,10 @@ impl Location {
     }
 }
 
-/// One namespace with permanent mounts and bounded synchronized publication.
+/// One namespace with permanent roots and bounded runtime attachments.
 pub(crate) struct Namespace {
     root: Location,
     mounts: SpinLock<MountTable>,
-}
-
-#[derive(Clone)]
-struct MountTable {
-    points: [Option<Arc<Mount>>; MAX_MOUNTS],
-    len: usize,
-}
-
-impl MountTable {
-    fn covering(&self, parent: &Location, node: Node) -> Option<&Arc<Mount>> {
-        self.points.iter().flatten().find(|pt| {
-            let covered = pt.covered.as_ref().unwrap();
-            Arc::ptr_eq(&covered.mount, &parent.mount) && covered.node() == node
-        })
-    }
-
-    // Only bounded identity checks and one ownership transfer under this lock.
-    fn attach(&mut self, prepared: &mut Option<Arc<Mount>>) -> Result<bool, Errno> {
-        let candidate = prepared.as_ref().unwrap();
-        let target = candidate.covered.as_ref().unwrap();
-        if self
-            .points
-            .iter()
-            .flatten()
-            .any(|pt| pt.covered.as_ref().unwrap().is_ancestor_of(target))
-        {
-            return Ok(false);
-        }
-        for point in self.points.iter().flatten() {
-            if Arc::ptr_eq(&point.instance, &candidate.instance) {
-                return Err(errno::EINVAL);
-            }
-            if (Arc::ptr_eq(point, &target.mount) && Arc::ptr_eq(&target.dentry, &point.root))
-                || target.is_ancestor_of(point.covered.as_ref().unwrap())
-            {
-                return Err(errno::EBUSY);
-            }
-        }
-        if self.len == MAX_MOUNTS {
-            return Err(errno::ENOMEM);
-        }
-        Arc::get_mut(prepared.as_mut().unwrap()).unwrap().device = self.len as u64 + 2;
-        self.points[self.len] = prepared.take();
-        self.len += 1;
-        Ok(true)
-    }
 }
 
 static NAMESPACE: OncePublication<Namespace> = OncePublication::new();
@@ -200,15 +170,17 @@ impl Namespace {
             instance: backend,
             covered: None,
             device: 1,
+            source: Source::Kernel {
+                name: b"initramfs",
+                kind: b"ramfs",
+                readonly: true,
+            },
             topology: Arc::new(Slot::new(())),
         });
         let root = Location { mount, dentry };
         Ok(Self {
             root,
-            mounts: SpinLock::new(MountTable {
-                points: [const { None }; MAX_MOUNTS],
-                len: 0,
-            }),
+            mounts: SpinLock::new(MountTable::new()),
         })
     }
 
@@ -219,93 +191,11 @@ impl Namespace {
         self.root.clone()
     }
 
-    /// Mount a distinct instance synchronously in task/bootstrap context.
-    /// Nested mounts are allowed; ancestor mounts cannot hide earlier mounts.
-    /// Mountpoints use mount/node identity so backend aliases cross the same mount.
-    /// # Arguments
-    /// * `path` - Absolute existing mountpoint resolved synchronously.
-    /// * `backend` - Distinct filesystem instance with directory root.
-    /// # Returns
-    /// Success after pinning the instance; allocates outside shared locks.
-    /// # Errors
-    /// Path/backend errors, `EINVAL` for relative/reused instances, `EBUSY`
-    /// for conflicting/root/shadowing mounts, `ENOMEM` for bounded capacity.
-    pub(super) fn mount<B: Backend>(&mut self, path: &[u8], backend: Arc<B>) -> Result<(), Errno> {
-        if !path.starts_with(b"/") {
-            return Err(errno::EINVAL);
-        }
-        loop {
-            let location = self.resolve(self.root(), path, OpenFlags::default())?;
-            if self.attach(location, backend.clone())? {
-                return Ok(());
-            }
-        }
-    }
-
-    /// Count published additional mounts for host assertions.
-    /// # Returns
-    /// Bounded count, without allocation, callbacks or blocking.
-    #[cfg(test)]
-    pub(super) fn mount_count(&self) -> usize {
-        self.mounts.lock().len
-    }
-
-    fn snapshot(&self) -> MountTable {
-        // Only Arc increments occur under this lock. The snapshot's references
-        // (and any final destructors) are released after the guard is gone.
-        self.mounts.lock().clone()
-    }
-
-    /// Validate and atomically publish an already constructed filesystem.
-    /// Conflict checks and insertion share one table lock. Filesystem lookup,
-    /// callbacks, allocation and destruction run outside it.
-    /// # Arguments
-    /// * `location` - Existing target directory, pinned by that resolution.
-    /// * `backend` - New, exclusively reserved filesystem instance.
-    /// # Returns
-    /// `true` after publication; `false` when a mount covered the target's
-    /// pinned ancestry, requiring fresh root-based resolution. Unrelated mounts
-    /// do not require a retry. No partial registration is visible on failure.
-    /// # Errors
-    /// `EINVAL` for reused/invalid instances, `ENOTDIR` for a file target,
-    /// `EBUSY` for root/duplicate/shadowing mounts, `ENOMEM` at capacity.
-    pub(super) fn attach<B: Backend>(
-        &self,
-        location: Location,
-        backend: Arc<B>,
-    ) -> Result<bool, Errno> {
-        let instance: Arc<dyn Instance> = backend.clone();
-        if Arc::ptr_eq(&self.root.mount.instance, &instance) {
-            return Err(errno::EINVAL);
-        }
-        if location.node().kind != Kind::Directory {
-            return Err(errno::ENOTDIR);
-        }
-        if location.mount.covered.is_none() && Arc::ptr_eq(&location.dentry, &location.mount.root) {
-            return Err(errno::EBUSY);
-        }
-        let root = Dentry::root(backend).map_err(|_| errno::EINVAL)?;
-        let mut point = Some(Arc::new(Mount {
-            instance,
-            root,
-            covered: Some(location),
-            device: 0,
-            topology: self.root.mount.topology.clone(),
-        }));
-        let result = self
-            .root
-            .mount
-            .topology
-            .with(|_| self.mounts.lock().attach(&mut point));
-        drop(point);
-        result
-    }
-
     /// Publish the global namespace permanently; runtime attachments stay bounded.
     /// # Arguments
     /// * `self` - Exclusively constructed namespace.
     /// # Returns
-    /// Success; publication does not allocate or permit future unmount.
+    /// Success; publication does not allocate. The namespace itself is permanent.
     /// # Errors
     /// `EBUSY` if already published.
     pub(crate) fn publish(self) -> Result<(), Errno> {
@@ -330,7 +220,7 @@ pub(super) enum MutationKind {
 }
 
 impl Namespace {
-    /// Walk components in order against one pinned snapshot. May allocate and sleep.
+    /// Walk components against a snapshot of mount identities. May allocate and sleep.
     pub(super) fn resolve(
         &self,
         cwd: Location,
@@ -385,7 +275,7 @@ impl Namespace {
         let last = input.split(|b| *b == b'/').rfind(|c| !c.is_empty());
 
         let require_directory = input.ends_with(b"/") || matches!(last, Some(b"." | b".."));
-        let snapshot = self.snapshot();
+        let snapshot = self.mounts.lock().crossings();
         let mut created = false;
         let mut parts = input
             .split(|b| *b == b'/')
@@ -427,11 +317,8 @@ impl Namespace {
                 lookup()?
             };
             created = new_file;
-            current = if let Some(mount) = snapshot.covering(&current, dentry.inode.node()) {
-                Location {
-                    mount: mount.clone(),
-                    dentry: mount.root.clone(),
-                }
+            current = if let Some(id) = snapshot.covering(&current, dentry.inode.node()) {
+                self.mounts.lock().enter(id)?
             } else {
                 Location {
                     mount: current.mount,
@@ -511,19 +398,9 @@ impl Namespace {
                 to: &to.dentry,
                 new,
                 directory: old_path.ends_with(b"/") || new_path.ends_with(b"/"),
-                covered: &|node| self.mounts.lock().covering(&from, node).is_some(),
+                covered: &|node| self.mounts.lock().covers(&from, node),
             })
         })
-    }
-
-    /// Flush each instance once. Continue after failure, returning the first error.
-    pub(super) fn sync(&self) -> Result<(), Errno> {
-        let mounts = self.snapshot();
-        let mut result = self.root.mount.root.inode.sync_volume();
-        for mount in mounts.points.iter().flatten() {
-            result = result.and(mount.root.inode.sync_volume());
-        }
-        result
     }
 
     pub(super) fn mutate(
@@ -544,7 +421,7 @@ impl Namespace {
                 name,
                 kind == MutationKind::Rmdir,
                 path.ends_with(b"/"),
-                &|node| self.mounts.lock().covering(&parent, node).is_some(),
+                &|node| self.mounts.lock().covers(&parent, node),
             )
         }
     }

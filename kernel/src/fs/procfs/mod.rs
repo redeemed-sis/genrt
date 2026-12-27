@@ -278,7 +278,7 @@ pub(super) fn mount(ns: &mut Namespace) -> Result<Registration, Errno> {
             entries: Vec::new(),
         }),
     });
-    ns.mount(b"/proc", fs.clone())?;
+    ns.mount_system(b"/proc", fs.clone(), b"procfs", b"proc")?;
     let mount = ns.resolve(ns.root(), b"/proc", OpenFlags::default())?;
     Ok(Registration {
         fs,

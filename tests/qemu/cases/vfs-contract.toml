@@ -69,3 +69,8 @@ subject = "pending-progress"
 action = "expect_case"
 producer = "vfs-supervisor"
 subject = "deferred-mutations"
+
+[[steps]]
+action = "expect_case"
+producer = "vfs-supervisor"
+subject = "unmount-rollback"

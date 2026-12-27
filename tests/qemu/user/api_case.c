@@ -66,8 +66,9 @@ static int metadata(void) {
 }
 
 static int procfs_files(void) {
-    static const char *names[] = {"uptime", "version", "meminfo", "cpuinfo"};
-    static const char *labels[] = {".", "genrt kernel ", "FramesFree: ", "processor: 0\n"};
+    static const char *names[] = {"uptime", "version", "meminfo", "cpuinfo", "mounts"};
+    static const char *labels[] = {".", "genrt kernel ", "FramesFree: ", "processor: 0\n",
+        "initramfs / ramfs ro 0 0\ndevfs /dev devfs rw 0 0\nprocfs /proc proc rw 0 0\n"};
     struct stat root, mount, file, opened;
     if (stat("/", &root) || stat("/proc", &mount) || !S_ISDIR(mount.st_mode)
         || mount.st_dev == root.st_dev || (mount.st_mode & 0777) != 0555) return 16;

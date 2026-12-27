@@ -128,6 +128,7 @@ struct Volume {
     filesystem: resident_fat::FileSystem<io::Disk>,
     identities: Identities,
     failed: Option<Errno>,
+    retry_metadata: bool,
 }
 
 // SAFETY: the only erased non-Send member in resident-fat 0.3.1 is its clock.
@@ -187,6 +188,7 @@ impl Fat {
                 identities: Identities::default(),
                 detached: Vec::new(),
                 failed: None,
+                retry_metadata: false,
             })),
         })
     }
@@ -207,7 +209,13 @@ impl Fat {
             if let Some(error) = volume.failed {
                 return Err(error);
             }
+            if volume.retry_metadata {
+                volume.publish_metadata()?;
+            }
             let result = volume.reclaim().and_then(|_| work(volume));
+            if volume.retry_metadata {
+                return result;
+            }
             if let Some(error) = volume.filesystem.device().failure {
                 volume.failed = Some(error);
                 // Only transfer() can convert a device failure to a confirmed
@@ -252,6 +260,28 @@ fn validate_geometry(boot: &[u8; 512]) -> Result<(), Errno> {
 }
 
 impl Volume {
+    // Only the final, idempotent FAT/FSInfo/clean-bit publication can be
+    // resumed. Never repeat a file mutation or a detached-chain reclamation.
+    fn publish_metadata(&mut self) -> Result<(), Errno> {
+        match self.filesystem.sync() {
+            Ok(()) => {
+                self.retry_metadata = false;
+                Ok(())
+            }
+            Err(resident_fat::Error::Device(BlockError::Io)) => {
+                // Retry from resident state under the next exclusive lease.
+                self.retry_metadata = true;
+                self.filesystem.device_mut().failure = None;
+                Err(errno::EIO)
+            }
+            Err(error) => {
+                let error = fat_errno(error);
+                self.failed = Some(error);
+                Err(error)
+            }
+        }
+    }
+
     fn reclaim(&mut self) -> Result<(), Errno> {
         for i in (0..self.detached.len()).rev() {
             if let Some(slot) = Arc::get_mut(&mut self.detached[i]) {

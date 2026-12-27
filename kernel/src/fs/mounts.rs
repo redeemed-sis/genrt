@@ -26,10 +26,8 @@ pub(super) fn mount(
         return Err(errno::ENOTSUP);
     }
 
-    let view = namespace
-        .resolve(base, source, Default::default())?
-        .block_view()
-        .ok_or(errno::EINVAL)?;
+    let source = namespace.resolve(base, source, Default::default())?;
+    let view = source.block_view().ok_or(errno::EINVAL)?;
     if !matches!(view.partition_type, Some(0x0b | 0x0c)) {
         return Err(errno::ENOTSUP);
     }
@@ -37,12 +35,7 @@ pub(super) fn mount(
     let filesystem = Arc::new(Fat::mount(claim, flags == 1)?);
     // The target may be on a sibling partition. Keep only the claim and
     // resident volume, not the physical driver, across traversal and retries.
-    loop {
-        let location = namespace.resolve(namespace.root(), target, Default::default())?;
-        if namespace.attach(location, filesystem.clone())? {
-            return Ok(());
-        }
-    }
+    namespace.mount_device(target, filesystem, source.path()?, b"vfat")
 }
 
 #[cfg(test)]
@@ -56,11 +49,17 @@ mod tests {
     use alloc::{boxed::Box, vec, vec::Vec};
     use core::sync::atomic::{AtomicUsize, Ordering};
     use fatfs::Write;
-    use std::sync::Mutex;
+    use std::sync::{Mutex, mpsc};
+
+    struct FlushFailure {
+        entered: mpsc::Sender<()>,
+        resume: mpsc::Receiver<()>,
+    }
 
     struct Memory {
         bytes: Arc<Mutex<Vec<u8>>>,
         reads: Arc<AtomicUsize>,
+        failure: Option<FlushFailure>,
     }
 
     impl BlockDevice for Memory {
@@ -81,6 +80,13 @@ mod tests {
             Ok(())
         }
         fn sync(&mut self) -> Result<(), BlockError> {
+            if let Some(gate) = self.failure.take() {
+                gate.entered.send(()).unwrap();
+                gate.resume
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+                return Err(BlockError::Io);
+            }
             Ok(())
         }
     }
@@ -127,6 +133,13 @@ mod tests {
     }
 
     fn namespace(bytes: Vec<u8>) -> (Namespace, Arc<AtomicUsize>) {
+        namespace_with_failure(bytes, None)
+    }
+
+    fn namespace_with_failure(
+        bytes: Vec<u8>,
+        failure: Option<FlushFailure>,
+    ) -> (Namespace, Arc<AtomicUsize>) {
         let reads = Arc::new(AtomicUsize::new(0));
         let registry = Arc::new(Registry::new());
         registry
@@ -136,10 +149,11 @@ mod tests {
                 Box::new(Memory {
                     bytes: Arc::new(Mutex::new(bytes)),
                     reads: reads.clone(),
+                    failure,
                 }),
             )
             .unwrap();
-        let mut ns = Namespace::new(Arc::new(
+        let ns = Namespace::new(Arc::new(
             MountedRamfs::new(
                 Vec::new(),
                 [
@@ -153,8 +167,13 @@ mod tests {
             .unwrap(),
         ))
         .unwrap();
-        ns.mount(b"/dev", Arc::new(crate::fs::devfs::DevFs(registry)))
-            .unwrap();
+        ns.mount_system(
+            b"/dev",
+            Arc::new(crate::fs::devfs::DevFs(registry)),
+            b"devfs",
+            b"devfs",
+        )
+        .unwrap();
         (ns, reads)
     }
 
@@ -163,6 +182,9 @@ mod tests {
     }
     fn resolve(ns: &Namespace, path: &[u8]) -> Result<Location, Errno> {
         ns.resolve(ns.root(), path, Default::default())
+    }
+    fn unmount(ns: &Namespace, path: &[u8]) -> Result<(), Errno> {
+        ns.unmount(resolve(ns, path)?, None)
     }
     fn read(ns: &Namespace, path: &[u8]) -> Vec<u8> {
         let location = resolve(ns, path).unwrap();
@@ -254,6 +276,50 @@ mod tests {
             .and_then(|mut file| file.truncate(0)),
             Ok(())
         ));
+    }
+
+    #[test]
+    fn unmount_blocks_new_users_and_rolls_back_a_failed_device_flush() {
+        let (entered, waiting) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let (ns, reads) = namespace_with_failure(image(), Some(FlushFailure { entered, resume }));
+        let target = b"/mnt/disk";
+        let source = b"/dev/disk0p2";
+        let lower = resolve(&ns, target).unwrap();
+        call(&ns, source, target, 0).unwrap();
+        let upper = resolve(&ns, target).unwrap().device();
+        let child = b"/mnt/disk/EXTRA";
+        call(&ns, b"/dev/disk0p4", child, 1).unwrap();
+        assert_eq!(unmount(&ns, target), Err(errno::EBUSY));
+        let active = resolve(&ns, b"/mnt/disk/extra/MARKER").unwrap();
+        assert_eq!(unmount(&ns, child), Err(errno::EBUSY));
+        drop(active);
+        unmount(&ns, b"/mnt/disk/extra").unwrap();
+        let report = ns.mount_report().unwrap();
+        assert!(report.ends_with(b"/dev/disk0p2 /mnt/disk vfat rw 0 0\n"));
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| unmount(&ns, target));
+            waiting
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            let before = reads.load(Ordering::Relaxed);
+            assert_eq!(ns.mount_report().unwrap(), report);
+            assert_eq!(reads.load(Ordering::Relaxed), before);
+            assert!(matches!(resolve(&ns, child), Err(errno::EBUSY)));
+            assert_eq!(unmount(&ns, target), Err(errno::EBUSY));
+            assert_eq!(call(&ns, source, b"/mnt/other", 0), Err(errno::EBUSY));
+            assert!(resolve(&ns, b"/mnt/other").is_ok());
+            release.send(()).unwrap();
+            assert_eq!(worker.join().unwrap(), Err(errno::EIO));
+        });
+        assert_eq!(resolve(&ns, target).unwrap().device(), upper);
+        assert_eq!(read(&ns, b"/mnt/disk/MARKER"), b"first");
+        assert_eq!(call(&ns, source, b"/mnt/other", 0), Err(errno::EBUSY));
+        unmount(&ns, target).unwrap();
+        assert!(lower.same_binding(&resolve(&ns, target).unwrap()));
+        assert_ne!(ns.mount_report().unwrap(), report);
+        call(&ns, source, target, 0).unwrap();
+        assert_ne!(resolve(&ns, target).unwrap().device(), upper);
     }
 
     #[test]

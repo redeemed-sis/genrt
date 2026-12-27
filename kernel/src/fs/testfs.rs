@@ -16,7 +16,7 @@ use alloc::sync::Arc;
 use alloc::{format, vec, vec::Vec};
 use core::{
     fmt::{self, Write},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 struct File {
@@ -68,6 +68,7 @@ pub(crate) struct TestFs {
     creates: AtomicUsize,
     pending: AtomicUsize,
     completed: AtomicUsize,
+    fail_unmount: AtomicBool,
     deferred: [AtomicUsize; 4],
     resumed: [AtomicUsize; 4],
 }
@@ -99,6 +100,7 @@ impl TestFs {
             creates: AtomicUsize::new(0),
             pending: AtomicUsize::new(0),
             completed: AtomicUsize::new(0),
+            fail_unmount: AtomicBool::new(false),
             deferred: core::array::from_fn(|_| AtomicUsize::new(0)),
             resumed: core::array::from_fn(|_| AtomicUsize::new(0)),
         }
@@ -234,6 +236,19 @@ impl TestFs {
 impl Backend for TestFs {
     type InodeData = Delays;
     type Open = TestFile;
+
+    fn readonly(&self) -> bool {
+        false
+    }
+
+    fn prepare_unmount(&self) -> Result<(), Errno> {
+        #[cfg(not(test))]
+        assert_task_callback();
+        if self.fail_unmount.swap(false, Ordering::Relaxed) {
+            return Err(errno::EIO);
+        }
+        Ok(())
+    }
 
     fn root(&self) -> (Node, Delays) {
         (node(1), Delays::default())
@@ -543,5 +558,12 @@ pub(crate) fn install(namespace: &mut Namespace) -> Result<(), Errno> {
     devices::install()?;
     proc::install()?;
     namespace.mount(b"/.__genrt_test__/mount-a", Arc::new(TestFs::new("a")))?;
-    namespace.mount(b"/.__genrt_test__/mount-b", Arc::new(TestFs::new("b")))
+    let b = Arc::new(TestFs::new("b"));
+    b.fail_unmount.store(true, Ordering::Relaxed);
+    namespace.mount_device(
+        b"/.__genrt_test__/mount-b",
+        b,
+        b"test-b".to_vec(),
+        b"testfs",
+    )
 }

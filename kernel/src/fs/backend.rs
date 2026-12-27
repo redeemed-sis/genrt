@@ -235,6 +235,14 @@ pub(super) trait Backend: Send + Sync + Sized + 'static {
     fn sync_volume(&self) -> Result<(), Errno> {
         Ok(())
     }
+    /// Synchronize a quiescent writable instance outside namespace locks.
+    /// # Returns
+    /// Success once ready for non-I/O destruction. May sleep in task context.
+    /// # Errors
+    /// On sync failure retain the mounted instance and its claim.
+    fn prepare_unmount(&self) -> Result<(), Errno> {
+        self.sync_volume()
+    }
     fn check_search(&self, _directory: &Inode<Self>) -> Result<(), Errno> {
         Ok(())
     }

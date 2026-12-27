@@ -32,7 +32,12 @@ pub(crate) fn initialize_namespace() -> Result<(), crate::errno::Errno> {
     }
     let mut namespace = vfs::Namespace::new(ramfs::root_backend().ok_or(errno::EINVAL)?)?;
     let registry = crate::device::initialize()?;
-    namespace.mount(b"/dev", alloc::sync::Arc::new(devfs::DevFs(registry)))?;
+    namespace.mount_system(
+        b"/dev",
+        alloc::sync::Arc::new(devfs::DevFs(registry)),
+        b"devfs",
+        b"devfs",
+    )?;
     procfs::initialize(&mut namespace)?;
     // SAFETY: called once in ordinary initialization task context, after the
     // allocator, runtime mappings, CPU registry and local IRQ setup are live.

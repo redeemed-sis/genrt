@@ -314,6 +314,18 @@ impl Backend for Fat {
         })
     }
 
+    fn prepare_unmount(&self) -> Result<(), Errno> {
+        self.checked(|vol| {
+            vol.publish_metadata()?;
+            // Keep a barrier error distinct from a failed mutation.
+            Ok(vol
+                .filesystem
+                .device_mut()
+                .flush_for_unmount()
+                .map_err(block_errno))
+        })?
+    }
+
     fn stat(&self, inode: &Inode<Self>) -> Result<Stat, Errno> {
         self.checked(|vol| metadata(&mut vol.filesystem, inode, self.readonly))
     }

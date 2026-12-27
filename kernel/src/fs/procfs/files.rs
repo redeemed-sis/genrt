@@ -51,6 +51,9 @@ pub(super) fn install(root: &Registration) -> Result<(), Errno> {
     })?;
     root.register_file("meminfo", Mode::ReadOnly, |_| meminfo())?;
     root.register_file("cpuinfo", Mode::ReadOnly, |_| cpuinfo())?;
+    root.register_file("mounts", Mode::ReadOnly, |_| {
+        Ok(snapshot(crate::fs::vfs::namespace()?.mount_report()?))
+    })?;
     Ok(())
 }
 

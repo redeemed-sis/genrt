@@ -343,6 +343,25 @@ fn traversal_retains_one_topology_snapshot_across_concurrent_mount() {
         resolve(&ns, ns.root(), b"/gate/m/old"),
         Err(errno::ENOENT)
     ));
+
+    // Conversely, an old walk has no right to enter a replacement at the
+    // same binding. Resolve both sides before pausing filesystem lookup.
+    let ns = Namespace::new(backend.clone()).unwrap();
+    let lower = resolve(&ns, ns.root(), b"/gate/m").unwrap();
+    ns.mount_device(b"/gate/m", root(Vec::new()), b"test".to_vec(), b"testfs")
+        .unwrap();
+    let upper = resolve(&ns, ns.root(), b"/gate/m").unwrap();
+    backend.pause.store(true, Ordering::Release);
+    std::thread::scope(|scope| {
+        let lookup = scope.spawn(|| resolve(&ns, ns.root(), b"/gate/m"));
+        backend.barrier.wait();
+        let removed = ns.unmount(upper, None);
+        let replaced = ns.attach(lower, root(Vec::new()));
+        backend.barrier.wait();
+        assert_eq!(removed, Ok(()));
+        assert_eq!(replaced, Ok(true));
+        assert!(matches!(lookup.join().unwrap(), Err(errno::EBUSY)));
+    });
 }
 
 #[test]

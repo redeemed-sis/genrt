@@ -71,6 +71,8 @@ pub const SYS_TRUNCATE: usize = 38;
 pub const SYS_FTRUNCATE: usize = 39;
 /// Flush all writable volumes, returning the first error.
 pub const SYS_SYNC: usize = 40;
+/// Synchronize and detach an unused runtime mount by target path.
+pub const SYS_UMOUNT: usize = 41;
 
 const CLOCK_MONOTONIC: isize = 1;
 const TIMER_ABSTIME: usize = 1;
@@ -179,8 +181,8 @@ fn dispatch_other(
             Ok(())
         }
         SYS_RENAMEAT | SYS_TRUNCATE | SYS_FTRUNCATE | SYS_SYNC | SYS_FSYNC | SYS_MOUNT
-        | SYS_OPENAT | SYS_MKDIRAT | SYS_UNLINKAT | SYS_FCNTL | SYS_LSEEK | SYS_UART_RAW_OPEN
-        | SYS_FSTAT | SYS_FSTATAT | SYS_FACCESSAT => {
+        | SYS_UMOUNT | SYS_OPENAT | SYS_MKDIRAT | SYS_UNLINKAT | SYS_FCNTL | SYS_LSEEK
+        | SYS_UART_RAW_OPEN | SYS_FSTAT | SYS_FSTATAT | SYS_FACCESSAT => {
             fs::call::dispatch(context, request);
             Ok(())
         }

@@ -2,6 +2,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <unistd.h>
@@ -119,6 +120,14 @@ ssize_t write(int fd, const void *buf, size_t count) {
 
 int close(int fd) {
     return genrt_result(genrt_syscall1(SYS_CLOSE, fd));
+}
+
+int umount(const char *target) {
+    return genrt_umount_source(target, NULL);
+}
+
+int genrt_umount_source(const char *target, const char *source) {
+    return (int)genrt_syscall2(SYS_UMOUNT, (long)target, (long)source);
 }
 
 int renameat(int oldfd, const char *oldpath, int newfd, const char *newpath) {

@@ -4,6 +4,8 @@
 #include <stddef.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/mount.h>
+#include <genrt/errno.h>
 #include <sys/sysmacros.h>
 #include <dirent.h>
 #include <unistd.h>
@@ -748,5 +750,11 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[1], "concurrent-io")) return concurrent();
     if (!strcmp(argv[1], "pending-progress")) return pending();
     if (!strcmp(argv[1], "deferred-mutations")) return deferred_mutations();
+    if (!strcmp(argv[1], "unmount-rollback")) {
+        CHECK(umount(B) == -GENRT_EIO);
+        CHECK(contents(B "/dynamic", "dynamic:b\n") == 0);
+        CHECK(umount(B) == 0 && FAILS(open(B "/dynamic", O_RDONLY), ENOENT));
+        return 0;
+    }
     return 2;
 }

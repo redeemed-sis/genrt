@@ -41,6 +41,7 @@
 #define SYS_TRUNCATE 38
 #define SYS_FTRUNCATE 39
 #define SYS_SYNC 40
+#define SYS_UMOUNT 41
 
 #define GENRT_F_GETFD 1
 #define GENRT_F_SETFD 2
