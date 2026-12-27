@@ -151,6 +151,16 @@ subject = "production-rmdir-readonly"
 [[steps]]
 action = "expect_case"
 producer = "api-supervisor"
+subject = "production-mount-exec-smoke"
+
+[[steps]]
+action = "expect_case"
+producer = "api-supervisor"
+subject = "production-umount-exec-smoke"
+
+[[steps]]
+action = "expect_case"
+producer = "api-supervisor"
 subject = "production-send-usage"
 
 [[steps]]

@@ -87,6 +87,20 @@ args = ["rmdir", "/bin"]
 expected_exit = 1
 
 [[invocation]]
+program = "mount"
+case = "production-mount-exec-smoke"
+path = "/bin/mount"
+args = ["mount"]
+expected_exit = 0
+
+[[invocation]]
+program = "umount"
+case = "production-umount-exec-smoke"
+path = "/bin/umount"
+args = ["umount", "/proc"]
+expected_exit = 1
+
+[[invocation]]
 program = "send"
 case = "production-send-usage"
 path = "/bin/send"

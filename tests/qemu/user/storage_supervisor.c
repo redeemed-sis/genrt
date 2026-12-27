@@ -283,24 +283,23 @@ static void writable_io(int writing) {
 }
 
 /* Capture the unmodified production image; no console text is a test oracle. */
-static void listing(char **args, int expected, const char *output, const char *diagnostic,
-                    int partial) {
-    const char *subject = "long-listings";
+static void run_program(const char *subject, const char *program, char **args, int expected,
+                        const char *output, const char *diagnostic, int partial) {
     const char *paths[] = {"/mnt/disk/LSOUT", "/mnt/disk/LSERR"};
     pid_t child = fork();
     check(child >= 0, subject);
     if (!child) {
-        for (int i = 0; i < 2; i++) {
+        for (int i = 0; output && i < 2; i++) {
             int fd = open(paths[i], O_WRONLY | O_TRUNC | O_CREAT, 0600);
             if (fd < 3 || dup2(fd, i + 1) != i + 1 || close(fd)) _exit(125);
         }
-        execve("/bin/ls", args, NULL);
+        execve(program, args, NULL);
         _exit(126);
     }
     int status;
     check(waitpid(child, &status, 0) == child && WIFEXITED(status)
           && WEXITSTATUS(status) == expected, subject);
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; output && i < 2; i++) {
         static char bytes[4096];
         int fd = open(paths[i], O_RDONLY);
         ssize_t n = read(fd, bytes, sizeof(bytes) - 1);
@@ -311,6 +310,11 @@ static void listing(char **args, int expected, const char *output, const char *d
                             : (size_t)n == strlen(want) && !memcmp(bytes, want, n), subject);
         check(unlink(paths[i]) == 0, subject);
     }
+}
+
+static void listing(char **args, int expected, const char *output, const char *diagnostic,
+                    int partial) {
+    run_program("long-listings", "/bin/ls", args, expected, output, diagnostic, partial);
 }
 
 static void long_listings(void) {
@@ -851,6 +855,80 @@ static void file_lifecycle(int writing) {
     gtrt_pass(PRODUCER, subject);
 }
 
+static void dynamic_mounts(int writing) {
+    const char *subject = "dynamic-mounts";
+    char *parent = "/mnt/disk", *target = "/mnt/disk/EXTRA", *source = "/dev/disk0p2";
+    const char *seed = "/mnt/disk/EXTRA/seed.txt";
+    const char *rows = "initramfs / ramfs ro 0 0\ndevfs /dev devfs rw 0 0\nprocfs /proc proc rw 0 0\n"
+                       "/dev/disk0p1 /mnt/disk vfat rw 0 0\n/dev/disk0p2 /mnt/disk/EXTRA vfat ro 0 0\n";
+    gtrt_case_start(PRODUCER, subject);
+    check(umount(NULL) == -GENRT_EFAULT && umount("/") == -GENRT_EBUSY
+          && umount("/dev") == -GENRT_EBUSY && umount("/proc") == -GENRT_EBUSY
+          && umount("/mnt") == -GENRT_EINVAL && umount(parent) == -GENRT_EBUSY
+          && genrt_umount_source(target, "/dev/disk0p1") == -GENRT_EBUSY, subject);
+    int fd = open(seed, O_RDONLY);
+    check(fd >= 3 && umount("/mnt/disk/extra") == -GENRT_EBUSY && close(fd) == 0, subject);
+    fd = open(target, O_RDONLY | O_DIRECTORY);
+    check(fd >= 3 && umount(target) == -GENRT_EBUSY && close(fd) == 0, subject);
+    check(chdir(target) == 0 && umount(target) == -GENRT_EBUSY && chdir("/") == 0, subject);
+    run_program(subject, "/bin/cat", (char *[]){"cat", "/proc/mounts", NULL}, 0, rows, "", 0);
+    run_program(subject, "/bin/mount", (char *[]){"mount", "-t", "vfat", NULL}, 0,
+                "/dev/disk0p1 on /mnt/disk type vfat (rw)\n"
+                "/dev/disk0p2 on /mnt/disk/EXTRA type vfat (ro)\n", "", 0);
+    int snapshot = open("/proc/mounts", O_RDONLY);
+    check(snapshot >= 3, subject);
+    run_program(subject, "/bin/umount", (char *[]){"umount", source, NULL}, 0, "", "", 0);
+    char text[512];
+    check(read(snapshot, text, sizeof(text)) == (ssize_t)strlen(rows)
+          && !memcmp(text, rows, strlen(rows)) && close(snapshot) == 0
+          && access(seed, F_OK) == -1 && errno == ENOENT, subject);
+    char diagnostic[160] = {0};
+    if (!writing)
+        snprintf(diagnostic, sizeof(diagnostic), "mount: /dev/disk31p1 on /mnt/disk/EXTRA: %s\n",
+                 strerror(ENOENT));
+    run_program(subject, "/bin/mount", (char *[]){"mount", "-a", NULL}, !writing, "", diagnostic, 0);
+    if (writing) {
+        check(access(seed, F_OK) == -1 && errno == ENOENT, subject); /* noauto */
+        run_program(subject, "/bin/mount", (char *[]){"mount", target, NULL}, 0, "", "", 0);
+    }
+    text_file(seed, "second FAT seed\n", subject);
+    run_program(subject, "/bin/mount", (char *[]){"mount", "-a", NULL}, !writing, "", diagnostic, 0);
+    run_program(subject, "/bin/umount", (char *[]){"umount", target, NULL}, 0, "", "", 0);
+    run_program(subject, "/bin/mount", (char *[]){"mount", "-t", "vfat", "-o", "rw", source, target, NULL},
+                0, "", "", 0);
+    const char *saved = "/mnt/disk/EXTRA/UNMOUNT.TXT";
+    fd = open(saved, O_CREAT | O_TRUNC | O_WRONLY, 0644);
+    check(fd >= 3 && write(fd, "saved", 5) == 5 && close(fd) == 0, subject);
+    /* No fsync: unmount is the durability boundary. Reuse more than a full table. */
+    for (int i = 0; i < 18; ++i) {
+        check(umount(target) == 0 && mount(source, target, "vfat", MS_RDONLY, NULL) == 0, subject);
+    }
+    text_file(saved, "saved", subject);
+    pid_t children[2];
+    for (int i = 0; i < 2; ++i) {
+        check(sched_setforkaffinity(i + 1) == 0, subject);
+        children[i] = fork();
+        check(children[i] >= 0, subject);
+        if (!children[i]) {
+            int rc = umount(target);
+            _exit(rc == 0 ? 0 : (rc == -GENRT_EBUSY || rc == -GENRT_EINVAL) ? 1 : 2);
+        }
+    }
+    int wins = 0;
+    for (int i = 0; i < 2; ++i) {
+        int status;
+        check(waitpid(children[i], &status, 0) == children[i] && WIFEXITED(status)
+              && WEXITSTATUS(status) <= 1, subject);
+        wins += WEXITSTATUS(status) == 0;
+    }
+    check(wins == 1 && umount(parent) == 0 && access("/mnt/disk/SUB", F_OK) == -1
+          && errno == ENOENT, subject);
+    run_program(subject, "/bin/mount", (char *[]){"mount", "/dev/disk0p1", NULL}, 0, NULL, NULL, 0);
+    text_file("/mnt/disk/SUB/seed.txt", "host FAT seed\n", subject);
+    check(umount(parent) == 0, subject);
+    gtrt_pass(PRODUCER, subject);
+}
+
 int main(void) {
     gtrt_ready(PRODUCER, SUITE);
     char phase[8] = {0};
@@ -881,6 +959,7 @@ int main(void) {
     check(alias >= 3 && lseek(alias, 0, SEEK_CUR) == PERSIST_BYTES && close(alias) == 0, subject);
     check(fsync(fd) == 0 && close(fd) == 0, subject);
     gtrt_pass(PRODUCER, subject);
+    dynamic_mounts(writing);
     gtrt_case_start(PRODUCER, "storage-poweroff");
     gtrt_terminal(PRODUCER, "storage-poweroff", "POWER_OFF");
     char *argv[] = {"poweroff", NULL};

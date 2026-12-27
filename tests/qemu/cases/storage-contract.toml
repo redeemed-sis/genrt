@@ -90,6 +90,11 @@ producer = "storage-supervisor"
 subject = "persistence"
 
 [[steps]]
+action = "expect_case"
+producer = "storage-supervisor"
+subject = "dynamic-mounts"
+
+[[steps]]
 action = "expect"
 producer = "storage-supervisor"
 event = "CASE_START"

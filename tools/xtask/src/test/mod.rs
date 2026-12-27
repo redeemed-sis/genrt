@@ -359,7 +359,11 @@ fn prepare_test_initramfs(
             fs::create_dir_all(root.join("etc"))?;
             let mut fstab = String::from("/dev/disk0p1 /mnt/disk vfat defaults 0 0\n");
             if matches!(image, cases::InitImage::StorageVerify) {
-                fstab.push_str("/dev/disk0p2 /mnt/disk/EXTRA fat32 ro 0 0\n");
+                // Both init and mount -a must continue past this missing disk.
+                fstab.push_str("/dev/disk31p1 /mnt/disk/EXTRA vfat ro 0 0\n");
+                fstab.push_str("/dev/./disk0p2 /mnt/disk/extra fat32 ro 0 0\n");
+            } else {
+                fstab.push_str("/dev/disk0p2 /mnt/disk/EXTRA fat32 ro,noauto 0 0\n");
             }
             fs::write(root.join("etc/fstab"), fstab)?;
             provenance.mark_prefix("etc/fstab", crate::initramfs::Origin::TestFixture)?;

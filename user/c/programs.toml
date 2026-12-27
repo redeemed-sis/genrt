@@ -87,6 +87,20 @@ contract = "userspace"
 contract_case = "production-rmdir-readonly"
 
 [[program]]
+name = "mount"
+source = "user/c/mount.c"
+install = "bin/mount"
+contract = "userspace"
+contract_case = "production-mount-exec-smoke"
+
+[[program]]
+name = "umount"
+source = "user/c/umount.c"
+install = "bin/umount"
+contract = "userspace"
+contract_case = "production-umount-exec-smoke"
+
+[[program]]
 name = "send"
 source = "user/c/send.c"
 install = "bin/send"

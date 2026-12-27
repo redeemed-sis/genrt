@@ -1,4 +1,5 @@
 #include <stdarg.h>
+#include <genrt/errno.h>
 #define main init_program_main
 #include "../../user/c/init.c"
 #undef main
@@ -69,12 +70,52 @@ static void reset(const char *contents) {
 }
 
 static int parse(const char *input) {
-    char text[INIT_CONFIG_MAX + 1];
-    struct init_mount parsed[INIT_ENTRIES_MAX];
-    unsigned count, line;
+    char text[FSTAB_BYTES_MAX + 1];
+    struct mount_table table = {.text = text};
+    unsigned line;
     size_t length = strlen(input);
     memcpy(text, input, length + 1);
-    return init_fstab(text, length, parsed, &count, &line);
+    return mount_table_parse(&table, length, 1, &line);
+}
+
+static int snapshot(void) {
+    char *text = malloc(MOUNTS_BYTES_MAX + 1);
+    CHECK(text);
+    char *out = text;
+    for (unsigned i = 0; i < MOUNTS_ENTRIES_MAX; i++) {
+        *out++ = '/';
+        *out++ = (char)('a' + i);
+        for (unsigned j = 2; j < GENRT_PATH_MAX; j++, out += 4) memcpy(out, "\\134", 4);
+        *out++ = ' ';
+        *out++ = '/';
+        *out++ = (char)('A' + i);
+        for (unsigned j = 2; j < GENRT_PATH_MAX; j++, out += 4) memcpy(out, "\\040", 4);
+        memcpy(out, " vfat ro 0 0\n", 13);
+        out += 13;
+    }
+    *out = 0;
+    reset(text);
+    struct mount_table table;
+    unsigned line;
+    CHECK(mount_table_read(&table, 3, 0, &line) == 0 && closed == 1);
+    CHECK(table.count == MOUNTS_ENTRIES_MAX);
+    const struct mount_entry *match;
+    for (unsigned i = 0; i < table.count; i++) {
+        const struct mount_entry *entry = &table.entries[i];
+        CHECK(strlen(entry->source) == GENRT_PATH_MAX && entry->source[2] == '\\');
+        CHECK(strlen(entry->target) == GENRT_PATH_MAX && entry->target[2] == ' ');
+        CHECK(mount_table_find(&table, entry->source, &match) == 0 && match == entry);
+    }
+    free(table.text);
+    free(text);
+
+    reset("initramfs / ramfs ro 0 0\n/dev/test /a vfat rw 0 0\n"
+          "/dev/test /b vfat ro 0 0");
+    CHECK(mount_table_read(&table, 3, 0, &line) == 0 && table.count == 3);
+    CHECK(mount_table_find(&table, "/dev/test", &match) == -EBUSY);
+    CHECK(mount_table_find(&table, "/b", &match) == 0 && !strcmp(match->options, "ro"));
+    free(table.text);
+    return 0;
 }
 
 int main(void) {
@@ -114,9 +155,9 @@ int main(void) {
         "relative /a vfat rw 0 0", "/dev/disk0p1 /a\\400 vfat rw 0 0"
     };
     for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) CHECK(parse(bad[i]) < 0);
-    static char large[INIT_CONFIG_MAX + 2];
-    memset(large, ' ', INIT_CONFIG_MAX + 1);
-    large[INIT_CONFIG_MAX + 1] = 0;
+    static char large[FSTAB_BYTES_MAX + 2];
+    memset(large, ' ', FSTAB_BYTES_MAX + 1);
+    large[FSTAB_BYTES_MAX + 1] = 0;
     reset(large);
     CHECK(init_program_main() == 1 && executed == 0 && mounts == 0);
     char rows[2048] = {0};
@@ -125,5 +166,5 @@ int main(void) {
         snprintf(rows + used, sizeof(rows) - used, "/dev/disk%up1 /mnt/d%u vfat noauto 0 0\n", i, i);
     }
     CHECK(parse(rows) == -GENRT_EOVERFLOW);
-    return 0;
+    return snapshot();
 }
