@@ -151,6 +151,148 @@ fn dissimilar_boundaries_lite_splits_and_paced_fifo() {
 }
 
 #[test]
+fn variable_prefixes_reuse_the_same_fifo_and_synchronize_only_active_bytes() {
+    use crate::sync::WaitQueue;
+    static MODEL: Model = Model::new();
+    static QUEUE: WaitQueue = WaitQueue::new();
+    static CACHE: std::sync::Mutex<std::vec::Vec<(usize, usize, DmaDirection, bool)>> =
+        std::sync::Mutex::new(std::vec::Vec::new());
+    unsafe fn sync(va: usize, len: usize, direction: DmaDirection, publish: bool) {
+        CACHE.lock().unwrap().push((va, len, direction, publish));
+    }
+
+    let fifo = Endpoint::new(1, DmaAddress(0x200), 13, 4, 1, false);
+    let rx = Route::DeviceToMemory(fifo);
+    let tx = Route::MemoryToDevice(fifo);
+    let mut engine = Engine::default();
+    engine.register(vec![MODEL.channel(0, Some(sync))]).unwrap();
+    engine.add_endpoint(fifo);
+    // SAFETY: this test is the sole simulated FIFO owner and guards all PIO.
+    unsafe { engine.authorize(fifo).unwrap() };
+    let lease = engine.request_duplex(fifo, |_, _| true).unwrap();
+    let mut buffer =
+        DmaBuffer::allocate(&lease.channel().capabilities().memory, 256 * 1024, 4).unwrap();
+    let start = buffer.bytes().unwrap().as_ptr() as usize + 4;
+    assert_eq!(
+        buffer.publish_range(usize::MAX, 4, DmaDirection::ToDevice),
+        Err(DmaError::Invalid)
+    );
+    let mut op = lease
+        .prepare(
+            Transfer {
+                source: vec![Segment::new(buffer, 4, 65536).unwrap()],
+                destination: vec![],
+            },
+            8,
+        )
+        .unwrap();
+    CACHE.lock().unwrap().reserve(4);
+    let (_, counts) = allocations(|| {
+        for (route, len) in [(rx, 512), (tx, 65536), (rx, 4096)] {
+            CACHE.lock().unwrap().clear();
+            MODEL.parts.lock().unwrap().clear();
+            let pio = engine.pio(fifo).unwrap();
+            op.configure(route, len).unwrap();
+            assert_eq!(op.submit(), Err(DmaError::Busy));
+            drop(pio);
+            let descriptors = len.div_ceil(65532);
+            assert_eq!(op.descriptors(), (descriptors, 8));
+            {
+                let parts = MODEL.parts.lock().unwrap();
+                assert_eq!(parts.iter().map(|p| p.bytes).sum::<usize>(), len);
+                assert!(parts.iter().all(|p| if route == rx {
+                    p.source == fifo.address()
+                } else {
+                    p.destination == fifo.address()
+                }));
+                assert!(parts.last().unwrap().next.is_none());
+            }
+            op.submit_notifying(&QUEUE).unwrap();
+            assert_eq!(op.configure(tx, 512), Err(DmaError::Busy));
+            assert!(matches!(engine.pio(fifo), Err(DmaError::Busy)));
+            *MODEL.event.lock() = Some(Event::Complete);
+            engine.channels()[0].handle_irq();
+            assert!(QUEUE.wait_until_counter(0, || op.terminal_pending()));
+            assert!(engine.pio(fifo).is_err());
+            assert_eq!(op.poll(), Ok(true));
+            assert!(!op.terminal_pending());
+            let events = CACHE.lock().unwrap();
+            let direction = if route == rx {
+                DmaDirection::FromDevice
+            } else {
+                DmaDirection::ToDevice
+            };
+            assert_eq!(events[0], (start, len, direction, true));
+            assert_eq!(events[1].1, descriptors * 32);
+            assert_eq!(events[2].1, descriptors * 32);
+            assert_eq!(events[3], (start, len, direction, false));
+        }
+    });
+    assert_eq!(counts, (0, 0, 0));
+
+    op.configure(tx, 512).unwrap();
+    assert_eq!(op.configure(rx, 65540), Err(DmaError::Invalid));
+    assert_eq!(op.configure(rx, 3), Err(DmaError::Invalid));
+    assert_eq!(op.descriptors(), (1, 8));
+    assert_eq!(op.state(), State::Prepared);
+    op.submit().unwrap();
+    op.cancel().unwrap();
+    MODEL.reject_tail.store(true, Ordering::Release);
+    assert_eq!(op.configure(rx, 65536), Err(DmaError::Unsupported));
+    assert_eq!(op.state(), State::Unconfigured);
+    assert_eq!(op.submit(), Err(DmaError::Invalid));
+    MODEL.reject_tail.store(false, Ordering::Release);
+    op.configure(rx, 65536).unwrap();
+    MODEL.refuse.store(true, Ordering::Release);
+    assert_eq!(op.submit(), Err(DmaError::Busy));
+    assert!(engine.pio(fifo).is_ok());
+    MODEL.refuse.store(false, Ordering::Release);
+    op.submit().unwrap();
+    assert_eq!(op.wait(0), Err(DmaError::Timeout));
+    assert!(engine.pio(fifo).is_err());
+    op.cancel().unwrap();
+    assert!(engine.pio(fifo).is_ok());
+    op.submit().unwrap();
+    MODEL.stuck.store(true, Ordering::Release);
+    drop(op);
+    assert!(engine.pio(fifo).is_err());
+}
+
+#[test]
+fn combined_wait_rechecks_independent_results_before_registration() {
+    use crate::sync::WaitQueue;
+    use core::sync::atomic::AtomicBool;
+    static MODEL: Model = Model::new();
+    static QUEUE: WaitQueue = WaitQueue::new();
+    let mut engine = Engine::default();
+    engine.register(vec![MODEL.channel(0, None)]).unwrap();
+    let mut op = operation(&engine, 0).unwrap();
+    let fault = AtomicBool::new(false);
+    let ready = |op: &Prepared<'_>| {
+        QUEUE.wait_until_counter(0, || fault.load(Ordering::Acquire) || op.terminal_pending())
+    };
+
+    op.submit_notifying(&QUEUE).unwrap();
+    fault.store(true, Ordering::Release);
+    QUEUE.wake_all();
+    assert!(ready(&op));
+    assert_eq!(op.poll(), Ok(false));
+    op.cancel().unwrap();
+    fault.store(false, Ordering::Release);
+
+    op.submit_notifying(&QUEUE).unwrap();
+    QUEUE.wake_all();
+    assert!(!ready(&op));
+    *MODEL.event.lock() = Some(Event::Complete);
+    engine.channels()[0].handle_irq();
+    assert!(ready(&op));
+    fault.store(true, Ordering::Release);
+    QUEUE.wake_all();
+    assert_eq!(op.poll(), Ok(true));
+    assert!(ready(&op)); // Collecting DMA must not consume the device fault.
+}
+
+#[test]
 fn shared_irq_fault_cancel_and_quarantine() {
     static FIRST: Model = Model::new();
     static SECOND: Model = Model::new();

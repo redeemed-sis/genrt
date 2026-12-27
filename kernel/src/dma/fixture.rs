@@ -10,6 +10,10 @@ pub(crate) struct Model {
     pub(crate) event: IrqSpinLock<Option<Event>>,
     pub(crate) stuck: AtomicBool,
     #[cfg(test)]
+    pub(crate) refuse: AtomicBool,
+    #[cfg(test)]
+    pub(crate) reject_tail: AtomicBool,
+    #[cfg(test)]
     pub(crate) parts: std::sync::Mutex<std::vec::Vec<Descriptor>>,
 }
 
@@ -20,6 +24,10 @@ impl Model {
         Self {
             event: IrqSpinLock::new(None),
             stuck: AtomicBool::new(false),
+            #[cfg(test)]
+            refuse: AtomicBool::new(false),
+            #[cfg(test)]
+            reject_tail: AtomicBool::new(false),
             #[cfg(test)]
             parts: std::sync::Mutex::new(std::vec::Vec::new()),
         }
@@ -72,11 +80,19 @@ unsafe impl Hardware for Backend {
     }
     fn encode(&self, _: Route, part: Descriptor, slot: &mut [u8]) -> Result<(), DmaError> {
         #[cfg(test)]
+        if part.next.is_none() && self.0.reject_tail.load(Ordering::Acquire) {
+            return Err(DmaError::Unsupported);
+        }
+        #[cfg(test)]
         self.0.parts.lock().unwrap().push(part);
         slot[..8].copy_from_slice(&part.bytes.to_le_bytes());
         Ok(())
     }
     unsafe fn start(&self, _: DmaAddress) -> bool {
+        #[cfg(test)]
+        if self.0.refuse.load(Ordering::Acquire) {
+            return false;
+        }
         self.0.event.lock().take();
         true
     }

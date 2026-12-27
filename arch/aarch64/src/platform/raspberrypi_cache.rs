@@ -42,14 +42,14 @@ pub(crate) unsafe fn synchronize_loaded_code(pa: usize) {
 /// Synchronize exclusive DMA lines with the point of coherency. Task context,
 /// linear in bytes; no allocation or IRQ exclusion.
 /// # Arguments
-/// * `start` - Page-aligned direct-map alias.
-/// * `len` - Initialized allocation size excluding trailing frame padding.
+/// * `start` - First byte of a possibly unaligned direct-map range.
+/// * `len` - Nonempty extent within the exclusive allocation.
 /// * `direction` - Device access during the loan.
 /// * `publish` - True before device ownership, false after quiescence.
 /// # Returns
 /// After system ordering and any required cache maintenance.
 /// # Safety
-/// Caller owns all affected lines, including final padding. No concurrent
+/// Caller owns all affected lines, including both partial edges. No concurrent
 /// device accesses or CPU aliases are allowed during either transition.
 pub(crate) unsafe fn dma_sync(
     start: usize,
@@ -66,7 +66,8 @@ pub(crate) unsafe fn dma_sync(
         asm!("dsb sy","mrs {ctr}, CTR_EL0",ctr=out(reg)ctr,options(nostack));
         let line = 4 << ((ctr >> 16) & 15);
         if publish || !read_only {
-            for address in (start..start + len).step_by(line) {
+            let first = start & !(line - 1);
+            for address in (first..start + len).step_by(line) {
                 if !publish {
                     asm!("dc ivac, {}",in(reg)address,options(nostack));
                 } else if read_only {

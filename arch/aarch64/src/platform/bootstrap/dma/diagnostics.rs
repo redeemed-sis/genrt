@@ -56,12 +56,19 @@ fn fill(op: &mut Prepared<'_>, seed: u8) -> Result<(), DmaError> {
     Ok(())
 }
 
-fn verify(op: &mut Prepared<'_>, seed: u8) -> Result<(), DmaError> {
+fn verify(op: &mut Prepared<'_>, seed: u8, length: usize) -> Result<(), DmaError> {
     let mut pos = 0;
     for i in 0..op.segment_counts().1 {
         let bytes = op.destination(i)?;
         for &byte in bytes.iter() {
-            if byte != pattern(pos, seed) {
+            // A short transfer must also preserve the dirty bytes sharing
+            // the final cache line and every unused destination segment.
+            let expected = if pos < length {
+                pattern(pos, seed)
+            } else {
+                !seed
+            };
+            if byte != expected {
                 return Err(DmaError::Failed);
             }
             pos += 1;
@@ -77,8 +84,7 @@ pub(super) fn run(engine: &'static Engine) -> Result<(), DmaError> {
         let id = channel.id();
         let limit = channel.capabilities().max_bytes;
         for (src, dst) in [
-            (&[4][..], &[4][..]),
-            (&[SIZE], &[SIZE]),
+            (&[SIZE][..], &[SIZE][..]),
             (&[4100, SIZE - 4100], &[16384, SIZE - 16384]),
         ] {
             let mut op = prepare(engine, id, src, dst)?;
@@ -91,15 +97,16 @@ pub(super) fn run(engine: &'static Engine) -> Result<(), DmaError> {
                 op.cancel()?;
                 kernel::info!("dma-test: channel={} cancel={:?}", id.index, op.state());
             }
-            for seed in [0x5a, 0xa5] {
+            for (seed, len) in [(0x5a, SIZE), (0x33, 4), (0x66, 8192), (0xa5, SIZE)] {
+                op.configure(Route::MemoryToMemory, len)?;
                 fill(&mut op, seed)?;
                 op.submit()?;
                 op.wait(WAIT_MS)?;
-                verify(&mut op, seed)?;
+                verify(&mut op, seed, len)?;
             }
         }
         kernel::info!(
-            "dma-test: channel={} limit={} bytes=4,65536,sg repeats=2 IRQ OK",
+            "dma-test: channel={} limit={} bytes=65536,4,8192,65536 contiguous+sg IRQ OK",
             id.index,
             limit
         );
@@ -114,7 +121,7 @@ pub(super) fn run(engine: &'static Engine) -> Result<(), DmaError> {
     }
     for (seed, op) in &mut shared {
         op.wait(WAIT_MS)?;
-        verify(op, *seed)?;
+        verify(op, *seed, SIZE)?;
     }
     kernel::info!("dma-test: shared channels={} integrity OK", shared.len());
     sched::thread_spawn(
@@ -150,7 +157,7 @@ fn load() -> Result<(), DmaError> {
         op.wait(WAIT_MS)?;
         count += 1;
     }
-    verify(&mut op, 0x33)?;
+    verify(&mut op, 0x33, SIZE)?;
     kernel::info!("dma-test: LOAD_END copies={count} integrity OK");
     Ok(())
 }

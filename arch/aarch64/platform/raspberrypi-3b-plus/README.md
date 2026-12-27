@@ -695,7 +695,9 @@ using `dma-test.itb` instead of `genrt.itb`. Verify the byte count and FIT
 before booting. No card updates or peripheral DMA are needed.
 
 Check the firmware mask, registered channels, per-channel cancellation and
-copy results, then the shared-channel integrity result. A shell alone does
+copy results, then the shared-channel integrity result. Each channel reuses
+contiguous and scatter-gather chains at 65536, 4, 8192 and 65536 bytes.
+Short copies also check the untouched destination suffix. A shell alone does
 not prove success: DMA is optional. Six seconds after the exercise starts
 its load task, it runs repeated 64 KiB copies for ten seconds. Compare CPU3
 `rtbench` before `LOAD_BEGIN` and between `LOAD_BEGIN` and `LOAD_END`;

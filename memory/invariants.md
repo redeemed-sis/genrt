@@ -371,14 +371,17 @@ Changes that invalidate one require architecture review and an ADR.
   transfers lease the OFD instead. Either path may acquire the volume and
   then physical disk; never acquire them in reverse.
 - DMA uses page-exclusive backing and checked full-range bus translations,
-  never borrowed caller memory. Synchronize every payload and descriptor on
-  ownership changes. Coherent rings retain their own handoff protocol.
-  Only permitted channels and exclusively delegated peripheral ports may
-  be leased. IRQ sharing never grants peer access. Submission and IRQ work
-  allocate nothing; task recovery and cache work run outside IRQ locks.
+  never borrowed caller memory. Exclude CPU access to each loaned allocation;
+  synchronize active payload ranges and used descriptors on ownership changes.
+  Coherent rings retain their own handoff protocol. Only permitted channels
+  and authorized peripheral ports may be bound. PIO and DMA access to one
+  port are mutually exclusive. IRQ sharing never grants peer access.
+  Reconfiguration, submission, recovery and IRQ work allocate nothing;
+  task recovery and cache work run outside IRQ locks.
   A timeout does not cancel DMA. Before reuse, drain hardware and retire old
   notifications. If stop is uncertain, quarantine the channel, its port
-  claim and all DMA-visible storage. See [ADR-0094](decisions/ADR-0094-dma-ownership.md).
+  claim and all DMA-visible storage. See [ADR-0094](decisions/ADR-0094-dma-ownership.md)
+  and [ADR-0097](decisions/ADR-0097-reusable-dma.md).
 - Block requests/transfers have finite driver-owned deadlines. FAT
   has no global call/time budget and no hard wall-time guarantee;
   no disk waits or traversal belong in IRQ/scheduler/timer or RT measurements.

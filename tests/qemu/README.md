@@ -124,7 +124,9 @@ remain uninstrumented and reject diagnostic kernel markers.
   compares the test SPI priority with the console's. `direct-waits` checks
   competing consumers, timed waits, stale signals and cross-CPU thread/IRQ
   notification. `dma-lifecycle` uses test-only device status and an actual
-  CPU0 timer IRQ to complete a blocked CPU1 transfer. It checks frame return,
+  CPU0 timer IRQ to complete a blocked CPU1 transfer. A second wait combines
+  a peripheral fault and DMA completion: cancel on the independent fault,
+  then reuse the same channel for a longer transfer. It checks frame return,
   timeout, recovered failure, reuse and retention on an uncertain drop.
   This tests [DMA ownership](../../kernel/src/dma/README.md), not Pi hardware.
   `preemptible-waitpid` verifies an IRQ switch inside a syscall,

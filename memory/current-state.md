@@ -516,11 +516,13 @@ accepted ADRs remain authoritative when details differ.
   and non-coherent Pi property messages independently of engine channels.
   Pi bootstrap intersects DTB and firmware masks. The BCM2835 engine leases
   Normal and Lite channels, chains finite memory and paced FIFO operations,
-  and uses shared or dedicated IRQs with scheduler completions. The SDHOST
-  endpoint is described but not delegated; storage and UART still use PIO.
-  Only `--dma-test` runs the Pi diagnostics. The [board checks](../docs/testing.md#raspberry-pi-dma-verification)
-  cover memory copies, not peripheral transfers. See
-  [ADR-0094](decisions/ADR-0094-dma-ownership.md).
+  and uses shared or dedicated IRQs with scheduler completions. Reusable
+  chains support variable prefixes, duplex port bindings, guarded PIO and
+  joint peripheral/DMA waits. The SDHOST endpoint is discovered but not
+  authorized for DMA; storage and UART still use PIO. Only `--dma-test`
+  runs the Pi diagnostics. The [recorded board checks](../docs/testing.md#raspberry-pi-dma-verification)
+  predate dynamic transfers. See [ADR-0094](decisions/ADR-0094-dma-ownership.md)
+  and [ADR-0097](decisions/ADR-0097-reusable-dma.md).
 - [File lifetime](decisions/ADR-0102-file-lifecycle.md) separates unlink
   and replacement from last close. Open regular files survive with zero
   links. Live directories and mountpoints still reject removal. Rename

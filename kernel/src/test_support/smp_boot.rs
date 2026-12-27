@@ -549,6 +549,10 @@ static CLAIMS: AtomicUsize = AtomicUsize::new(0);
 static READABLE: WaitQueue = WaitQueue::new();
 static DMA: crate::dma::fixture::Model = crate::dma::fixture::Model::new();
 static DMA_ARMED: AtomicUsize = AtomicUsize::new(0);
+static DMA_EVENTS: WaitQueue = WaitQueue::new();
+static DEVICE_FAULT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+const DMA_DONE_IRQ: usize = 1;
+const DEVICE_FAULT_IRQ: usize = 2;
 static IRQ_DONE: Completion = Completion::new();
 static IRQ_ARMED: AtomicUsize = AtomicUsize::new(0);
 
@@ -558,12 +562,22 @@ static IRQ_ARMED: AtomicUsize = AtomicUsize::new(0);
 /// # Returns
 /// After bounded notification, without switching or allocating.
 pub(crate) fn notify_from_timer(cpu: cpu::CpuId) {
-    if cpu.index() == 0 && DMA_ARMED.swap(0, Ordering::AcqRel) == 1 {
-        use crate::irq::IrqHandler;
-        *DMA.event.lock() = Some(crate::dma::Event::Complete);
-        crate::dma::Engine::get().unwrap().channels()[0].handle_irq();
+    if cpu.index() != 0 {
+        return;
     }
-    if cpu.index() == 0 && IRQ_ARMED.swap(0, Ordering::AcqRel) == 1 {
+    match DMA_ARMED.swap(0, Ordering::AcqRel) {
+        DMA_DONE_IRQ => {
+            use crate::irq::IrqHandler;
+            *DMA.event.lock() = Some(crate::dma::Event::Complete);
+            crate::dma::Engine::get().unwrap().channels()[0].handle_irq();
+        }
+        DEVICE_FAULT_IRQ => {
+            DEVICE_FAULT.store(true, Ordering::Release);
+            DMA_EVENTS.wake_all();
+        }
+        _ => {}
+    }
+    if IRQ_ARMED.swap(0, Ordering::AcqRel) == 1 {
         IRQ_DONE.complete();
     }
 }
@@ -707,6 +721,20 @@ fn preemptible_waitpid() -> ScenarioResult {
     Ok(())
 }
 
+fn deliver_dma_event(event: usize) -> ScenarioResult {
+    let deadline = time::uptime_ms() + WORKER_TIMEOUT_MS;
+    DMA_ARMED.store(event, Ordering::Release);
+    // Both the coordinator and timer IRQ run on CPU0. Wait for the IRQ to
+    // consume this event before arming another; a sleep can expire on entry.
+    while DMA_ARMED.load(Ordering::Acquire) != 0 {
+        if time::uptime_ms() >= deadline {
+            return Err("DMA_IRQ_DELIVERY");
+        }
+        sched::msleep(2);
+    }
+    Ok(())
+}
+
 fn dma_lifecycle() -> ScenarioResult {
     use crate::{
         dma::{DmaError, Engine, Event, fixture::operation},
@@ -733,10 +761,51 @@ fn dma_lifecycle() -> ScenarioResult {
             return Err("DMA_WAIT");
         }
     }
-    DMA_ARMED.store(1, Ordering::Release);
-    sched::msleep(2);
+    deliver_dma_event(DMA_DONE_IRQ)?;
     if sched::thread_join(remote) != Ok(1) || before != free_frame_count() {
         return Err("DMA_WAKE");
+    }
+    // A peripheral fault can stop DREQ permanently. Wake independently of
+    // DMA, cancel in task context, then reuse the same channel and queue.
+    let remote = spawn_on(cpu_id(1), |_| {
+        let Ok(mut op) = operation(Engine::get().unwrap(), 1) else {
+            return 0;
+        };
+        for len in [4, 16] {
+            if op
+                .configure(crate::dma::Route::MemoryToMemory, len)
+                .is_err()
+                || op.submit_notifying(&DMA_EVENTS).is_err()
+            {
+                return 0;
+            }
+            let deadline = time::now_counter() + time::ms_to_counts(WORKER_TIMEOUT_MS);
+            if !DMA_EVENTS.wait_until_counter(deadline, || {
+                DEVICE_FAULT.load(Ordering::Acquire) || op.terminal_pending()
+            }) {
+                return 0;
+            }
+            if DEVICE_FAULT.swap(false, Ordering::AcqRel) {
+                if len != 4 || op.poll() != Ok(false) || op.cancel().is_err() {
+                    return 0;
+                }
+            } else if len != 16 || op.poll() != Ok(true) {
+                return 0;
+            }
+        }
+        1
+    })?;
+    for event in [DEVICE_FAULT_IRQ, DMA_DONE_IRQ] {
+        let deadline = time::uptime_ms() + WORKER_TIMEOUT_MS;
+        while DMA_EVENTS.len_for_test() == 0 || !sched::blocked_for_test(remote) {
+            if time::uptime_ms() >= deadline {
+                return Err("DMA_COMBINED_WAIT");
+            }
+        }
+        deliver_dma_event(event)?;
+    }
+    if sched::thread_join(remote) != Ok(1) || before != free_frame_count() {
+        return Err("DMA_COMBINED_WAKE");
     }
     let mut op = operation(engine, 1).map_err(|_| "DMA_REUSE")?;
     op.submit().map_err(|_| "DMA_SUBMIT")?;

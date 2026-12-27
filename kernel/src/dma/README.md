@@ -17,9 +17,13 @@ Padding belongs to that allocation, so cache maintenance cannot discard a
 neighbor's writes. The allocation is not a mapping of borrowed kernel or
 userspace data. Use `bytes()` only during CPU ownership:
 
-1. Publish with `ToDevice` for a reader, `FromDevice` for a writer, or
+1. Use `publish` for all bytes or `publish_range(offset, len, direction)`
+   for a nonempty subrange. The address returned includes the offset.
+   Use `ToDevice` for a reader, `FromDevice` for a writer, or
    `Bidirectional` for a request/response buffer. Coherent memory needs
-   ordering; non-coherent memory also needs the platform cache hook.
+   ordering; on Pi the cache hook covers all intersecting lines, cleaning
+   boundary bytes before device writes. The loan excludes CPU access to
+   the whole allocation, including bytes sharing a partial line.
 2. Keep the owner alive. While published, `bytes()` returns `Busy`.
 3. Only after confirmed quiescence may the driver call unsafe `reclaim()`.
    Dropping an outstanding loan retains its frames, even after timeout.
@@ -36,9 +40,13 @@ Neither consumer needs an `Engine`.
 [engine.rs](engine.rs) registers permitted physical channels before publishing
 the immutable boot catalog. An IRQ line can serve multiple channels. A
 peripheral request signal (DREQ) selects pacing, not a channel or an IRQ.
-Discovery of an `Endpoint` does not grant access. Before publication its driver
-must exclusively delegate the port through `authorize`; this excludes PIO.
-A lease claims both the channel and any delegated port until release.
+Discovery of an `Endpoint` does not grant access. Before publication the
+driver may authorize DMA on the port. It then guards **every** PIO access
+to that FIFO with `engine.pio(endpoint)?`, including IRQ access. The guard
+does not disable IRQs or spin. A lease reserves a channel and prevents a
+second binding, but an idle binding does not exclude PIO. A submission
+competes with the guard for exclusive access until collection or confirmed
+cancellation. Keep unrelated control/status register access in the driver.
 
 For a 64 KiB memory copy on the Pi, a client in task context can use:
 
@@ -69,11 +77,46 @@ FIFO stays fixed across splits. Preparation rejects invalid shapes and
 insufficient caller-selected capacity before any submission. `descriptors()`
 reports used and allocated counts. There is no common 64 KiB limit.
 
+## Variable requests
+
+`request` reserves one route. `request_duplex` requires support for both
+directions on one authorized port. Allocate for the largest transfer once;
+the populated memory side selects the initial direction. For example, with
+an authorized `fifo` and a compatible channel:
+
+```rust
+let lease = engine.request_duplex(fifo, |_, _| true)?;
+let memory = lease.channel().capabilities().memory;
+let buffer = DmaBuffer::allocate(&memory, 65536, 4)?;
+let mut op = lease.prepare(Transfer {
+    source: vec![Segment::new(buffer, 0, 65536)?],
+    destination: vec![],
+}, 2)?;
+
+op.configure(Route::MemoryToDevice(fifo), 512)?;
+op.source(0)?[..512].copy_from_slice(payload);
+op.submit()?;
+op.wait(500)?;
+
+op.configure(Route::DeviceToMemory(fifo), 4096)?;
+op.submit()?;
+op.wait(500)?;
+let received = &op.destination(0)?[..4096];
+```
+
+This shows only the DMA side. The driver sequences peripheral commands,
+checks device status and handles errors. Invalid lengths or routes leave the
+old configuration intact. A failed encoding can overwrite links and leaves
+`State::Unconfigured`; configure successfully before resubmitting. A prefix can span
+multiple segments. Each accessor exposes the full segment after collection,
+but only the requested prefix is valid output. Repeated `submit()` calls
+reuse the last encoded chain.
+
 ## Completion and reuse
 
-- Preparation allocates and encodes the chain once. Submission synchronizes
-  all payloads and descriptors and arms one channel without allocating.
-  Cache work scales with the allocated bytes; it runs outside the IRQ lock.
+- Preparation allocates the chain once. Reconfiguration, submission,
+  notification and recovery allocate nothing. Only active payload ranges
+  and used descriptor slots need cache work, outside the IRQ lock.
 - IRQ and polling sample live status under the same channel lock. Only a
   final success or a fault latches a result. The handler signals the common
   `Completion` after unlocking. An already acknowledged delivery cannot
@@ -89,5 +132,15 @@ reports used and allocated counts. There is no common 64 KiB limit.
   backing and the port claim permanently. No worker, per-descriptor wakeup,
   cyclic mode or userspace mapping is involved.
 
-See [ADR-0094](../../../memory/decisions/ADR-0094-dma-ownership.md) and
+For a combined wait, use `op.submit_notifying(&EVENTS)` with a resident
+`WaitQueue`. The peripheral IRQ first publishes its own sticky status,
+then calls `EVENTS.wake_all()` outside the device lock. In task context use
+`EVENTS.wait_until_counter(deadline, || fault() || op.terminal_pending())`.
+The condition is checked even if the notification preceded registration.
+Collect with `poll()` or cancel on peripheral failure. Wait separately for
+any remaining device conditions under the same deadline. A notification
+is not proof of success; retire old peripheral IRQs before resetting status.
+
+See [ADR-0094](../../../memory/decisions/ADR-0094-dma-ownership.md),
+[ADR-0097](../../../memory/decisions/ADR-0097-reusable-dma.md) and
 [board verification](../../../docs/testing.md#raspberry-pi-dma-verification).

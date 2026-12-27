@@ -96,6 +96,10 @@ pub struct Capabilities {
 }
 
 impl Route {
+    pub(super) fn unit(self, c: &Capabilities) -> usize {
+        c.alignment.max(self.endpoint().map_or(1, |e| e.width))
+    }
+
     pub(super) fn endpoint(self) -> Option<Endpoint> {
         match self {
             Self::MemoryToMemory => None,
@@ -143,6 +147,10 @@ impl Segment {
         }
         let start = DmaAddress(buffer.device_address().0 + offset as u64);
         Ok(Self { buffer, start, len })
+    }
+
+    fn offset(&self) -> usize {
+        (self.start.0 - self.buffer.device_address().0) as usize
     }
 }
 
@@ -213,7 +221,8 @@ impl<'a> Cursor<'a> {
 }
 
 impl Transfer {
-    fn validate(&self, route: Route, c: &Capabilities, unit: usize) -> Result<usize, DmaError> {
+    pub(super) fn validate(&self, route: Route, c: &Capabilities) -> Result<usize, DmaError> {
+        let unit = route.unit(c);
         let total = |segments: &[Segment]| {
             segments.iter().try_fold(0usize, |sum, s| {
                 if !s.buffer.available(&c.memory)
@@ -236,25 +245,36 @@ impl Transfer {
     }
 
     pub(super) fn build(
-        &self,
+        &mut self,
         route: Route,
-        c: &Capabilities,
+        len: usize,
         chain: &mut DmaBuffer,
         hw: &dyn super::Hardware,
     ) -> Result<usize, DmaError> {
-        let unit = c.alignment.max(route.endpoint().map_or(1, |e| e.width));
+        let c = hw.capabilities();
+        let unit = route.unit(&c);
         let limit = c.max_bytes / unit * unit;
         if limit == 0 {
             return Err(DmaError::Unsupported);
         }
-        let mut left = self.validate(route, c, unit)?;
-        let mut src = Cursor::new(
-            &self.source,
-            route.endpoint().filter(|_| self.source.is_empty()),
-        );
+        debug_assert!(len != 0 && len.is_multiple_of(unit));
+        // The entire stream was validated at preparation. Only a prefix of
+        // that stream can be submitted, even when the FIFO direction flips.
+        let mut left = len;
+        let reverse = match route {
+            Route::MemoryToMemory => false,
+            Route::DeviceToMemory(_) => !self.source.is_empty(),
+            Route::MemoryToDevice(_) => !self.destination.is_empty(),
+        };
+        let (source, destination) = if reverse {
+            (&self.destination, &self.source)
+        } else {
+            (&self.source, &self.destination)
+        };
+        let mut src = Cursor::new(source, route.endpoint().filter(|_| source.is_empty()));
         let mut dst = Cursor::new(
-            &self.destination,
-            route.endpoint().filter(|_| self.destination.is_empty()),
+            destination,
+            route.endpoint().filter(|_| destination.is_empty()),
         );
         let base = chain.device_address().0;
         let mut count = 0;
@@ -272,6 +292,7 @@ impl Transfer {
             } else {
                 Some(DmaAddress(base + (count * size) as u64))
             };
+            slot.fill(0);
             hw.encode(
                 route,
                 Descriptor {
@@ -283,16 +304,28 @@ impl Transfer {
                 slot,
             )?;
         }
+        if reverse {
+            // Commit the new direction only after the final link was encoded.
+            core::mem::swap(&mut self.source, &mut self.destination);
+        }
         Ok(count)
     }
 
-    pub(super) fn publish(&mut self) {
+    pub(super) fn publish(&mut self, len: usize) {
         for (segments, direction) in [
             (&mut self.source, DmaDirection::ToDevice),
             (&mut self.destination, DmaDirection::FromDevice),
         ] {
+            let mut left = len;
             for s in segments {
-                s.buffer.publish(direction).expect("prepared CPU ownership");
+                let take = left.min(s.len);
+                s.buffer
+                    .publish_range(s.offset(), take, direction)
+                    .expect("validated segment");
+                left -= take;
+                if left == 0 {
+                    break;
+                }
             }
         }
     }
@@ -313,7 +346,7 @@ impl Transfer {
             &mut self.source
         };
         let s = segments.get_mut(index).ok_or(DmaError::Invalid)?;
-        let offset = (s.start.0 - s.buffer.device_address().0) as usize;
+        let offset = s.offset();
         Ok(&mut s.buffer.bytes()?[offset..offset + s.len])
     }
 }

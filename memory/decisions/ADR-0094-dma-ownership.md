@@ -4,6 +4,9 @@
 
 Accepted
 
+Partially superseded by [ADR-0097](ADR-0097-reusable-dma.md) for the
+duration of exclusive peripheral access and transfer reconfiguration.
+
 ## Context
 
 VirtIO and the VideoCore property mailbox already access physical memory

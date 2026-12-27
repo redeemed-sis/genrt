@@ -40,9 +40,9 @@ impl DmaDevice {
     /// * `bus` - Corresponding device address.
     /// * `size` - Accessible bytes.
     /// * `cache` - None for coherent RAM, otherwise a nonblocking architecture
-    ///   hook receiving an isolated CPU alias, byte count, direction and
-    ///   true on publication, false on return. It must complete maintenance
-    ///   and ordering before returning.
+    ///   hook receiving a possibly unaligned CPU subrange, direction and
+    ///   true on publication, false on return. Cover all intersecting lines,
+    ///   preserving bytes outside the range, and complete ordering on return.
     /// # Returns
     /// A reusable mapping policy.
     /// # Errors
@@ -95,6 +95,12 @@ impl DmaDevice {
     }
 }
 
+struct Loan {
+    offset: usize,
+    len: usize,
+    direction: DmaDirection,
+}
+
 /// A page-exclusive contiguous allocation. Dropping an outstanding loan
 /// deliberately retains its frames: only a confirmed return permits reuse.
 pub struct DmaBuffer {
@@ -102,7 +108,7 @@ pub struct DmaBuffer {
     address: DmaAddress,
     va: usize,
     len: usize,
-    owner: Option<DmaDirection>,
+    owner: Option<Loan>,
     #[cfg(not(test))]
     frames: FrameRange,
     #[cfg(test)]
@@ -218,12 +224,41 @@ impl DmaBuffer {
     /// # Errors
     /// Busy for a second loan.
     pub fn publish(&mut self, direction: DmaDirection) -> Result<DmaAddress, DmaError> {
+        self.publish_range(0, self.len, direction)
+    }
+
+    /// Publish one extent while excluding CPU access to the entire allocation.
+    /// Task context, no allocation or blocking. The device may only use this
+    /// extent; reclamation synchronizes exactly the same range.
+    /// # Arguments
+    /// * `offset` - First byte relative to this buffer.
+    /// * `len` - Nonzero extent in bytes.
+    /// * `direction` - Permitted device access.
+    /// # Returns
+    /// Device address of the first published byte.
+    /// # Errors
+    /// Busy for an outstanding loan, Invalid for empty or out-of-bounds ranges.
+    pub fn publish_range(
+        &mut self,
+        offset: usize,
+        len: usize,
+        direction: DmaDirection,
+    ) -> Result<DmaAddress, DmaError> {
         if self.owner.is_some() {
             return Err(DmaError::Busy);
         }
-        self.sync(direction, true);
-        self.owner = Some(direction);
-        Ok(self.address)
+        if len == 0 || offset.checked_add(len).is_none_or(|end| end > self.len) {
+            return Err(DmaError::Invalid);
+        }
+        let loan = Loan {
+            offset,
+            len,
+            direction,
+        };
+        self.sync(&loan, true);
+        self.owner = Some(loan);
+        // Allocation validated the entire translated interval.
+        Ok(DmaAddress(self.address.0 + offset as u64))
     }
 
     /// Synchronize a returned loan in task context, without allocation.
@@ -232,15 +267,15 @@ impl DmaBuffer {
     /// # Safety
     /// The device must be quiescent with all outstanding accesses drained.
     pub unsafe fn reclaim(&mut self) {
-        if let Some(direction) = self.owner.take() {
-            self.sync(direction, false);
+        if let Some(loan) = self.owner.take() {
+            self.sync(&loan, false);
         }
     }
 
-    fn sync(&self, direction: DmaDirection, publish: bool) {
+    fn sync(&self, loan: &Loan, publish: bool) {
         if let Some(cache) = self.device.cache {
             // SAFETY: page-isolated owner; bootstrap supplied the cache hook.
-            unsafe { cache(self.va, self.len, direction, publish) }
+            unsafe { cache(self.va + loan.offset, loan.len, loan.direction, publish) }
         } else {
             fence(if publish {
                 Ordering::Release

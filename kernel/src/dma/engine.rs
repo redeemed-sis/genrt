@@ -1,10 +1,11 @@
 //! Controller registration, exclusive leases and finite operation ownership.
 use super::{
-    Capabilities, Descriptor, DmaAddress, DmaBuffer, DmaDirection, DmaError, Route, Transfer,
+    Capabilities, Descriptor, DmaAddress, DmaBuffer, DmaDirection, DmaError, Endpoint, Route,
+    Transfer,
 };
 use crate::{
     irq::{IrqHandler, IrqResult},
-    sync::{Completion, IrqSpinLock, OncePublication},
+    sync::{Completion, IrqSpinLock, OncePublication, WaitQueue},
     time,
 };
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
@@ -100,6 +101,8 @@ pub enum Stop {
 /// Logical client state. IRQ results are collected in task context.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum State {
+    /// Encoding failed; storage is CPU-owned but must be configured again.
+    Unconfigured,
     /// Validated CPU-owned chain.
     Prepared,
     /// Hardware owns all backing, including uncollected terminal events.
@@ -123,6 +126,7 @@ struct Gate {
     result: Option<Event>,
     // Always retain one reference here. The IRQ can never run the destructor.
     signal: Arc<Completion>,
+    notify: Option<&'static WaitQueue>,
 }
 
 /// Boot-resident control plane. No payload pointers escape to IRQ context.
@@ -151,6 +155,7 @@ impl Channel {
                 stopping: false,
                 result: None,
                 signal: Arc::new(Completion::new()),
+                notify: None,
             }),
         }
     }
@@ -170,7 +175,7 @@ impl Channel {
     // An old controller delivery has no generation tag: only live status of
     // a drained/rearmed channel may claim a result, never the delivery alone.
     fn service(&self, irq: bool) -> bool {
-        let signal = {
+        let (signal, notify) = {
             let mut gate = self.gate.lock();
             // The controller may already have snapshotted a condition that
             // polling consumed. Credit one delivery, never a new completion.
@@ -191,9 +196,14 @@ impl Channel {
                 return true;
             }
             gate.result = Some(event);
-            gate.signal.clone()
+            (gate.signal.clone(), gate.notify.take())
         };
         signal.complete();
+        if let Some(queue) = notify {
+            queue.wake_all();
+        }
+        // Keep the rearm interlock until both notifications have retired.
+        drop(signal);
         true
     }
 
@@ -215,12 +225,44 @@ impl IrqHandler for Channel {
     }
 }
 
+// One driver can keep its channel reservation while switching the FIFO
+// between CPU and device access. A poisoned channel releases neither.
+struct Port {
+    endpoint: Endpoint,
+    bound: AtomicBool,
+    busy: AtomicBool,
+}
+
+impl Port {
+    fn claim(&self) -> Result<(), DmaError> {
+        self.busy
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .map(|_| ())
+            .map_err(|_| DmaError::Busy)
+    }
+
+    fn release(&self) {
+        self.busy.store(false, Ordering::Release);
+    }
+}
+
+/// Exclusive CPU access to a peripheral port, without a spinlock. Keep
+/// this guard until the driver has ordered its last PIO access.
+#[must_use]
+pub struct PioGuard<'a>(&'a Port);
+
+impl Drop for PioGuard<'_> {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
 /// Frozen controller catalog. Only configuration extends the catalog.
 #[derive(Default)]
 pub struct Engine {
     channels: Vec<Arc<Channel>>,
-    endpoints: Vec<super::Endpoint>,
-    ports: Vec<(super::Endpoint, AtomicBool)>,
+    endpoints: Vec<Endpoint>,
+    ports: Vec<Port>,
 }
 
 static ENGINE: OncePublication<Engine> = OncePublication::new();
@@ -260,16 +302,16 @@ impl Engine {
     /// * `endpoint` - Validated bus address and request wiring.
     /// # Returns
     /// After bootstrap catalog growth. No I/O.
-    pub fn add_endpoint(&mut self, endpoint: super::Endpoint) {
+    pub fn add_endpoint(&mut self, endpoint: Endpoint) {
         self.endpoints.push(endpoint);
     }
     /// # Returns
     /// Immutable endpoint inventory for device initialization. No I/O.
-    pub fn endpoints(&self) -> &[super::Endpoint] {
+    pub fn endpoints(&self) -> &[Endpoint] {
         &self.endpoints
     }
 
-    /// Authorize one exclusively delegated hardware port during bootstrap.
+    /// Authorize DMA on a driver-owned hardware port during bootstrap.
     /// Metadata for a PIO-only peripheral must remain unbound.
     /// # Arguments
     /// * `endpoint` - Previously discovered endpoint.
@@ -278,20 +320,45 @@ impl Engine {
     /// # Errors
     /// Invalid for unknown wiring or a duplicate bus port.
     /// # Safety
-    /// The driver permanently delegates the port and its accessible address
-    /// span to this engine, including the permitted directions. No PIO,
-    /// competing driver, or alias may access it while delegated.
-    pub unsafe fn authorize(&mut self, endpoint: super::Endpoint) -> Result<(), DmaError> {
+    /// The driver must validate the address span and supported directions,
+    /// exclude aliases and competing drivers, and use [`Self::pio`] for
+    /// every subsequent CPU access to this port, including from IRQs.
+    pub unsafe fn authorize(&mut self, endpoint: Endpoint) -> Result<(), DmaError> {
         if !self.endpoints.contains(&endpoint)
             || self
                 .ports
                 .iter()
-                .any(|(e, _)| e.address() == endpoint.address())
+                .any(|port| port.endpoint.address() == endpoint.address())
         {
             return Err(DmaError::Invalid);
         }
-        self.ports.push((endpoint, AtomicBool::new(false)));
+        self.ports.push(Port {
+            endpoint,
+            bound: AtomicBool::new(false),
+            busy: AtomicBool::new(false),
+        });
         Ok(())
+    }
+
+    fn port(&self, endpoint: Endpoint) -> Result<&Port, DmaError> {
+        self.ports
+            .iter()
+            .find(|p| p.endpoint == endpoint)
+            .ok_or(DmaError::Unsupported)
+    }
+
+    /// Try to exclude DMA while the peripheral driver services its port.
+    /// No allocation, blocking, IRQ masking or hardware access.
+    /// # Arguments
+    /// * `endpoint` - Exact authorized wiring.
+    /// # Returns
+    /// An exclusive guard independent of any idle channel reservation.
+    /// # Errors
+    /// Unsupported for unknown ports; Busy during PIO, DMA or quarantine.
+    pub fn pio(&self, endpoint: Endpoint) -> Result<PioGuard<'_>, DmaError> {
+        let port = self.port(endpoint)?;
+        port.claim()?;
+        Ok(PioGuard(port))
     }
 
     /// Publish once after configuration. No allocation or blocking.
@@ -329,37 +396,62 @@ impl Engine {
         route: Route,
         accept: impl Fn(ChannelId, Capabilities) -> bool,
     ) -> Result<Lease<'_>, DmaError> {
-        let port = match route.endpoint() {
-            None => None,
-            Some(e) => Some(
-                &self
-                    .ports
-                    .iter()
-                    .find(|(key, _)| *key == e)
-                    .ok_or(DmaError::Unsupported)?
-                    .1,
-            ),
-        };
+        self.select(Binding::Fixed(route), accept)
+    }
+
+    /// Reserve a single channel supporting both directions of the same FIFO.
+    /// No allocation, MMIO or waiting.
+    /// # Arguments
+    /// * `endpoint` - Authorized peripheral binding.
+    /// * `accept` - Additional client requirements checked before reservation.
+    /// # Returns
+    /// An exclusive lease; the initial memory stream selects read or write.
+    /// # Errors
+    /// Unsupported if no match; Busy if already bound or quarantined.
+    pub fn request_duplex(
+        &self,
+        endpoint: Endpoint,
+        accept: impl Fn(ChannelId, Capabilities) -> bool,
+    ) -> Result<Lease<'_>, DmaError> {
+        self.select(Binding::Duplex(endpoint), accept)
+    }
+
+    fn select(
+        &self,
+        binding: Binding,
+        accept: impl Fn(ChannelId, Capabilities) -> bool,
+    ) -> Result<Lease<'_>, DmaError> {
+        let port = match binding {
+            Binding::Fixed(route) => route.endpoint(),
+            Binding::Duplex(endpoint) => Some(endpoint),
+        }
+        .map(|ep| self.port(ep))
+        .transpose()?;
         let mut error = DmaError::Unsupported;
         for channel in &self.channels {
             let c = channel.capabilities();
-            if route.matches(channel.id.controller, &c)
-                && channel.hardware.supports(route)
-                && accept(channel.id, c)
-            {
+            let supported =
+                |r: Route| r.matches(channel.id.controller, &c) && channel.hardware.supports(r);
+            let compatible = match binding {
+                Binding::Fixed(route) => supported(route),
+                Binding::Duplex(ep) => {
+                    supported(Route::DeviceToMemory(ep)) && supported(Route::MemoryToDevice(ep))
+                }
+            };
+            if compatible && accept(channel.id, c) {
                 if channel
                     .taken
                     .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
                     .is_ok()
                 {
-                    if port.is_some_and(|p| p.swap(true, Ordering::Acquire)) {
+                    if port.is_some_and(|p| p.bound.swap(true, Ordering::Acquire)) {
                         channel.taken.store(false, Ordering::Release);
                         return Err(DmaError::Busy);
                     }
                     return Ok(Lease {
                         port,
                         channel,
-                        route,
+                        binding,
                         poisoned: false,
                     });
                 }
@@ -370,18 +462,24 @@ impl Engine {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Binding {
+    Fixed(Route),
+    Duplex(Endpoint),
+}
+
 /// Exclusive right to arm one channel. Never transferred to the IRQ handler.
 pub struct Lease<'a> {
     channel: &'a Channel,
-    port: Option<&'a AtomicBool>,
-    route: Route,
+    port: Option<&'a Port>,
+    binding: Binding,
     poisoned: bool,
 }
 impl Drop for Lease<'_> {
     fn drop(&mut self) {
         if !self.poisoned {
             if let Some(port) = self.port {
-                port.store(false, Ordering::Release);
+                port.bound.store(false, Ordering::Release);
             }
             self.channel.taken.store(false, Ordering::Release);
         }
@@ -403,19 +501,31 @@ impl<'a> Lease<'a> {
     /// CPU-owned, reusable operation. Allocates frame backing only here.
     /// # Errors
     /// Invalid ranges, unsupported encodings or insufficient descriptor capacity.
-    pub fn prepare(self, transfer: Transfer, capacity: usize) -> Result<Prepared<'a>, DmaError> {
+    pub fn prepare(
+        self,
+        mut transfer: Transfer,
+        capacity: usize,
+    ) -> Result<Prepared<'a>, DmaError> {
         let c = self.channel.capabilities();
+        let route = match self.binding {
+            Binding::Fixed(route) => route,
+            Binding::Duplex(ep) if transfer.source.is_empty() => Route::DeviceToMemory(ep),
+            Binding::Duplex(ep) => Route::MemoryToDevice(ep),
+        };
+        let length = transfer.validate(route, &c)?;
         let size = capacity
             .checked_mul(c.descriptor_size)
             .filter(|n| *n > 0)
             .ok_or(DmaError::Capacity)?;
         let mut chain = DmaBuffer::allocate(&c.memory, size, c.descriptor_alignment)?;
-        let count = transfer.build(self.route, &c, &mut chain, self.channel.hardware.as_ref())?;
+        let count = transfer.build(route, length, &mut chain, self.channel.hardware.as_ref())?;
         Ok(Prepared {
             lease: self,
             chain,
             transfer,
             count,
+            capacity: length,
+            length,
             state: State::Prepared,
         })
     }
@@ -428,10 +538,62 @@ pub struct Prepared<'a> {
     chain: DmaBuffer,
     transfer: Transfer,
     count: usize,
+    capacity: usize,
+    length: usize,
     state: State,
 }
 
 impl Prepared<'_> {
+    fn check_idle(&self) -> Result<(), DmaError> {
+        match self.state {
+            State::Poisoned => Err(DmaError::Poisoned),
+            State::Active | State::Cancelling => Err(DmaError::Busy),
+            _ => Ok(()),
+        }
+    }
+
+    /// Encode a new prefix in existing storage. No allocation, I/O or waiting.
+    /// A duplex reversal moves the same memory segments between `source` and
+    /// `destination`. CPU accessors always expose the full segment capacities.
+    /// # Arguments
+    /// * `route` - One of the routes validated when acquiring this channel.
+    /// * `length` - Nonzero aligned bytes, at most the initial stream length.
+    /// # Returns
+    /// A reusable prepared chain; [`Self::submit`] starts hardware separately.
+    /// # Errors
+    /// Busy or Poisoned while ownership is unavailable; Invalid for a bad
+    /// extent, Unsupported for an unreserved route. After an encoding error
+    /// configure again before submitting; the buffers remain CPU-owned.
+    pub fn configure(&mut self, route: Route, length: usize) -> Result<(), DmaError> {
+        self.check_idle()?;
+        if length == 0
+            || length > self.capacity
+            || !length.is_multiple_of(route.unit(&self.lease.channel.capabilities()))
+        {
+            return Err(DmaError::Invalid);
+        }
+        let permitted = match self.lease.binding {
+            Binding::Fixed(required) => route == required,
+            Binding::Duplex(ep) => route.endpoint() == Some(ep),
+        };
+        if !permitted {
+            return Err(DmaError::Unsupported);
+        }
+        // A backend may reject a later slot after modifying earlier links.
+        // Never allow submission of such a partially overwritten chain.
+        self.state = State::Unconfigured;
+        self.count = 0;
+        self.count = self.transfer.build(
+            route,
+            length,
+            &mut self.chain,
+            self.lease.channel.hardware.as_ref(),
+        )?;
+        self.length = length;
+        self.state = State::Prepared;
+        Ok(())
+    }
+
     /// # Returns
     /// Current client state without sampling registers.
     pub fn state(&self) -> State {
@@ -459,6 +621,7 @@ impl Prepared<'_> {
     /// # Errors
     /// Invalid index or Busy while hardware may own the bytes.
     pub fn source(&mut self, index: usize) -> Result<&mut [u8], DmaError> {
+        self.check_idle().map_err(|_| DmaError::Busy)?;
         self.transfer.bytes(false, index)
     }
     /// # Arguments
@@ -468,6 +631,7 @@ impl Prepared<'_> {
     /// # Errors
     /// Invalid index or Busy while hardware may own the bytes.
     pub fn destination(&mut self, index: usize) -> Result<&mut [u8], DmaError> {
+        self.check_idle().map_err(|_| DmaError::Busy)?;
         self.transfer.bytes(true, index)
     }
 
@@ -475,14 +639,39 @@ impl Prepared<'_> {
     /// # Returns
     /// After asynchronous admission; completion may already be pending.
     /// # Errors
-    /// Poisoned, or Busy during another submission, retiring signal, or
-    /// refusal before hardware admission.
+    /// Invalid after failed encoding, Poisoned after uncertain stop, or Busy
+    /// during PIO, another submission, retiring signal or hardware refusal.
     pub fn submit(&mut self) -> Result<(), DmaError> {
+        self.start(None)
+    }
+
+    /// Also notify a driver's condition queue on a terminal DMA event.
+    /// No allocation or blocking. The queue is a wakeup, not the result.
+    /// # Arguments
+    /// * `queue` - Resident queue shared with a peripheral IRQ producer.
+    ///   Wait on [`Self::terminal_pending`] or independently latched device
+    ///   state. Publish peripheral state before waking the same queue.
+    /// # Returns
+    /// After admission, even if an IRQ has already published the result.
+    /// # Errors
+    /// Invalid, Busy or Poisoned as for [`Self::submit`].
+    pub fn submit_notifying(&mut self, queue: &'static WaitQueue) -> Result<(), DmaError> {
+        self.start(Some(queue))
+    }
+
+    /// Observe the DMA side of a combined wait without MMIO or collection.
+    /// # Returns
+    /// True for an uncollected terminal IRQ result. Takes only the short
+    /// channel IRQ lock. No allocation or blocking.
+    pub fn terminal_pending(&self) -> bool {
+        self.state == State::Active && self.lease.channel.gate.lock().result.is_some()
+    }
+
+    fn start(&mut self, notify: Option<&'static WaitQueue>) -> Result<(), DmaError> {
+        self.check_idle()?;
         let channel = self.lease.channel;
-        match self.state {
-            State::Poisoned => return Err(DmaError::Poisoned),
-            State::Active | State::Cancelling => return Err(DmaError::Busy),
-            _ => {}
+        if self.state == State::Unconfigured {
+            return Err(DmaError::Invalid);
         }
         {
             let mut gate = channel.gate.lock();
@@ -494,15 +683,25 @@ impl Prepared<'_> {
             gate.result = None;
             gate.stopping = false;
         }
-        self.transfer.publish();
+        if let Some(port) = self.lease.port {
+            port.claim()?;
+        }
+        self.transfer.publish(self.length);
         let first = self
             .chain
-            .publish(DmaDirection::ToDevice)
+            .publish_range(
+                0,
+                self.count * channel.capabilities().descriptor_size,
+                DmaDirection::ToDevice,
+            )
             .expect("CPU-owned chain");
         let admitted = {
             let mut gate = channel.gate.lock();
             // SAFETY: all segments and descriptors are pinned by this owner.
             gate.armed = unsafe { channel.hardware.start(first) };
+            if gate.armed {
+                gate.notify = notify;
+            }
             gate.armed
         };
         if !admitted {
@@ -604,6 +803,7 @@ impl Prepared<'_> {
                     let outcome = channel.hardware.stop(first, expired);
                     if !matches!(outcome, Stop::Pending) || expired {
                         gate.armed = false;
+                        gate.notify = None;
                         match outcome {
                             Stop::Cancelled { acknowledged } => {
                                 gate.consumed |= acknowledged;
@@ -644,6 +844,9 @@ impl Prepared<'_> {
         unsafe {
             self.chain.reclaim();
             self.transfer.reclaim();
+        }
+        if let Some(port) = self.lease.port {
+            port.release();
         }
     }
 }
