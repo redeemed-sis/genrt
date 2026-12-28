@@ -1,9 +1,36 @@
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <syscall.h>
 #include <sys/mount.h>
 
 #include "mount_table.h"
+
+static int load_hostname(void) {
+    int fd = open("/etc/hostname", O_RDONLY);
+    if (fd < 0) return errno == ENOENT ? 0 : -errno;
+
+    /* Leave room for CRLF and one extra byte to detect overlong input. */
+    char name[HOST_NAME_MAX + 3];
+    size_t len = 0;
+    int error = 0;
+    while (len < sizeof(name)) {
+        ssize_t n = read(fd, name + len, sizeof(name) - len);
+        if (n < 0) { error = -errno; break; }
+        if (!n) break;
+        len += (size_t)n;
+    }
+    if (close(fd) < 0 && !error) error = -errno;
+    if (error) return error;
+    if (len && name[len - 1] == '\n') {
+        len--;
+        if (len && name[len - 1] == '\r') len--;
+    }
+    if (!len || len > HOST_NAME_MAX || memchr(name, '\n', len) || memchr(name, '\r', len))
+        return -EINVAL;
+    return sethostname(name, len) < 0 ? -errno : 0;
+}
 
 static int mount_filesystems(void) {
     unsigned line;
@@ -33,6 +60,8 @@ static int mount_filesystems(void) {
 }
 
 int main(void) {
+    int error = load_hostname();
+    if (error) dprintf(2, "init: warning: /etc/hostname failed (%d)\n", error);
     if (mount_filesystems()) return 1;
     char *argv[] = {"shell", NULL};
     execve("/bin/shell", argv, environ);

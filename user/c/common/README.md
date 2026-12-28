@@ -40,6 +40,13 @@ on its shared file status. There is no permission
 enforcement or signal delivery. A reaped fault retains terminal status
 0x7f; it is neither a stop nor a normal exit.
 
+[identity.c](identity.c) implements `uname` from `<sys/utsname.h>` and
+`gethostname` and `sethostname` from `<unistd.h>`. The getter reads
+`uname().nodename` on each call. Provide `HOST_NAME_MAX + 1` bytes
+(`<limits.h>`) to fit any name. A buffer too small for the current name
+and its NUL is left unchanged; the call returns -1 with `ENAMETOOLONG`.
+The setter takes an explicit byte length. See the [ABI](../aarch64/README.md#system-identity).
+
 Genrt-specific mount, reboot, affinity and profiling APIs retain
 their direct negative error convention. Use `<genrt/errno.h>` only for
 these interfaces, the strict parsers and explicit raw calls.

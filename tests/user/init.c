@@ -7,6 +7,9 @@
 #define CHECK(condition) do { if (!(condition)) return __LINE__; } while (0)
 
 static const char *input;
+static const char *hostname_file;
+static size_t host_position;
+static char hostname[HOST_NAME_MAX + 1];
 static size_t input_len, position;
 static int opened, read_error, mounts, fail_mount, executed, closed;
 static char mounted[2][64];
@@ -16,6 +19,11 @@ static char warning_text[2][256];
 
 int init_test_open(const char *path, int flags) {
     (void)flags;
+    if (!strcmp(path, "/etc/hostname")) {
+        if (hostname_file) return 4;
+        errno = ENOENT;
+        return -1;
+    }
     if (strcmp(path, "/etc/fstab") != 0 || opened < 0) {
         errno = opened < 0 ? -opened : ENOENT;
         return -1;
@@ -23,7 +31,14 @@ int init_test_open(const char *path, int flags) {
     return opened;
 }
 ssize_t init_test_read(int fd, void *output, size_t length) {
-    (void)fd;
+    if (fd == 4) {
+        size_t left = strlen(hostname_file) - host_position;
+        if (length > left) length = left;
+        if (length > 7) length = 7;
+        memcpy(output, hostname_file + host_position, length);
+        host_position += length;
+        return (ssize_t)length;
+    }
     if (read_error) { errno = EIO; return -1; }
     if (length > input_len - position) length = input_len - position;
     if (length > 7) length = 7;
@@ -32,6 +47,12 @@ ssize_t init_test_read(int fd, void *output, size_t length) {
     return (ssize_t)length;
 }
 int init_test_close(int fd) { (void)fd; closed++; return 0; }
+int init_test_sethostname(const char *name, size_t len) {
+    if (len > HOST_NAME_MAX || !len) { errno = EINVAL; return -1; }
+    memcpy(hostname, name, len);
+    hostname[len] = 0;
+    return 0;
+}
 int init_test_execve(const char *path, char *const argv[], char *const envp[]) {
     (void)envp;
     if (strcmp(path, "/bin/shell") || strcmp(argv[0], "shell") || argv[1]) return -22;
@@ -60,6 +81,9 @@ long genrt_syscall5(long nr, long source, long target, long type, long flags, lo
 }
 
 static void reset(const char *contents) {
+    hostname_file = NULL;
+    hostname[0] = 0;
+    host_position = 0;
     input = contents;
     input_len = strlen(contents);
     position = 0;
@@ -119,6 +143,13 @@ static int snapshot(void) {
 }
 
 int main(void) {
+    reset("");
+    hostname_file = "raspberrypi-3b";
+    CHECK(init_program_main() == 1 && executed && !warnings && closed == 2
+          && !strcmp(hostname, hostname_file));
+    reset("");
+    hostname_file = "first\nsecond\n";
+    CHECK(init_program_main() == 1 && executed && !hostname[0] && warnings == 1 && stderr_only);
     reset("# comments\n/dev/disk0p1 /mnt/my\\040disk vfat defaults,rw 0 00\n"
           "/dev/disk0p2 /mnt/unused fat32 ro,noauto 0 0\n"
           "/dev/disk1p3 /mnt/my\\040disk/DATA fat32 ro 0 0\n");

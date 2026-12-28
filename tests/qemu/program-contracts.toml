@@ -45,6 +45,13 @@ args = ["pwd"]
 expected_exit = 0
 
 [[invocation]]
+program = "uname"
+case = "production-uname"
+path = "/bin/uname"
+args = ["uname", "-a"]
+expected_exit = 0
+
+[[invocation]]
 program = "taskset"
 case = "production-taskset-exec-smoke"
 path = "/bin/taskset"

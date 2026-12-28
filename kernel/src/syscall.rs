@@ -1,6 +1,6 @@
 use crate::{
     arch::{ActiveContext, SyscallRequest},
-    errno, fs,
+    errno, fs, identity,
     memory::user::{self, UserCopyError},
     power, process, sched, time,
 };
@@ -75,6 +75,10 @@ pub const SYS_UMOUNT: usize = 41;
 pub const SYS_POLL: usize = 42;
 /// Replace the process file creation mask and return its previous value.
 pub const SYS_UMASK: usize = 43;
+/// Read a snapshot of the five fixed-width system identity fields.
+pub const SYS_UNAME: usize = 44;
+/// Replace the global nodename from a length-delimited byte sequence.
+pub const SYS_SETHOSTNAME: usize = 45;
 
 const CLOCK_MONOTONIC: isize = 1;
 const TIMER_ABSTIME: usize = 1;
@@ -204,6 +208,19 @@ fn dispatch_other(
             sys_sched_getaffinity(context, request);
             Ok(())
         }
+        SYS_UNAME => {
+            let snapshot = identity::uname();
+            let _copy = crate::sync::preempt::PreemptGuard::enter();
+            let result = user::copy_to_user(request.arg(0), snapshot.as_flattened())
+                .map(|()| 0)
+                .map_err(user_copy_errno);
+            context.set_syscall_result(errno::syscall_ret(result));
+            Ok(())
+        }
+        SYS_SETHOSTNAME => {
+            context.set_syscall_result(errno::syscall_ret(sys_sethostname(request)));
+            Ok(())
+        }
         SYS_REBOOT => {
             sys_reboot(context, request);
             Ok(())
@@ -277,6 +294,16 @@ fn sys_sched_getaffinity(context: &mut ActiveContext<'_>, request: SyscallReques
     })();
 
     context.set_syscall_result(errno::syscall_ret(result));
+}
+
+fn sys_sethostname(request: SyscallRequest) -> Result<usize, errno::Errno> {
+    let mut bytes = [0; identity::NAME_MAX];
+    let name = bytes.get_mut(..request.arg(1)).ok_or(errno::EINVAL)?;
+    {
+        let _copy = crate::sync::preempt::PreemptGuard::enter();
+        user::copy_from_user(name, request.arg(0)).map_err(user_copy_errno)?;
+    }
+    identity::set_hostname(name)
 }
 
 fn sys_reboot(context: &mut ActiveContext<'_>, request: SyscallRequest) {

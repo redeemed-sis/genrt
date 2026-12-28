@@ -1,5 +1,7 @@
 #include "affinity.h"
 #include "protocol.h"
+#include <string.h>
+#include <sys/utsname.h>
 #include <time.h>
 
 #define CHILD_EXIT_CODE 41
@@ -37,6 +39,51 @@ static struct timespec timespec_add_ns(struct timespec value, long ns) {
         value.tv_nsec -= 1000000000L;
     }
     return value;
+}
+
+static int await_hostname(const char *expected) {
+    char node[GENRT_UTSNAME_LEN + 1];
+    struct timespec now, deadline;
+    if (clock_gettime(CLOCK_MONOTONIC, &deadline)) return 0;
+    deadline.tv_sec += 2;
+    do {
+        if (gethostname(node, sizeof(node))) return 0;
+        if (!strcmp(node, expected)) return 1;
+    } while (!clock_gettime(CLOCK_MONOTONIC, &now) && timespec_before(&now, &deadline));
+    return 0;
+}
+
+static void hostname_updates(void) {
+    const char *name = "hostname-updates";
+    gtrt_case_start(producer, name);
+    struct utsname initial, first, second, observed;
+    if (uname(&initial) || sched_setforkaffinity(1)) gtrt_fail(producer, name, "SETUP");
+    first = second = initial;
+    memset(first.nodename, 'a', GENRT_UTSNAME_LEN);
+    memset(second.nodename, 0, sizeof(second.nodename));
+    second.nodename[0] = 'b';
+    pid_t child = fork();
+    if (child < 0) gtrt_fail(producer, name, "FORK");
+    if (!child) {
+        /* Wait for the reader to acknowledge the first full-length name. */
+        if (sethostname(first.nodename, GENRT_UTSNAME_LEN) || !await_hostname(second.nodename))
+            _exit(1);
+        for (int i = 0; i < 128; i++) {
+            if (sethostname(first.nodename, GENRT_UTSNAME_LEN)
+                || sethostname(second.nodename, 1)) _exit(1);
+        }
+        _exit(0);
+    }
+    if (!await_hostname(first.nodename) || sethostname(second.nodename, 1))
+        gtrt_fail(producer, name, "START");
+    for (int i = 0; i < 256; i++) {
+        if (uname(&observed) || (memcmp(&observed, &first, sizeof(observed))
+            && memcmp(&observed, &second, sizeof(observed)))) gtrt_fail(producer, name, "SNAPSHOT");
+    }
+    char node[GENRT_UTSNAME_LEN + 1];
+    if (!wait_for_exit(child, 0) || gethostname(node, sizeof(node)) || strcmp(node, "b")
+        || sethostname(initial.nodename, strlen(initial.nodename))) gtrt_fail(producer, name, "FINAL");
+    gtrt_pass(producer, name);
 }
 
 static void explicit_placement(void) {
@@ -380,6 +427,7 @@ int main(int argc, char **argv) {
     heap_lifecycle();
     allocator_lifecycle();
     exec_arguments();
+    hostname_updates();
     explicit_placement();
     one_shot_placement();
     override_placement();

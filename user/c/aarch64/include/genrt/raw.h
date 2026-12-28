@@ -44,6 +44,8 @@
 #define SYS_UMOUNT 41
 #define SYS_POLL 42 /* struct pollfd * (8-byte entries), nfds, sign-extended int ms */
 #define SYS_UMASK 43 /* x0: new mask, returns the previous nine permission bits */
+#define SYS_UNAME 44 /* x0: writable struct utsname */
+#define SYS_SETHOSTNAME 45 /* x0: bytes, x1: length excluding NUL */
 
 #define GENRT_F_GETFD 1
 #define GENRT_F_SETFD 2

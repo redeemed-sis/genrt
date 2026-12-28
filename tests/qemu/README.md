@@ -104,6 +104,9 @@ remain uninstrumented and reject diagnostic kernel markers.
   `temporary-creation` runs mkstemp and mkdtemp on two CPUs with the same
   FAT32 template. Both boots check descriptor I/O, distinct live entries,
   an existing file, read-only rejection and cleanup.
+  `uname-cli` captures production `/bin/uname` output, errors and exit
+  status after production init reads a CRLF hostname on the first boot
+  and starts without the file on the second.
   `file-lifecycle` exercises unlink with duplicate and inherited descriptors,
   immediate name reuse, moved cwd and directory descriptors, open destination
   replacement during cross-CPU lookup, zero extension and global sync.
@@ -158,6 +161,9 @@ remain uninstrumented and reject diagnostic kernel markers.
   malformed operands), Picolibc formatting, compiler builtins, errno and parsing, and exact
   production `/bin/rtbench` execution plus positive-workload and invalid-CLI
   wait/exit contracts, including verbose output and duplicate verbosity rejection.
+  `system-identity` checks all five raw and public uname fields, invalid
+  pointers, length limits and failed hostname updates. The procfs test
+  compares the complete version line with the xtask build identity.
   The exact production initializer executes two failing mount requests in a
   controlled diskless image and must still exec the shell and exit successfully.
   API checks include raw and Picolibc metadata, access and UART descriptors.
@@ -184,7 +190,8 @@ remain uninstrumented and reject diagnostic kernel markers.
   user address.
 - `smp-userspace-contract`: four-CPU production kernel plus a test supervisor
   covering one-shot fork placement, exact affinity masks, affinity preservation
-  across exec, remote process lifecycle, production `taskset` placement, and
+  across exec, remote process lifecycle, production `taskset` placement,
+  concurrent hostname snapshots while CPU1 alternates short and full names,
   owner-local absolute sleep on a secondary CPU, and a short production
   `taskset 1 rtbench` run. A separate CPU1-pinned rtbench child lets the
   supervisor assert its immutable affinity before wait/reap without adding

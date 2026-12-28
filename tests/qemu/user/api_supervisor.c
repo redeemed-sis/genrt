@@ -194,6 +194,7 @@ int main(void) {
     gtrt_ready(producer, "userspace-contract");
     init_affinity();
     run_case("support-library");
+    run_case("system-identity");
     run_case("file-io");
     run_case("descriptors");
     run_case("raw-descriptors");

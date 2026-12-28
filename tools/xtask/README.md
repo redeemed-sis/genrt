@@ -17,6 +17,21 @@ cargo xtask dist --tag v0.0.0-local.1 --output-dir /tmp/genrt-dist
 
 Use `cargo xtask --help` for the complete current command surface.
 
+## Build identity
+
+For QEMU and Raspberry Pi, [identity.rs](src/identity.rs) derives the
+release from the nearest reachable `v`-prefixed SemVer tag reported by
+`git describe`, and the revision from the abbreviated commit ID. For
+example, a development build after `v0.5.0` reports `0.5.0` with `uname -r`,
+`git.2975a0da2c0c` with `uname -v` and `genrt kernel 0.5.0+git.2975a0da2c0c`
+in `/proc/version`. At the exact tag the procfs line omits the revision suffix.
+Missing tag or revision metadata gives `unknown` for the corresponding
+field. Fetch tags and history for a release build. Neither Cargo package
+versions, local edits, wall-clock time nor `dist --tag` labels override
+the source identity.
+
+## Build profiles
+
 Diagnostic `--wake-profile` builds use separate Cargo and linked artifact
 directories. QEMU output goes below `target/wake-profile/`; Pi output goes below
 `target/raspberrypi-3b-plus/wake-profile/`. Ordinary `ci` and `dist` never enable

@@ -6,6 +6,7 @@
 #include <string.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/utsname.h>
 
 #define PRODUCER "storage-supervisor"
 #define SUITE "storage-contract"
@@ -310,6 +311,26 @@ static void run_program(const char *subject, const char *program, char **args, i
                             : (size_t)n == strlen(want) && !memcmp(bytes, want, n), subject);
         check(unlink(paths[i]) == 0, subject);
     }
+}
+
+static void uname_cli(int writing) {
+    const char *subject = "uname-cli";
+    gtrt_case_start(PRODUCER, subject);
+    struct utsname info;
+    check(uname(&info) == 0 && !strcmp(info.nodename, writing ? "fixture-pi" : "genrt"), subject);
+    char *flags[] = {NULL, "-s", "-n", "-r", "-v", "-m"};
+    const char *values[] = {"genrt", "genrt", info.nodename, info.release, info.version, "aarch64"};
+    char output[sizeof(info) + 1];
+    for (unsigned i = 0; i < sizeof(flags) / sizeof(flags[0]); i++) {
+        snprintf(output, sizeof(output), "%s\n", values[i]);
+        run_program(subject, "/bin/uname", (char *[]){"uname", flags[i], NULL}, 0, output, "", 0);
+    }
+    snprintf(output, sizeof(output), "genrt %s %s %s aarch64\n",
+             info.nodename, info.release, info.version);
+    run_program(subject, "/bin/uname", (char *[]){"uname", "-a", NULL}, 0, output, "", 0);
+    run_program(subject, "/bin/uname", (char *[]){"uname", "-x", NULL}, 2,
+                "", "usage: uname [-asnrvm]\n", 0);
+    gtrt_pass(PRODUCER, subject);
 }
 
 static void listing(char **args, int expected, const char *output, const char *diagnostic,
@@ -995,6 +1016,7 @@ int main(void) {
     scale_traversal(writing);
     writable_io(writing);
     temporary_creation();
+    uname_cli(writing);
     long_listings();
     shared_offsets();
     concurrent_append();

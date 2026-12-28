@@ -2,6 +2,9 @@
 #include "affinity.h"
 #include "syscall.h"
 #include <sys/stat.h>
+#include <sys/utsname.h>
+#include <limits.h>
+#include <genrt/errno.h>
 #include <sys/sysmacros.h>
 #include <dirent.h>
 #include <poll.h>
@@ -70,6 +73,30 @@ static int metadata(void) {
     return 0;
 }
 
+static int system_identity(void) {
+    const struct utsname expected = {"genrt", "genrt", EXPECT_RELEASE, EXPECT_VERSION, "aarch64"};
+    struct utsname info;
+    memset(&info, 0xff, sizeof(info));
+    if (genrt_syscall1(SYS_UNAME, (long)&info) || memcmp(&info, &expected, sizeof(info))) return 1;
+    if (genrt_syscall1(SYS_UNAME, 0) != -GENRT_EFAULT
+        || genrt_syscall1(SYS_UNAME, (long)"readonly") != -GENRT_EFAULT
+        || uname(NULL) != -1 || errno != EFAULT) return 2;
+
+    char full[HOST_NAME_MAX], name[HOST_NAME_MAX + 1];
+    memset(full, 'x', sizeof(full));
+    if (sethostname(full, sizeof(full)) || uname(&info)
+        || memcmp(info.nodename, full, sizeof(full)) || info.nodename[HOST_NAME_MAX]) return 3;
+    if (genrt_syscall2(SYS_SETHOSTNAME, 0, 3) != -GENRT_EFAULT
+        || sethostname("a\0b", 3) != -1 || errno != EINVAL
+        || sethostname("", 0) != -1 || errno != EINVAL
+        || sethostname(info.nodename, sizeof(info.nodename)) != -1 || errno != EINVAL) return 4;
+    name[0] = '!';
+    if (gethostname(name, HOST_NAME_MAX) != -1 || errno != ENAMETOOLONG || name[0] != '!'
+        || gethostname(name, sizeof(name)) || strcmp(name, info.nodename)) return 5;
+    if (sethostname("genrt", 5) || uname(&info) || memcmp(&info, &expected, sizeof(info))) return 6;
+    return 0;
+}
+
 static int procfs_files(void) {
     static const char *names[] = {"uptime", "version", "meminfo", "cpuinfo", "mounts"};
     static const char *labels[] = {".", "genrt kernel ", "FramesFree: ", "processor: 0\n",
@@ -95,6 +122,7 @@ static int procfs_files(void) {
             || text[used - 1] != '\n' || close(fd)) return 20;
         text[used] = 0;
         if (!strstr(text, labels[i])) return 21;
+        if (i == 1 && strcmp(text, "genrt kernel " EXPECT_DISPLAY "\n")) return 21;
         if (i == 0 && (used < 12 || text[used-11] != '.'
             || strspn(text + used-10, "0123456789") != 9)) return 22;
         if (i == 2) {
@@ -764,6 +792,7 @@ int main(int argc, char **argv) {
     if (argc != 2) {
         return 64;
     }
+    if (strcmp(argv[1], "system-identity") == 0) return system_identity();
     if (strcmp(argv[1], "support-library") == 0) {
         int line = support_library();
         if (line != 0) dprintf(STDERR_FILENO, "support library failed at line %d\n", line);

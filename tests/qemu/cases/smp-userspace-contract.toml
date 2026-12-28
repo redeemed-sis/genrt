@@ -31,6 +31,11 @@ subject = "exec-arguments"
 [[steps]]
 action = "expect_case"
 producer = "smp-api-supervisor"
+subject = "hostname-updates"
+
+[[steps]]
+action = "expect_case"
+producer = "smp-api-supervisor"
 subject = "explicit-placement"
 
 [[steps]]

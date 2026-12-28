@@ -416,12 +416,17 @@ accepted ADRs remain authoritative when details differ.
 - The syscall ABI supports `openat`, `read`, `write`, `close`, `dup`, `dup2`,
   `fsync`, `lseek`, `getdents64`, `mount`, `mkdirat`, `unlinkat`, `fcntl`,
   `renameat`, `truncate`, `ftruncate`, `sync`, `umount`, `poll`, `umask`,
+  `uname`, `sethostname`,
   `fstat`, `fstatat`, `faccessat`, `chdir`, `getcwd`, `brk`, `fork`, `execve`, `waitpid`, `sched_setforkaffinity`,
   `sched_getaffinity`, `clock_gettime`, `clock_getres`, `clock_nanosleep`,
   Linux-shaped `reboot`, and `exit` with negative errno returns. Restart and
   power off use PSCI on QEMU and the watchdog/firmware backend on Pi. Both
   are terminal on success and allocate nothing; all processes may
   currently request them because credentials are not implemented.
+- [System identity](decisions/ADR-0111-system-identity.md) shares build
+  metadata between uname and procfs. The kernel initializes a single
+  nodename to `genrt`. Init optionally sets it from `/etc/hostname`;
+  gethostname reads it through uname.
 
 ## Filesystem and console
 

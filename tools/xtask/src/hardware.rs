@@ -97,6 +97,7 @@ fn build_inner(
 
     let mut cargo = Command::new("cargo");
     crate::panic_policy::configure(&mut cargo, true)?;
+    crate::identity::current().configure(&mut cargo)?;
     run(cargo
         .args(["build", "--locked", "--release", "-p", "genrt-arch-aarch64"])
         .args(["--target", AARCH64_TARGET, "--no-default-features"])

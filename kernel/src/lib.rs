@@ -21,6 +21,7 @@ pub mod dma;
 pub mod dtb;
 pub mod errno;
 pub mod fs;
+mod identity;
 mod init;
 pub mod ipc;
 pub mod irq;

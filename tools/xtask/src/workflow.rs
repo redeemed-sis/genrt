@@ -19,10 +19,11 @@ const AARCH64_USER_CRT0: &str = "user/c/aarch64/crt0.S";
 const AARCH64_USER_INCLUDE_DIR: &str = "user/c/aarch64/include";
 const USER_COMMON_INCLUDE_DIR: &str = "user/c/include";
 const TLSF_SOURCE: &str = "user/c/third_party/tlsf/tlsf.c";
-const USER_SUPPORT_SOURCES: [&str; 9] = [
+const USER_SUPPORT_SOURCES: [&str; 10] = [
     "user/c/common/start.c",
     "user/c/common/parse.c",
     "user/c/common/unistd.c",
+    "user/c/common/identity.c",
     "user/c/common/time.c",
     "user/c/common/path.c",
     "user/c/common/temporary.c",
@@ -300,6 +301,7 @@ fn check_user_support() -> Result<()> {
         ("shell_input", false),
         ("shell", false),
         ("init", false),
+        ("identity", false),
         ("rtbench", true),
         ("time", false),
         ("temporary", false),
@@ -371,6 +373,13 @@ fn check_user_host_program(directory: &Path, name: &str, wrap_write: bool) -> Re
     }
     if name == "init" {
         compiler.args(["-I", "tests/user/init_host_include"]);
+    }
+    if name == "identity" {
+        compiler.args([
+            "-I",
+            "tests/user/identity_host_include",
+            "user/c/common/identity.c",
+        ]);
     }
     if name == "rtbench" {
         compiler.args([
@@ -581,6 +590,7 @@ pub(crate) fn build_aarch64_with_disks(
     }
     build.env("GENRT_AARCH64_DTB_PATH", &dtb_path);
     crate::panic_policy::configure(&mut build, false)?;
+    crate::identity::current().configure(&mut build)?;
 
     let mut features = Vec::new();
     if let Some(level) = log_level {
@@ -1311,6 +1321,13 @@ fn build_aarch64_user_elf(
         let include_dir = parent.join(format!("{name}-generated"));
         crate::product_contract::Plan::load()?.write_c_header(&include_dir, contract_role)?;
         source_compile.arg("-I").arg(include_dir);
+    }
+    if name == "test_api_case" {
+        let id = crate::identity::current();
+        source_compile
+            .arg(format!("-DEXPECT_RELEASE=\"{}\"", id.release))
+            .arg(format!("-DEXPECT_VERSION=\"{}\"", id.version))
+            .arg(format!("-DEXPECT_DISPLAY=\"{}\"", id.display));
     }
     for define in defines {
         source_compile.arg(format!("-D{define}"));

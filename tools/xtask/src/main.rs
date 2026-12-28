@@ -3,6 +3,7 @@ mod cli;
 mod disk;
 mod dist;
 mod hardware;
+mod identity;
 mod initramfs;
 mod panic_policy;
 mod picolibc;

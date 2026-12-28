@@ -52,6 +52,11 @@ subject = "temporary-creation"
 [[steps]]
 action = "expect_case"
 producer = "storage-supervisor"
+subject = "uname-cli"
+
+[[steps]]
+action = "expect_case"
+producer = "storage-supervisor"
 subject = "long-listings"
 
 [[steps]]

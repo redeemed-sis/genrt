@@ -41,13 +41,7 @@ pub(super) fn install(root: &Registration) -> Result<(), Errno> {
         )))
     })?;
     root.register_file("version", Mode::ReadOnly, |_| {
-        Ok(snapshot(concat!(
-            "genrt ",
-            env!("CARGO_PKG_NAME"),
-            " ",
-            env!("CARGO_PKG_VERSION"),
-            "\n"
-        )))
+        Ok(snapshot(crate::identity::PROC_VERSION))
     })?;
     root.register_file("meminfo", Mode::ReadOnly, |_| meminfo())?;
     root.register_file("cpuinfo", Mode::ReadOnly, |_| cpuinfo())?;

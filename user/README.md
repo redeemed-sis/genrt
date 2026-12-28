@@ -12,7 +12,7 @@ uses it for compilation, contract staging, release staging, identity checks, and
 coverage reporting.
 
 Current products are `/init`, `/bin/shell`, `/bin/echo`, `/bin/cat`, `/bin/ls`,
-`/bin/pwd`, `/bin/taskset`, `/bin/sleep`, `/bin/rtbench`, `/bin/reboot`, and
+`/bin/pwd`, `/bin/uname`, `/bin/taskset`, `/bin/sleep`, `/bin/rtbench`, `/bin/reboot`, and
 `/bin/poweroff`, plus `/bin/mkdir`, `/bin/rm` and `/bin/rmdir` for writable
 filesystems, `/bin/mount` and `/bin/umount` for runtime mounts, and
 `/bin/send` and `/bin/recv` for UART file transfer.
@@ -66,6 +66,19 @@ Errors go to stderr; a failed entry or operand does not suppress later
 operands and the command returns nonzero. Long listings use `fstatat` on
 the actual directory, not cwd plus reconstructed pathnames.
 See [metadata policies](../kernel/src/fs/README.md#metadata-and-access).
+
+## System identity
+
+`uname` or `uname -s` prints `genrt`. Use `-n` for the hostname, `-r` for
+the release, `-v` for the source revision and `-m` for the architecture.
+Combine flags or use `uname -a` for all five fields in that order.
+
+Before mounting filesystems, `/init` reads the optional
+[etc/hostname](initramfs/etc/hostname) from the initramfs. Supply one name
+(1 to 64 bytes, no NUL, CR or LF), optionally followed by LF or CRLF.
+Missing input keeps the kernel default `genrt`. Invalid or unreadable input
+prints a warning to stderr and startup continues. Runtime changes via
+[sethostname](c/aarch64/README.md#system-identity) never modify the file.
 
 ## Interactive shell
 

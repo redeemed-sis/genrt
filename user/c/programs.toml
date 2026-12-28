@@ -45,6 +45,13 @@ contract = "userspace"
 contract_case = "production-pwd-exec-smoke"
 
 [[program]]
+name = "uname"
+source = "user/c/uname.c"
+install = "bin/uname"
+contract = "userspace"
+contract_case = "production-uname"
+
+[[program]]
 name = "taskset"
 source = "user/c/taskset.c"
 install = "bin/taskset"

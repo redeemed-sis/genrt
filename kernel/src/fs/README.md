@@ -207,7 +207,7 @@ Other seeks return `ESPIPE`. Aliases from dup and fork share the same cursor.
 | File | Fields and units |
 | --- | --- |
 | `uptime` | Seconds since entry to `kernel_main`, decimal point and nine fractional digits. The underlying counter sets the resolution. |
-| `version` | `genrt`, kernel package name and Cargo package version, not a release tag. |
+| `version` | `genrt kernel` and the [build identity](../../../tools/xtask/README.md#build-identity) shared with uname. |
 | `meminfo` | `FrameSize` (bytes), `FramesTotal` (usable frames minus the permanent kernel heap reservation), `FramesFree` (currently free frames), `KernelHeapUsed` and `KernelHeapFree` (allocator bytes). Frame and heap counters are sampled separately. |
 | `cpuinfo` | One record per registered logical `processor`, opaque `hardware_id` in hex, optional DT `platform` model and `counter_hz` if known. This is the timer frequency, not the CPU clock. |
 | `mounts` | Escaped source, current absolute target, type, effective options, dump and pass. The snapshot contains bytes only; no device access or long-lived mount references. |

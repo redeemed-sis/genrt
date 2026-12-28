@@ -20,6 +20,11 @@ subject = "support-library"
 [[steps]]
 action = "expect_case"
 producer = "api-supervisor"
+subject = "system-identity"
+
+[[steps]]
+action = "expect_case"
+producer = "api-supervisor"
 subject = "file-io"
 
 [[steps]]
@@ -117,6 +122,11 @@ subject = "production-ls-exec-smoke"
 action = "expect_case"
 producer = "api-supervisor"
 subject = "production-pwd-exec-smoke"
+
+[[steps]]
+action = "expect_case"
+producer = "api-supervisor"
+subject = "production-uname"
 
 [[steps]]
 action = "expect_case"

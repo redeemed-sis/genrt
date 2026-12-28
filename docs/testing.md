@@ -104,6 +104,12 @@ checks file and directory modes and preservation across truncation. QEMU
 exercises the public wrapper and process inheritance on the writable fixture.
 Production userspace and shell cases remain regression checks.
 
+[System identity](../memory/decisions/ADR-0111-system-identity.md) has host
+checks for Git metadata, ABI layout, libc error conversion and boot file
+parsing. Run `userspace-contract` for the raw and public interfaces,
+`smp-userspace-contract` for concurrent hostname updates, and
+`storage-contract` for production init and captured `uname` output.
+
 [devfs](../kernel/src/fs/README.md#device-nodes) is covered by three QEMU contracts.
 `userspace-contract` boots diskless and checks that `/dev` is a
 distinct filesystem containing `console` and `uart0` character nodes.

@@ -364,6 +364,8 @@ fn prepare_test_initramfs(
                 fstab.push_str("/dev/./disk0p2 /mnt/disk/extra fat32 ro 0 0\n");
             } else {
                 fstab.push_str("/dev/disk0p2 /mnt/disk/EXTRA fat32 ro,noauto 0 0\n");
+                fs::write(root.join("etc/hostname"), b"fixture-pi\r\n")?;
+                provenance.mark_prefix("etc/hostname", crate::initramfs::Origin::TestFixture)?;
             }
             fs::write(root.join("etc/fstab"), fstab)?;
             provenance.mark_prefix("etc/fstab", crate::initramfs::Origin::TestFixture)?;

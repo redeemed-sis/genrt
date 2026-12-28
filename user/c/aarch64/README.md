@@ -204,6 +204,25 @@ Raw F_GETFD=1 and F_SETFD=2 operate on FD_CLOEXEC=1 in one slot.
 Use [directory streams](../common/README.md#directory-streams) instead of
 parsing raw records in applications. See [ADR-0100](../../../memory/decisions/ADR-0100-directory-streams.md).
 
+## System identity
+
+| Number | Raw call | x0 | x1 |
+| --- | --- | --- | --- |
+| 44 | SYS_UNAME | writable pointer to struct utsname | unused |
+| 45 | SYS_SETHOSTNAME | pointer to name bytes | byte count, excluding NUL |
+
+Both return zero or negative errno, including `-EFAULT` for invalid user
+storage. [sys/utsname.h](../include/sys/utsname.h) defines five consecutive
+65-byte arrays: sysname, nodename, release, version and machine. Each has
+at most 64 bytes of content, a NUL and zero padding. UNAME validates all
+325 destination bytes before writing. See [build identity](../../../tools/xtask/README.md#build-identity).
+
+Any process can set the system-wide nodename under the current single-identity
+policy. Supply 1 to `HOST_NAME_MAX` (64) bytes, without a trailing NUL.
+Zero length, excessive length and embedded NUL return `-EINVAL`.
+Readers see a complete old or new name. Failed updates preserve the old one.
+See [ADR-0111](../../../memory/decisions/ADR-0111-system-identity.md).
+
 ## File creation mask
 
 `<sys/stat.h>` declares `mode_t umask(mode_t mask)`. Raw `SYS_UMASK=43`
