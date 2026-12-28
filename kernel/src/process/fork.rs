@@ -87,8 +87,7 @@ pub(crate) fn fork_current(context: &mut ActiveContext<'_>) -> Result<usize, err
     let snapshot = fork_snapshot_current()?;
     let child_pid = allocate_process_slot(
         Some(snapshot.parent_pid),
-        snapshot.fds.clone(),
-        snapshot.cwd_dir.clone(),
+        snapshot.files,
         snapshot.child_owner_cpu,
     )
     .map_err(fork_errno)?;
@@ -98,7 +97,11 @@ pub(crate) fn fork_current(context: &mut ActiveContext<'_>) -> Result<usize, err
     let result = (|| {
         staged_address_space = Some(vm::create_user_address_space().map_err(vm_errno)?);
         let child_aspace = staged_address_space.as_mut().ok_or(errno::ENOMEM)?;
-        user_image = Some(clone_user_image(snapshot.user_image(), child_aspace)?);
+        // SAFETY: synchronous fork cannot reap the running parent's image.
+        user_image = Some(clone_user_image(
+            unsafe { &*snapshot.user_image },
+            child_aspace,
+        )?);
         // SAFETY: the current parent thread cannot be reaped while it synchronously clones its stack.
         stack = Some(unsafe { (&*snapshot.stack).clone_into(child_aspace) }.map_err(vm_errno)?);
         super::image::with_current_brk(|parent| child_aspace.clone_brk(parent))?;
@@ -170,16 +173,8 @@ struct ForkSnapshot {
     parent_pid: ProcessId,
     user_image: *const UserElfImage,
     stack: *const OwnedUserStack,
-    fds: crate::fs::fd::FdTable,
-    cwd_dir: crate::fs::vfs::Location,
+    files: super::files::ProcessFileState,
     child_owner_cpu: crate::cpu::CpuId,
-}
-
-impl ForkSnapshot {
-    fn user_image(&self) -> &UserElfImage {
-        // SAFETY: current one-thread-per-process execution cannot reclaim its own image during synchronous fork.
-        unsafe { &*self.user_image }
-    }
 }
 
 fn fork_snapshot_current() -> Result<ForkSnapshot, errno::Errno> {
@@ -197,20 +192,11 @@ fn fork_snapshot_current() -> Result<ForkSnapshot, errno::Errno> {
         .user_image
         .as_ref()
         .ok_or(errno::EINVAL)? as *const UserElfImage;
-    let cwd_dir = slot
-        .process
-        .resources
-        .files
-        .cwd
-        .clone()
-        .ok_or(errno::EINVAL)?;
-    let fds = slot.process.resources.files.fds.for_fork();
     Ok(ForkSnapshot {
         parent_pid,
         user_image,
         stack,
-        fds,
-        cwd_dir,
+        files: slot.process.resources.files.for_fork(),
         child_owner_cpu: slot.process.next_child_cpu(),
     })
 }

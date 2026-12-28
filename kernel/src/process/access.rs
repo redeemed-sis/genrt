@@ -45,21 +45,41 @@ pub(crate) fn set_current_cwd(location: Location) -> Result<(), Errno> {
     Ok(())
 }
 
-/// Check descriptor capacity before backend create/open/truncate work.
+/// Read or atomically replace the calling process's file creation mask.
+/// # Arguments
+/// * `set` - New mask (low nine bits only), or None to take a snapshot.
 /// # Returns
-/// Lowest free slot, stable across waits in the one-thread-per-process model.
+/// Previous mask under short table ownership, without allocation or blocking.
 /// # Errors
-/// `EBADF` outside a process, `EMFILE` when full; allocation-free.
-pub(crate) fn current_next_fd() -> Result<usize, Errno> {
-    let pid = current_process_id().ok_or(errno::EBADF)?;
-    table_mut()
-        .slot(pid)
-        .ok_or(errno::EBADF)?
+/// `EINVAL` outside a live process.
+pub(crate) fn current_umask(set: Option<u32>) -> Result<u32, Errno> {
+    let pid = current_process_id().ok_or(errno::EINVAL)?;
+    let mut table = table_mut();
+    let files = &mut table
+        .slot_mut(pid)
+        .ok_or(errno::EINVAL)?
         .process
         .resources
-        .files
-        .fds
-        .next_free()
+        .files;
+    let old = files.umask;
+    if let Some(mask) = set {
+        files.umask = mask & 0o777;
+    }
+    Ok(old)
+}
+
+/// Check descriptor capacity and snapshot the mask before open may sleep.
+/// # Returns
+/// Creation mask under the same short lock as the allocation-free slot check.
+/// The slot stays free across waits in the one-thread-per-process model.
+/// # Errors
+/// `EBADF` outside a process, `EMFILE` when full; allocation-free.
+pub(crate) fn prepare_open() -> Result<u32, Errno> {
+    let pid = current_process_id().ok_or(errno::EBADF)?;
+    let table = table_mut();
+    let files = &table.slot(pid).ok_or(errno::EBADF)?.process.resources.files;
+    files.fds.next_free()?;
+    Ok(files.umask)
 }
 
 /// Install a staged open description by bounded ownership transfer only.

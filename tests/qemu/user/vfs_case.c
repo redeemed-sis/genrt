@@ -412,6 +412,38 @@ static int copy_program(const char *source, const char *target) {
     return 0;
 }
 
+static int creation_mask(void) {
+    struct stat st;
+    CHECK(umask(07027) == 0022);
+    int dir = open(A, O_DIRECTORY);
+    CHECK(dir >= 3 && mkdirat(dir, "masked", 0777) == 0);
+    CHECK(fstatat(dir, "masked", &st, 0) == 0 && (st.st_mode & 0777) == 0750);
+    int fd = openat(dir, "masked/file", O_CREAT | O_EXCL | O_WRONLY, 0666);
+    CHECK(fd >= 3 && fstat(fd, &st) == 0 && (st.st_mode & 0777) == 0640);
+    CHECK(close(fd) == 0 && close(dir) == 0);
+
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        CHECK(umask(0077) == 0027);
+        CHECK(FAILS(execve(A "/no-such-program", NULL, NULL), ENOENT));
+        CHECK(umask(0007) == 0077);
+        char *args[] = {"vfs-case", "umask-exec", NULL};
+        execve(SELF, args, NULL);
+        return failure(__LINE__);
+    }
+    CHECK(wait_ok(child) == 0);
+
+    /* sbase mkdir reads and clears the mask before computing its own mode. */
+    mode_t old = umask(0);
+    CHECK(old == 0027);
+    CHECK(mkdir(A "/explicit", 0777 & ~old) == 0);
+    CHECK(stat(A "/explicit", &st) == 0 && (st.st_mode & 0777) == 0750);
+    CHECK(FAILS(mkdir("/readonly", 0777), EROFS));
+    CHECK(umask(0022) == 0);
+    return 0;
+}
+
 static int inheritance(void) {
     char bytes[4], cwd[128];
     /* This writable backend has no special executable-image interface.
@@ -760,6 +792,8 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[1], "generated-instances")) return generated();
     if (!strcmp(argv[1], "writable-io")) return writable();
     if (!strcmp(argv[1], "bounded-io")) return large_io();
+    if (!strcmp(argv[1], "umask")) return creation_mask();
+    if (!strcmp(argv[1], "umask-exec")) return umask(0) == 0007 ? 0 : failure(__LINE__);
     if (!strcmp(argv[1], "fork-exec")) return inheritance();
     if (!strcmp(argv[1], "exec-probe")) return exec_probe();
     if (!strcmp(argv[1], "fd-capacity")) return capacity();

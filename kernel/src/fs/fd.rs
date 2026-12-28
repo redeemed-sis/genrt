@@ -286,8 +286,8 @@ pub(super) fn open(
     flags: OpenFlags,
 ) -> Result<Arc<OpenDescription>, Errno> {
     if flags.truncate && !flags.write
-        || flags.create && flags.directory
-        || flags.exclusive && !flags.create
+        || flags.create_mode.is_some() && flags.directory
+        || flags.exclusive && flags.create_mode.is_none()
     {
         return Err(errno::EINVAL);
     }

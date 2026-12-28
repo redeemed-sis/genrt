@@ -214,10 +214,10 @@ pub(super) trait InodeOps: Send + Sync {
         &self,
         dir: &Arc<Dentry>,
         name: &[u8],
-        create: bool,
+        create_mode: Option<u32>,
         exclusive: bool,
     ) -> Result<(Arc<Dentry>, bool), Errno>;
-    fn mkdir(&self, dir: &Dentry, name: &[u8]) -> Result<(), Errno>;
+    fn mkdir(&self, dir: &Dentry, name: &[u8], mode: u32) -> Result<(), Errno>;
     fn remove(
         &self,
         dir: &Dentry,
@@ -271,19 +271,19 @@ impl<B: Backend> InodeOps for Inode<B> {
         &self,
         dir: &Arc<Dentry>,
         name: &[u8],
-        create: bool,
+        create_mode: Option<u32>,
         exclusive: bool,
     ) -> Result<(Arc<Dentry>, bool), Errno> {
         self.fs.namespace.with(|cache| {
             cache.sweep();
-            let existing = if create && exclusive {
+            let existing = if create_mode.is_some() && exclusive {
                 if self.backend().exists(self, name)? {
                     return Err(errno::EEXIST);
                 }
                 None
             } else {
                 match self.backend().lookup(self, name) {
-                    Err(errno::ENOENT) if create => None,
+                    Err(errno::ENOENT) if create_mode.is_some() => None,
                     result => Some(result?),
                 }
             };
@@ -292,7 +292,10 @@ impl<B: Backend> InodeOps for Inode<B> {
             cache.bindings.try_reserve(1).map_err(|_| errno::ENOMEM)?;
             let created = existing.is_none();
             let Child { node, name, data } = match existing {
-                None => self.backend().create(self, dir, name)?,
+                None => {
+                    self.backend()
+                        .create(self, dir, name, create_mode.ok_or(errno::ENOENT)?)?
+                }
                 Some(child) => child,
             };
             if name.is_empty() || name.len() > NAME_MAX || name.contains(&b'/') || name.contains(&0)
@@ -318,10 +321,10 @@ impl<B: Backend> InodeOps for Inode<B> {
             Ok((dentry, created))
         })
     }
-    fn mkdir(&self, dir: &Dentry, name: &[u8]) -> Result<(), Errno> {
+    fn mkdir(&self, dir: &Dentry, name: &[u8], mode: u32) -> Result<(), Errno> {
         self.fs.namespace.with(|cache| {
             cache.sweep();
-            self.backend().mkdir(self, dir, name)
+            self.backend().mkdir(self, dir, name, mode)
         })
     }
 

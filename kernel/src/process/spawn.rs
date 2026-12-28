@@ -11,6 +11,7 @@ use crate::{
 
 use super::{
     error::ProcessError,
+    files::ProcessFileState,
     id::ProcessId,
     image::{ExecArgs, ExecStringVector, load_user_image},
     table::{
@@ -24,7 +25,7 @@ pub(crate) fn spawn_first_user_process() -> Result<ProcessId, ProcessError> {
     let cwd_dir = namespace.root();
     let owner_cpu = crate::cpu::current_id().map_err(|_| ProcessError::InvalidProcess)?;
     let fds = crate::fs::fd::FdTable::stdio(namespace).map_err(|_| ProcessError::OutOfFrames)?;
-    let pid = allocate_process_slot(None, fds, cwd_dir, owner_cpu)?;
+    let pid = allocate_process_slot(None, ProcessFileState::new(fds, cwd_dir), owner_cpu)?;
     let mut staged_address_space = Some(vm::create_user_address_space().map_err(|err| {
         free_process_slot(pid);
         ProcessError::Vm(err)

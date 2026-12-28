@@ -1,4 +1,4 @@
-use crate::{cpu::CpuId, fs::fd::FdTable, sched::ThreadId};
+use crate::{cpu::CpuId, sched::ThreadId};
 
 use super::{
     files::ProcessFileState,
@@ -36,22 +36,20 @@ impl Process {
     /// Construct a staged live process by ownership transfer only.
     /// # Arguments
     /// * `parent` - Generation-checked parent or none for init.
-    /// * `fds` - Owned descriptor references; fork clones shared OFDs beforehand.
-    /// * `cwd_dir` - Pinned cwd or none in synthetic metadata-only host tests.
+    /// * `files` - Staged descriptors, cwd and process-local creation mask.
     /// * `owner_cpu` - Immutable address-space and main-thread owner.
     /// # Returns
     /// Running aggregate without image/thread publication; no allocation/callbacks.
     pub(super) const fn running(
         parent: Option<ProcessId>,
-        fds: FdTable,
-        cwd_dir: Option<crate::fs::vfs::Location>,
+        files: ProcessFileState,
         owner_cpu: CpuId,
     ) -> Self {
         Self {
             state: ProcessState::Running,
             owner_cpu: Some(owner_cpu),
             pending_fork_cpu: None,
-            resources: ProcessResources::new(ProcessFileState::new(fds, cwd_dir)),
+            resources: ProcessResources::new(files),
             parent,
             main_thread: None,
             exit_status: None,

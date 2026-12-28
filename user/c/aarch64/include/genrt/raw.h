@@ -43,6 +43,7 @@
 #define SYS_SYNC 40
 #define SYS_UMOUNT 41
 #define SYS_POLL 42 /* struct pollfd * (8-byte entries), nfds, sign-extended int ms */
+#define SYS_UMASK 43 /* x0: new mask, returns the previous nine permission bits */
 
 #define GENRT_F_GETFD 1
 #define GENRT_F_SETFD 2

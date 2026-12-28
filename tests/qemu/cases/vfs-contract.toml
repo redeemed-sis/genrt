@@ -43,6 +43,11 @@ subject = "bounded-io"
 [[steps]]
 action = "expect_case"
 producer = "vfs-supervisor"
+subject = "umask"
+
+[[steps]]
+action = "expect_case"
+producer = "vfs-supervisor"
 subject = "fork-exec"
 
 [[steps]]

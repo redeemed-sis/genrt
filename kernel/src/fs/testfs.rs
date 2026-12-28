@@ -21,6 +21,8 @@ use core::{
 };
 
 struct File {
+    node: Node,
+    permissions: u32,
     parent: u64,
     name: Vec<u8>,
     data: Vec<u8>,
@@ -86,6 +88,8 @@ impl TestFs {
             label,
             store: Slot::new(Store {
                 files: vec![File {
+                    node: node(16),
+                    permissions: 0o644,
                     parent: 2,
                     name: b"seed".to_vec(),
                     data: format!("seed:{label}\n").into_bytes(),
@@ -202,9 +206,9 @@ pub(super) struct Delays {
     seek: bool,
 }
 
-fn entry(id: u64, name: &[u8]) -> Child<Delays> {
+fn entry(node: Node, name: &[u8]) -> Child<Delays> {
     Child {
-        node: node(id),
+        node,
         name: name.to_vec(),
         data: Delays {
             deferred: name.starts_with(b"deferred-"),
@@ -226,16 +230,47 @@ impl TestFs {
         }
     }
 
-    fn size(&self, id: u64) -> Result<u64, Errno> {
-        if id < 16 {
-            return Ok(0);
+    fn metadata(&self, node: Node) -> Result<Stat, Errno> {
+        if node.id < 16 {
+            return Ok(Stat::generated(node, 0));
         }
         self.store.with(|store| {
-            store
+            let file = store
                 .files
-                .get((id - 16) as usize)
-                .map(|file| file.data.len() as u64)
-                .ok_or(errno::ENOENT)
+                .get((node.id - 16) as usize)
+                .ok_or(errno::ENOENT)?;
+            let mut stat = Stat::generated(node, file.data.len() as u64);
+            stat.attrs.permissions = file.permissions;
+            Ok(stat)
+        })
+    }
+
+    fn insert(
+        &self,
+        parent: u64,
+        name: &[u8],
+        kind: Kind,
+        permissions: u32,
+    ) -> Result<Node, Errno> {
+        self.store.with(|store| {
+            store.files.try_reserve(1).map_err(|_| errno::ENOMEM)?;
+            let node = Node {
+                id: 16 + store.files.len() as u64,
+                kind,
+            };
+            let mut data = Vec::new();
+            if kind == Kind::File {
+                data.try_reserve_exact(IO_CAPACITY)
+                    .map_err(|_| errno::ENOMEM)?;
+            }
+            store.files.push(File {
+                node,
+                permissions,
+                parent,
+                name: name.to_vec(),
+                data,
+            });
+            Ok(node)
         })
     }
 }
@@ -267,15 +302,15 @@ impl Backend for TestFs {
         if parent.node.id == 1
             && let Some((_, id)) = SPECIAL.iter().find(|(n, _)| *n == name)
         {
-            return Ok(entry(*id, name));
+            return Ok(entry(node(*id), name));
         }
         self.store.with(|store| {
-            let i = store
+            let file = store
                 .files
                 .iter()
-                .position(|f| f.parent == parent.node.id && f.name == name)
+                .find(|f| f.parent == parent.node.id && f.name == name)
                 .ok_or(errno::ENOENT)?;
-            Ok(entry(16 + i as u64, name))
+            Ok(entry(file.node, name))
         })
     }
 
@@ -284,22 +319,11 @@ impl Backend for TestFs {
         parent: &Inode<Self>,
         _: &Dentry,
         name: &[u8],
+        mode: u32,
     ) -> Result<Child<Delays>, Errno> {
         #[cfg(not(test))]
         assert_task_callback();
-        let child = self.store.with(|store| -> Result<_, Errno> {
-            store.files.try_reserve(1).map_err(|_| errno::ENOMEM)?;
-            let child = entry(16 + store.files.len() as u64, name);
-            let mut data = Vec::new();
-            data.try_reserve_exact(IO_CAPACITY)
-                .map_err(|_| errno::ENOMEM)?;
-            store.files.push(File {
-                parent: parent.node.id,
-                name: name.to_vec(),
-                data,
-            });
-            Ok(child)
-        })?;
+        let child = entry(self.insert(parent.node.id, name, Kind::File, mode)?, name);
         self.creates.fetch_add(1, Ordering::Relaxed);
         if child.data.deferred {
             self.delay(Some(0));
@@ -307,8 +331,12 @@ impl Backend for TestFs {
         Ok(child)
     }
 
-    fn mkdir(&self, _: &Inode<Self>, _: &Dentry, _: &[u8]) -> Result<(), Errno> {
-        Err(errno::ENOTSUP)
+    fn mkdir(&self, parent: &Inode<Self>, _: &Dentry, name: &[u8], mode: u32) -> Result<(), Errno> {
+        if self.exists(parent, name)? {
+            return Err(errno::EEXIST);
+        }
+        self.insert(parent.node.id, name, Kind::Directory, mode)?;
+        Ok(())
     }
 
     fn open(
@@ -332,7 +360,7 @@ impl Backend for TestFs {
         if flags.write && id < 16 && !matches!(id, 5 | 8 | STREAM | CONTROL) {
             return Err(errno::EROFS);
         }
-        if id >= 16 {
+        if id >= 16 && file.0.node.kind == Kind::File {
             self.store.with(|store| {
                 let data = &mut store.files[(id - 16) as usize].data;
                 data.try_reserve_exact(IO_CAPACITY.saturating_sub(data.len()))
@@ -348,11 +376,11 @@ impl Backend for TestFs {
     fn stat(&self, inode: &Inode<Self>) -> Result<Stat, Errno> {
         #[cfg(not(test))]
         assert_task_callback();
-        let size = self.size(inode.node.id)?;
+        let stat = self.metadata(inode.node)?;
         if inode.data.capture {
             self.delay(None);
         }
-        Ok(Stat::generated(inode.node, size))
+        Ok(stat)
     }
 }
 
@@ -554,9 +582,8 @@ impl FileOps for TestFile {
             let files = store
                 .files
                 .iter()
-                .enumerate()
-                .filter(|(_, file)| file.parent == id)
-                .map(|(i, file)| (file.name.as_slice(), node(16 + i as u64)));
+                .filter(|file| file.parent == id)
+                .map(|file| (file.name.as_slice(), file.node));
             super::dirent::batch(out, offset, special.chain(files), Ok)
         })
     }
@@ -565,7 +592,12 @@ impl FileOps for TestFile {
         #[cfg(not(test))]
         assert_task_callback();
         let fs = self.0.backend();
-        let next = seek_position(current, fs.size(self.0.node.id)?, displacement, whence)?;
+        let next = seek_position(
+            current,
+            fs.metadata(self.0.node)?.size,
+            displacement,
+            whence,
+        )?;
         if self.0.data.seek {
             fs.delay(None);
         }

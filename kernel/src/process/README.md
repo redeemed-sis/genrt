@@ -31,6 +31,10 @@ the entire image, including the break. Exit and fault detach the heap with
 the terminal status and release its frames outside the lock before the
 scheduler handoff. No waiting parent is required for heap reclamation.
 
+The [file creation mask](../../../memory/decisions/ADR-0110-file-creation-mask.md)
+belongs to the process, not its open descriptions. Init starts at `0022`.
+Fork copies it with cwd and the FD table. Exec never replaces the mask.
+
 FD slots own references to VFS open descriptions. The initial process opens
 `/dev/console` three times for replaceable stdin, stdout and stderr. Fork
 shares ordinary descriptions and offsets but skips every image-private

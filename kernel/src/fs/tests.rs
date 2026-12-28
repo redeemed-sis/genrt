@@ -201,7 +201,7 @@ fn stat_selects_the_pinned_inode_and_filesystem() {
     let (ns, _, _) = fixture();
     let writable = OpenFlags {
         write: true,
-        create: true,
+        create_mode: Some(0o644),
         ..flags()
     };
     write(open(&ns, b"/m/item", writable), b"one");
@@ -443,7 +443,7 @@ fn readonly_errors_and_ordinary_reads_preserve_archive_bytes() {
         ns.root(),
         b"/missing",
         OpenFlags {
-            create: true,
+            create_mode: Some(0o644),
             write: true,
             ..flags()
         },
@@ -542,12 +542,47 @@ fn unsuccessful_copy_rolls_back_file_and_directory_positions() {
 }
 
 #[test]
+fn umask_applies_to_new_entries_only() {
+    use super::vfs::{MutationKind, creation_mode};
+
+    let (ns, fs, _) = fixture();
+    ns.mutate(
+        ns.root(),
+        b"/m/newdir",
+        MutationKind::Mkdir(creation_mode(0o777, 0o022)),
+    )
+    .unwrap();
+    let dir = resolve(&ns, ns.root(), b"/m/newdir").unwrap();
+    assert_eq!(dir.stat().unwrap().attrs.permissions, 0o755);
+
+    let new = OpenFlags {
+        write: true,
+        create_mode: Some(creation_mode(0o666, 0o022)),
+        ..OpenFlags::default()
+    };
+    let path = b"/m/newdir/file";
+    let file = open(&ns, path, new);
+    assert_eq!(file.location().stat().unwrap().attrs.permissions, 0o644);
+    write(file, b"contents");
+    let reopen = OpenFlags {
+        create_mode: Some(creation_mode(0o666, 0o077)),
+        truncate: true,
+        ..new
+    };
+    let stat = open(&ns, path, reopen).location().stat().unwrap();
+    assert_eq!(
+        (stat.size, stat.attrs.permissions, fs.creates()),
+        (0, 0o644, 1)
+    );
+}
+
+#[test]
 fn create_truncate_append_seek_sync_stat_and_instance_isolation() {
     let (ns, _, _) = fixture();
     let writable = OpenFlags {
         read: true,
         write: true,
-        create: true,
+        create_mode: Some(0o644),
         ..OpenFlags::default()
     };
     let fd = open(&ns, b"/m/new", writable);
@@ -609,7 +644,7 @@ fn no_create_side_effect_for_invalid_directory_flags_or_overlong_canonical_path(
             ns.root(),
             b"/m/missing",
             OpenFlags {
-                create: true,
+                create_mode: Some(0o644),
                 directory: true,
                 ..flags()
             }
@@ -632,7 +667,7 @@ fn no_create_side_effect_for_invalid_directory_flags_or_overlong_canonical_path(
         cwd,
         b"xx",
         OpenFlags {
-            create: true,
+            create_mode: Some(0o644),
             write: true,
             ..flags()
         },
@@ -645,7 +680,7 @@ fn no_create_side_effect_for_invalid_directory_flags_or_overlong_canonical_path(
 fn bounded_names_reject_before_creation_and_remain_enumerable() {
     let (ns, a, _) = fixture();
     let writable = OpenFlags {
-        create: true,
+        create_mode: Some(0o644),
         write: true,
         ..flags()
     };
@@ -817,7 +852,7 @@ fn concurrent_distinct_append_descriptions_never_overwrite_or_split_records() {
     let writable = OpenFlags {
         read: true,
         write: true,
-        create: true,
+        create_mode: Some(0o644),
         append: true,
         ..OpenFlags::default()
     };
@@ -861,7 +896,7 @@ fn deferred_operations_execute_once() {
         &ns,
         b"/m/deferred-record",
         OpenFlags {
-            create: true,
+            create_mode: Some(0o644),
             truncate: true,
             write: true,
             ..flags()
@@ -898,7 +933,7 @@ fn first_and_repeated_small_io_reuse_staging_without_any_heap_operations() {
         b"/m/reuse",
         OpenFlags {
             write: true,
-            create: true,
+            create_mode: Some(0o644),
             ..flags()
         },
     );
@@ -965,7 +1000,7 @@ fn write_fault_submits_nothing_and_short_reads_do_not_expose_old_staging() {
         b"/m/fault",
         OpenFlags {
             write: true,
-            create: true,
+            create_mode: Some(0o644),
             ..flags()
         },
     );
@@ -1015,7 +1050,7 @@ fn large_io_grows_once_then_reuses_both_staging_and_backing_capacity() {
         b"/m/large",
         OpenFlags {
             write: true,
-            create: true,
+            create_mode: Some(0o644),
             ..flags()
         },
     );
@@ -1071,7 +1106,7 @@ fn allocation_failure_precedes_create_and_growth_failure_returns_the_lease() {
                 ns.root(),
                 b"/m/untouched",
                 OpenFlags {
-                    create: true,
+                    create_mode: Some(0o644),
                     ..flags()
                 }
             ),

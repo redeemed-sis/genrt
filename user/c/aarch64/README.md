@@ -204,6 +204,17 @@ Raw F_GETFD=1 and F_SETFD=2 operate on FD_CLOEXEC=1 in one slot.
 Use [directory streams](../common/README.md#directory-streams) instead of
 parsing raw records in applications. See [ADR-0100](../../../memory/decisions/ADR-0100-directory-streams.md).
 
+## File creation mask
+
+`<sys/stat.h>` declares `mode_t umask(mode_t mask)`. Raw `SYS_UMASK=43`
+takes the mask in x0, stores only `mask & 0777` and returns the previous
+mask in x0. Init starts with `0022`. Fork copies it and exec preserves it.
+`umask(0)` clears the mask as well as returning its old value.
+
+The kernel masks OPENAT's x3 for O_CREAT and MKDIRAT's x2. With `0022`,
+file mode `0666` becomes `0644` and directory mode `0777` becomes `0755`.
+Existing files are unaffected. FAT32 does not store Unix permission bits.
+
 ## Descriptor readiness
 
 Raw `SYS_POLL=42`: x0 points to a readable and writable array, x1 is an

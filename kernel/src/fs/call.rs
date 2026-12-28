@@ -5,7 +5,7 @@ use super::{
     io::{IoTransaction, O_APPEND, O_NONBLOCK, Transfer},
     mounts::mount,
     read::read_file,
-    vfs::{Location, MutationKind, namespace},
+    vfs::{Location, MutationKind, creation_mode, namespace},
 };
 use crate::{
     arch::{ActiveContext, SyscallRequest},
@@ -30,17 +30,18 @@ mod metadata;
 #[cfg(test)]
 mod tests;
 
-fn flags(raw: usize) -> Result<OpenFlags, Errno> {
+fn prepare_open_flags(raw: usize, mode: usize) -> Result<OpenFlags, Errno> {
     const O_CREAT: usize = 0o100;
     const O_EXCL: usize = 0o200;
     const ALLOWED: usize = 3 | O_CREAT | O_EXCL | 0o1000 | O_APPEND | O_NONBLOCK | 0o200000;
     if raw & !ALLOWED != 0 || raw & 3 == 3 || raw & O_EXCL != 0 && raw & O_CREAT == 0 {
         return Err(errno::EINVAL);
     }
+    let mask = process::prepare_open()?;
     Ok(OpenFlags {
         read: raw & 3 != 1,
         write: raw & 3 != 0,
-        create: raw & O_CREAT != 0,
+        create_mode: (raw & O_CREAT != 0).then(|| creation_mode(mode, mask)),
         exclusive: raw & O_EXCL != 0,
         truncate: raw & 0o1000 != 0,
         append: raw & O_APPEND != 0,
@@ -76,6 +77,7 @@ fn execute(context: &mut ActiveContext<'_>, request: SyscallRequest) -> Result<u
     match request.number() {
         SYS_FSTAT | SYS_FSTATAT | SYS_FACCESSAT => metadata::query(request),
         SYS_POLL => super::poll::poll(request.arg(0), request.arg(1), request.arg(2)),
+        SYS_UMASK => Ok(process::current_umask(Some(request.arg(0) as u32))? as usize),
         SYS_FCNTL => {
             let fd = request.arg(0);
             match request.arg(1) {
@@ -94,10 +96,7 @@ fn execute(context: &mut ActiveContext<'_>, request: SyscallRequest) -> Result<u
         }
         SYS_OPENAT => {
             let raw = request.arg(2);
-            let flags = flags(raw & !O_CLOEXEC)?;
-            // One user thread owns this table, so the slot stays free across
-            // waits. Check capacity before any create or truncate side effect.
-            process::current_next_fd()?;
+            let flags = prepare_open_flags(raw & !O_CLOEXEC, request.arg(3))?;
             let path = copy_path(request.arg(1))?;
             let base = path_base(request.arg(0) as isize, &path)?;
             let description = open(namespace()?, base, &path, flags)?;
@@ -145,7 +144,9 @@ fn execute(context: &mut ActiveContext<'_>, request: SyscallRequest) -> Result<u
         }
         SYS_MKDIRAT | SYS_UNLINKAT => {
             let operation = match (request.number(), request.arg(2)) {
-                (SYS_MKDIRAT, _) => MutationKind::Mkdir,
+                (SYS_MKDIRAT, mode) => {
+                    MutationKind::Mkdir(creation_mode(mode, process::current_umask(None)?))
+                }
                 (_, 0) => MutationKind::Unlink,
                 (_, AT_REMOVEDIR) => MutationKind::Rmdir,
                 _ => return Err(errno::EINVAL),

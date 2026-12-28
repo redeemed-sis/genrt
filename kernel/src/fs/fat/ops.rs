@@ -108,11 +108,14 @@ impl Backend for Fat {
         })
     }
 
+    // FAT32 has no Unix mode field. Stat synthesizes permissions from the
+    // mount and FAT attributes; neither creation operation can persist a mode.
     fn create(
         &self,
         parent: &Inode<Self>,
         binding: &Dentry,
         name: &[u8],
+        _mode: u32,
     ) -> Result<Child<FatData>, Errno> {
         if self.readonly {
             return Err(errno::EROFS);
@@ -153,7 +156,13 @@ impl Backend for Fat {
         })
     }
 
-    fn mkdir(&self, parent: &Inode<Self>, binding: &Dentry, name: &[u8]) -> Result<(), Errno> {
+    fn mkdir(
+        &self,
+        parent: &Inode<Self>,
+        binding: &Dentry,
+        name: &[u8],
+        _mode: u32,
+    ) -> Result<(), Errno> {
         if self.readonly {
             return Err(errno::EROFS);
         }

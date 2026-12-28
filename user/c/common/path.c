@@ -198,6 +198,10 @@ char *getcwd(char *buf, size_t size) {
     return genrt_result(genrt_syscall2(SYS_GETCWD, (long)buf, size)) < 0 ? NULL : buf;
 }
 
+mode_t umask(mode_t mask) {
+    return (mode_t)genrt_result(genrt_syscall1(SYS_UMASK, mask));
+}
+
 int mkdirat(int fd, const char *path, mode_t mode) {
     return genrt_result(genrt_syscall3(SYS_MKDIRAT, raw_dirfd(fd), (long)path, mode));
 }

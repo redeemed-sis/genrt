@@ -212,9 +212,19 @@ pub(crate) fn namespace() -> Result<&'static Namespace, Errno> {
     NAMESPACE.get().ok_or(errno::EINVAL)
 }
 
+/// Strip non-mode bits and clear only the permissions in the caller's mask.
+/// # Arguments
+/// * `requested` - Raw openat or mkdirat mode.
+/// * `mask` - Snapshot of the process's nine-bit umask.
+/// # Returns
+/// Creation permissions, without allocation, locking or blocking.
+pub(super) fn creation_mode(requested: usize, mask: u32) -> u32 {
+    requested as u32 & 0o7777 & !mask
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum MutationKind {
-    Mkdir,
+    Mkdir(u32),
     Unlink,
     Rmdir,
 }
@@ -301,14 +311,16 @@ impl Namespace {
             if name.len() > NAME_MAX {
                 return Err(errno::ENAMETOOLONG);
             }
-            let create = flags.create && !require_directory && parts.peek().is_none();
+            let mode = flags
+                .create_mode
+                .filter(|_| !require_directory && parts.peek().is_none());
             let lookup = || {
                 current
                     .dentry
                     .inode
-                    .child(&current.dentry, name, create, flags.exclusive)
+                    .child(&current.dentry, name, mode, flags.exclusive)
             };
-            let (dentry, new_file) = if create {
+            let (dentry, new_file) = if mode.is_some() {
                 current.mount.topology.with(|_| {
                     current.child_length(name)?;
                     lookup()
@@ -409,11 +421,11 @@ impl Namespace {
         path: &[u8],
         kind: MutationKind,
     ) -> Result<(), Errno> {
-        let (parent, name) = self.parent_of(cwd, path, kind == MutationKind::Mkdir)?;
-        if kind == MutationKind::Mkdir {
+        let (parent, name) = self.parent_of(cwd, path, matches!(kind, MutationKind::Mkdir(_)))?;
+        if let MutationKind::Mkdir(mode) = kind {
             parent.mount.topology.with(|_| {
                 parent.child_length(name)?;
-                parent.dentry.inode.mkdir(&parent.dentry, name)
+                parent.dentry.inode.mkdir(&parent.dentry, name, mode)
             })
         } else {
             parent.dentry.inode.remove(

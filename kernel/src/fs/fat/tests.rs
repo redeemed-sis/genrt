@@ -193,7 +193,7 @@ fn resolve(namespace: &Namespace, path: &[u8], create: bool) -> Location {
             namespace.root(),
             path,
             OpenFlags {
-                create,
+                create_mode: create.then_some(0o644),
                 ..Default::default()
             },
         )
@@ -551,7 +551,7 @@ fn readonly_mount_errors_sync_failure_and_geometry_are_explicit() {
     let (fs, bytes) = fixture();
     let ns = mounted(fs);
     resolve(&ns, b"READ.BIN", true);
-    mutate(&ns, b"EMPTY", MutationKind::Mkdir).unwrap();
+    mutate(&ns, b"EMPTY", MutationKind::Mkdir(0o755)).unwrap();
     drop(ns);
     let faults = Arc::new(Mutex::new(Faults {
         readonly: true,
@@ -571,7 +571,7 @@ fn readonly_mount_errors_sync_failure_and_geometry_are_explicit() {
             ns.root(),
             b"NO.BIN",
             OpenFlags {
-                create: true,
+                create_mode: Some(0o644),
                 ..rw()
             }
         ),
@@ -580,7 +580,7 @@ fn readonly_mount_errors_sync_failure_and_geometry_are_explicit() {
     let node = lookup(&ns, b"READ.BIN").unwrap();
     let directory = lookup(&ns, b"EMPTY").unwrap();
     for (name, kind) in [
-        (&b"NEW"[..], MutationKind::Mkdir),
+        (&b"NEW"[..], MutationKind::Mkdir(0o755)),
         (b"READ.BIN", MutationKind::Unlink),
         (b"EMPTY", MutationKind::Rmdir),
     ] {
@@ -692,7 +692,7 @@ fn failed_partition_mount_returns_owner_and_mount_readonly_never_writes() {
             ns.root(),
             b"NEW.BIN",
             OpenFlags {
-                create: true,
+                create_mode: Some(0o644),
                 ..rw()
             }
         ),
@@ -864,7 +864,7 @@ fn exclusive_create_rejects_long_name_case_and_short_alias_without_reopening() {
             ns.root(),
             path,
             OpenFlags {
-                create: true,
+                create_mode: Some(0o644),
                 exclusive: true,
                 ..rw()
             },
@@ -985,7 +985,7 @@ fn inherited_description_and_active_transfer_outlive_the_last_name() {
         ns.root(),
         b"live",
         OpenFlags {
-            create: true,
+            create_mode: Some(0o644),
             ..rw()
         },
     )
@@ -1017,7 +1017,7 @@ fn failed_final_clean_bit_keeps_the_same_mount_and_retries_before_use() {
     let (parent, _) = fixture();
     let (child, faults, _) = traced_fixture();
     let ns = mounted(parent);
-    mutate(&ns, b"Test mount", MutationKind::Mkdir).unwrap();
+    mutate(&ns, b"Test mount", MutationKind::Mkdir(0o755)).unwrap();
     ns.mount_device(
         b"/Test mount",
         Arc::new(child),
@@ -1048,7 +1048,7 @@ fn sync_visits_each_writable_mount_even_after_a_flush_fails() {
     let (a, first, _) = traced_fixture();
     let (b, second, _) = traced_fixture();
     let mut ns = mounted(a);
-    mutate(&ns, b"M", MutationKind::Mkdir).unwrap();
+    mutate(&ns, b"M", MutationKind::Mkdir(0o755)).unwrap();
     ns.mount(b"/M", Arc::new(b)).unwrap();
     let name = resolve(&ns, b"M/data", true);
     let _a = name.open(rw()).unwrap();
@@ -1064,7 +1064,7 @@ fn rename_replaces_open_destination_and_follows_moved_ancestry() {
     let ns = mounted(fixture().0);
     let mv = |a: &[u8], b: &[u8]| ns.rename(ns.root(), a, ns.root(), b);
     for name in [b"FROM".as_slice(), b"TO", b"FROM/CHILD", b"TO/EMPTY"] {
-        mutate(&ns, name, MutationKind::Mkdir).unwrap();
+        mutate(&ns, name, MutationKind::Mkdir(0o755)).unwrap();
     }
     let cwd = lookup(&ns, b"FROM/CHILD").unwrap();
     let source = resolve(&ns, b"FROM/CHILD/Long source.txt", true);
@@ -1147,7 +1147,7 @@ fn removal_is_relative_to_the_resolved_parent() {
     let ns = mounted(fixture().0);
     let name = b"CHILD.TXT";
     let node = resolve(&ns, name, true).node();
-    mutate(&ns, b"OTHER", MutationKind::Mkdir).unwrap();
+    mutate(&ns, b"OTHER", MutationKind::Mkdir(0o755)).unwrap();
     assert_eq!(
         mutate(&ns, b"OTHER/CHILD.TXT", MutationKind::Unlink),
         Err(errno::ENOENT)
@@ -1186,13 +1186,13 @@ fn nested_mutations_reclaim_clusters_and_survive_sync() {
     let ns = Namespace::new(fs.clone()).unwrap();
     let child = b"Parent directory/Working directory";
     let payload = b"Parent directory/Working directory/PAYLOAD.BIN";
-    mutate(&ns, parent_name, MutationKind::Mkdir).unwrap();
+    mutate(&ns, parent_name, MutationKind::Mkdir(0o755)).unwrap();
     let parent_short = short_alias(&fs, root_cluster(&fs), "Parent directory");
     assert_eq!(
-        mutate(&ns, &parent_short, MutationKind::Mkdir),
+        mutate(&ns, &parent_short, MutationKind::Mkdir(0o755)),
         Err(errno::EEXIST)
     );
-    mutate(&ns, child, MutationKind::Mkdir).unwrap();
+    mutate(&ns, child, MutationKind::Mkdir(0o755)).unwrap();
     let count = resolve(&ns, payload, true)
         .open(rw())
         .unwrap()
@@ -1209,7 +1209,7 @@ fn nested_mutations_reclaim_clusters_and_survive_sync() {
         mutate(
             &ns,
             b"Parent directory/Working directory/PAYLOAD.BIN/NAME",
-            MutationKind::Mkdir
+            MutationKind::Mkdir(0o755)
         ),
         Err(errno::ENOTDIR)
     );
@@ -1283,7 +1283,7 @@ fn namespace_mutations_reject_invalid_components_and_missing_entries() {
         b"\xff",
     ] {
         for kind in [
-            MutationKind::Mkdir,
+            MutationKind::Mkdir(0o755),
             MutationKind::Unlink,
             MutationKind::Rmdir,
         ] {
@@ -1291,7 +1291,7 @@ fn namespace_mutations_reject_invalid_components_and_missing_entries() {
         }
     }
     assert_eq!(
-        mutate(&ns, &[b'x'; NAME_MAX + 1], MutationKind::Mkdir),
+        mutate(&ns, &[b'x'; NAME_MAX + 1], MutationKind::Mkdir(0o755)),
         Err(errno::ENAMETOOLONG)
     );
     for kind in [MutationKind::Unlink, MutationKind::Rmdir] {
@@ -1323,12 +1323,12 @@ fn readonly_file_on_writable_volume_rejects_write_open() {
 #[test]
 fn moving_an_ancestor_does_not_strand_a_deep_cwd() {
     let ns = mounted(fixture().0);
-    mutate(&ns, b"A", MutationKind::Mkdir).unwrap();
+    mutate(&ns, b"A", MutationKind::Mkdir(0o755)).unwrap();
     let mut path = b"A".to_vec();
     for _ in 0..16 {
         path.push(b'/');
         path.extend_from_slice(&[b'x'; 245]);
-        mutate(&ns, &path, MutationKind::Mkdir).unwrap();
+        mutate(&ns, &path, MutationKind::Mkdir(0o755)).unwrap();
     }
     let cwd = lookup(&ns, &path).unwrap();
     let child = ns
@@ -1336,13 +1336,13 @@ fn moving_an_ancestor_does_not_strand_a_deep_cwd() {
             cwd.clone(),
             b"FILE",
             OpenFlags {
-                create: true,
+                create_mode: Some(0o644),
                 ..rw()
             },
         )
         .unwrap();
     let prefix = [b'y'; 240];
-    mutate(&ns, &prefix, MutationKind::Mkdir).unwrap();
+    mutate(&ns, &prefix, MutationKind::Mkdir(0o755)).unwrap();
     let destination = lookup(&ns, &prefix).unwrap();
     ns.rename(ns.root(), b"A", destination, b"A").unwrap();
     let expected = [b"/".as_slice(), &prefix, b"/", &path].concat();
@@ -1514,7 +1514,7 @@ fn unrepresentable_name_returns_a_prefix_and_keeps_the_volume_usable() {
     assert_eq!(root.readdir(1, &mut buffer), Err(errno::ENAMETOOLONG));
     let alias = short_alias(&fs, root_cluster(&fs), &"\u{00e9}".repeat(128));
     let flags = OpenFlags {
-        create: true,
+        create_mode: Some(0o644),
         exclusive: true,
         ..rw()
     };

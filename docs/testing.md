@@ -99,6 +99,9 @@ assert that IRQs and preemption are enabled. Component-limit tests reject
 oversized names before mutation and enumerate the largest accepted name.
 The test backend and fixtures are absent from production builds. Host tests
 cover mount registration, seeking, synchronization, metadata and failures.
+The [umask](../memory/decisions/ADR-0110-file-creation-mask.md) host test
+checks file and directory modes and preservation across truncation. QEMU
+exercises the public wrapper and process inheritance on the writable fixture.
 Production userspace and shell cases remain regression checks.
 
 [devfs](../kernel/src/fs/README.md#device-nodes) is covered by three QEMU contracts.

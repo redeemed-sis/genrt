@@ -432,6 +432,12 @@ UMOUNT (41) takes a target and optional expected source. POLL (42) waits
 for descriptor readiness. [ADR-0109](../../../memory/decisions/ADR-0109-devfs-uart.md)
 retires raw UART open (28).
 
+[UMASK (43)](../../../memory/decisions/ADR-0110-file-creation-mask.md) exchanges
+the process creation mask. OPENAT with O_CREAT and MKDIRAT snapshot it before
+lookup. VFS passes the effective mode to the backend only on creation, never
+as a permission update on reopen, append or truncate. FAT32 keeps its
+synthetic modes; the writable test filesystem records the actual mode.
+
 `lseek` (27) acts on the shared regular-file description. Directories support
 only a reset to cookie zero via `lseek(fd, 0, SEEK_SET)`. `O_CREAT | O_EXCL`
 checks absence and creates under the same namespace lease. A file created

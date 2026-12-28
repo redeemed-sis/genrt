@@ -4,6 +4,7 @@ use crate::fs::{fd::FdTable, vfs::Location};
 pub(super) struct ProcessFileState {
     pub(super) fds: FdTable,
     pub(super) cwd: Option<Location>,
+    pub(super) umask: u32,
 }
 
 // Keep process-table moves and lifecycle stack usage bounded. I/O bytes live
@@ -27,16 +28,32 @@ impl ProcessFileState {
         Self {
             fds: FdTable::new(),
             cwd: None,
+            umask: 0,
         }
     }
 
     /// Move staged file ownership into a process without backend work.
     /// # Arguments
     /// * `fds` - Descriptor references inherited or staged outside table locks.
-    /// * `cwd` - Pinned directory, or none for synthetic host metadata tests.
+    /// * `cwd` - Pinned initial working directory.
     /// # Returns
     /// File state with staged ownership; no allocation or destruction.
-    pub(super) const fn new(fds: FdTable, cwd: Option<Location>) -> Self {
-        Self { fds, cwd }
+    pub(super) const fn new(fds: FdTable, cwd: Location) -> Self {
+        Self {
+            fds,
+            cwd: Some(cwd),
+            umask: 0o022,
+        }
+    }
+
+    /// Snapshot inherited file state under the process table lock.
+    /// # Returns
+    /// An independent mask and descriptor table, without allocation or blocking.
+    pub(super) fn for_fork(&self) -> Self {
+        Self {
+            fds: self.fds.for_fork(),
+            cwd: self.cwd.clone(),
+            umask: self.umask,
+        }
     }
 }

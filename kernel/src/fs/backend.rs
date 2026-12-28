@@ -119,8 +119,8 @@ pub(crate) struct OpenFlags {
     pub(crate) read: bool,
     /// Permit sequential writes.
     pub(crate) write: bool,
-    /// Create a missing final regular-file component.
-    pub(crate) create: bool,
+    /// Effective mode for a missing final file, or None without O_CREAT.
+    pub(crate) create_mode: Option<u32>,
     /// Fail if the final name exists; valid only with create.
     pub(crate) exclusive: bool,
     /// Truncate after successful open.
@@ -198,16 +198,24 @@ pub(super) trait Backend: Send + Sync + Sized + 'static {
         }
     }
 
-    /// Create a new, empty regular file. Only called for an absent name.
+    /// Create an absent regular file with the VFS-masked mode.
     fn create(
         &self,
         _parent: &Inode<Self>,
         _dir: &Dentry,
         _name: &[u8],
+        _mode: u32,
     ) -> Result<Child<Self::InodeData>, Errno> {
         Err(errno::EROFS)
     }
-    fn mkdir(&self, _parent: &Inode<Self>, _dir: &Dentry, _name: &[u8]) -> Result<(), Errno> {
+    /// Create a directory with the VFS-masked mode.
+    fn mkdir(
+        &self,
+        _parent: &Inode<Self>,
+        _dir: &Dentry,
+        _name: &[u8],
+        _mode: u32,
+    ) -> Result<(), Errno> {
         Err(errno::EROFS)
     }
     fn readonly(&self) -> bool {

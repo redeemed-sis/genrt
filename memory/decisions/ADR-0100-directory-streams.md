@@ -6,6 +6,8 @@ Accepted. Partially supersedes the decisions listed below.
 
 Partially superseded by [ADR-0101](ADR-0101-typed-vfs-objects.md)
 for FAT enumeration index.
+Partially superseded by [ADR-0110](ADR-0110-file-creation-mask.md)
+for creation mode handling.
 
 ## Context
 

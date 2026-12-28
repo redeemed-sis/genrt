@@ -457,7 +457,7 @@ impl Backend for MountedRamfs {
         _: &Dentry,
         flags: OpenFlags,
     ) -> Result<Self::Open, Errno> {
-        if flags.write || flags.create || flags.truncate || flags.append {
+        if flags.write || flags.create_mode.is_some() || flags.truncate || flags.append {
             return Err(errno::EROFS);
         }
         Ok(inode)

@@ -73,6 +73,8 @@ pub const SYS_SYNC: usize = 40;
 pub const SYS_UMOUNT: usize = 41;
 /// Observe descriptor readiness, optionally waiting with a signed ms timeout.
 pub const SYS_POLL: usize = 42;
+/// Replace the process file creation mask and return its previous value.
+pub const SYS_UMASK: usize = 43;
 
 const CLOCK_MONOTONIC: isize = 1;
 const TIMER_ABSTIME: usize = 1;
@@ -182,7 +184,7 @@ fn dispatch_other(
         }
         SYS_RENAMEAT | SYS_TRUNCATE | SYS_FTRUNCATE | SYS_SYNC | SYS_FSYNC | SYS_MOUNT
         | SYS_UMOUNT | SYS_OPENAT | SYS_MKDIRAT | SYS_UNLINKAT | SYS_FCNTL | SYS_LSEEK
-        | SYS_FSTAT | SYS_FSTATAT | SYS_FACCESSAT | SYS_POLL => {
+        | SYS_FSTAT | SYS_FSTATAT | SYS_FACCESSAT | SYS_POLL | SYS_UMASK => {
             fs::call::dispatch(context, request);
             Ok(())
         }

@@ -415,7 +415,7 @@ accepted ADRs remain authoritative when details differ.
   initialization errors and kernel allocation failure.
 - The syscall ABI supports `openat`, `read`, `write`, `close`, `dup`, `dup2`,
   `fsync`, `lseek`, `getdents64`, `mount`, `mkdirat`, `unlinkat`, `fcntl`,
-  `renameat`, `truncate`, `ftruncate`, `sync`, `umount`, `poll`,
+  `renameat`, `truncate`, `ftruncate`, `sync`, `umount`, `poll`, `umask`,
   `fstat`, `fstatat`, `faccessat`, `chdir`, `getcwd`, `brk`, `fork`, `execve`, `waitpid`, `sched_setforkaffinity`,
   `sched_getaffinity`, `clock_gettime`, `clock_getres`, `clock_nanosleep`,
   Linux-shaped `reboot`, and `exit` with negative errno returns. Restart and
@@ -425,6 +425,8 @@ accepted ADRs remain authoritative when details differ.
 
 ## Filesystem and console
 
+- [File creation masks](decisions/ADR-0110-file-creation-mask.md) start at
+  `0022`, copy on fork and survive exec. FAT32 does not persist Unix modes.
 - [Directory streams](decisions/ADR-0100-directory-streams.md) use batched
   getdents64 and directory rewind over the leased OFD. Picolibc DIR holds
   read-ahead for ls and shell completion. Conventional open, mkdir, unlink

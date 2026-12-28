@@ -88,7 +88,13 @@ impl Backend for Source {
         Ok(())
     }
     fn open(&self, inode: Arc<Inode<Self>>, _: &Dentry, flags: OpenFlags) -> Result<Reader, Errno> {
-        assert!(flags.read && !flags.write && !flags.create && !flags.truncate && !flags.append);
+        assert!(
+            flags.read
+                && !flags.write
+                && flags.create_mode.is_none()
+                && !flags.truncate
+                && !flags.append
+        );
         self.counts.lock().unwrap().opens += 1;
         Ok(Reader(inode))
     }

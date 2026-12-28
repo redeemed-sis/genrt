@@ -1,7 +1,6 @@
 use crate::{
     config::KERNEL_THREAD_CAPACITY,
     cpu::CpuId,
-    fs::fd::FdTable,
     loader::elf::UserElfImage,
     memory::vm::{AddressSpaceId, OwnedUserAddressSpace},
     sched::{self, ThreadId},
@@ -10,6 +9,7 @@ use crate::{
 
 use super::{
     error::ProcessError,
+    files::ProcessFileState,
     id::{MAX_PROCESSES, ProcessId},
     record::Process,
     resources::ProcessImageResources,
@@ -176,8 +176,7 @@ pub(super) fn current_process_id() -> Option<ProcessId> {
 /// Reserve a process slot by moving staged references under short table ownership.
 /// # Arguments
 /// * `parent` - Generation-checked parent, or none for init.
-/// * `fds` - Owned descriptor references; failure drops after table lock release.
-/// * `cwd_dir` - Pinned directory inherited or selected before reservation.
+/// * `files` - Staged file state; failure drops it after table lock release.
 /// * `owner_cpu` - Immutable process/address-space/main-thread owner.
 /// # Returns
 /// Reserved generation-bearing process ID, without allocation/backend calls.
@@ -185,11 +184,14 @@ pub(super) fn current_process_id() -> Option<ProcessId> {
 /// `InvalidProcess` for non-directory cwd; `NoProcessSlots` if capacity is full.
 pub(super) fn allocate_process_slot(
     parent: Option<ProcessId>,
-    fds: FdTable,
-    cwd_dir: crate::fs::vfs::Location,
+    files: ProcessFileState,
     owner_cpu: CpuId,
 ) -> Result<ProcessId, ProcessError> {
-    if cwd_dir.node().kind != crate::fs::backend::Kind::Directory {
+    if files
+        .cwd
+        .as_ref()
+        .is_none_or(|cwd| cwd.node().kind != crate::fs::backend::Kind::Directory)
+    {
         return Err(ProcessError::InvalidProcess);
     }
     let _irq_guard = LocalIrqGuard::save_and_disable();
@@ -205,7 +207,7 @@ pub(super) fn allocate_process_slot(
     let generation = next_generation(table.slots[index].generation);
     table.slots[index] = ProcessSlot {
         generation,
-        process: Process::running(parent, fds, Some(cwd_dir), owner_cpu),
+        process: Process::running(parent, files, owner_cpu),
     };
     let pid = ProcessId::new(index, generation);
     crate::debug!("process: allocated slot pid={pid}");
@@ -285,10 +287,7 @@ pub(super) fn free_process_slot(pid: ProcessId) {
         let Some(slot) = table.slot_mut(pid) else {
             return;
         };
-        let files = core::mem::replace(
-            &mut slot.process.resources.files,
-            super::files::ProcessFileState::free(),
-        );
+        let files = core::mem::replace(&mut slot.process.resources.files, ProcessFileState::free());
         let generation = slot.generation;
         table.release_slot(pid, generation);
         files
@@ -329,7 +328,11 @@ mod tests {
         let pid = ProcessId::new(index, generation);
         table.slots[index] = ProcessSlot {
             generation,
-            process: Process::running(None, FdTable::new(), None, CpuId::from_index(0).unwrap()),
+            process: Process::running(
+                None,
+                ProcessFileState::free(),
+                CpuId::from_index(0).unwrap(),
+            ),
         };
         pid
     }
@@ -388,8 +391,11 @@ mod tests {
 
     #[test]
     fn pending_fork_cpu_can_be_replaced_or_reset_and_is_not_inherited() {
-        let mut parent =
-            Process::running(None, FdTable::new(), None, CpuId::from_index(0).unwrap());
+        let mut parent = Process::running(
+            None,
+            ProcessFileState::free(),
+            CpuId::from_index(0).unwrap(),
+        );
         let cpu1 = CpuId::from_index(1).unwrap();
         let cpu2 = CpuId::from_index(2).unwrap();
 
@@ -400,7 +406,7 @@ mod tests {
         assert_eq!(parent.next_child_cpu(), parent.owner_cpu());
 
         parent.set_pending_fork_cpu(Some(cpu2));
-        let child = Process::running(None, FdTable::new(), None, parent.next_child_cpu());
+        let child = Process::running(None, ProcessFileState::free(), parent.next_child_cpu());
         assert_eq!(child.owner_cpu(), cpu2);
         assert_eq!(child.pending_fork_cpu, None);
     }
