@@ -101,6 +101,9 @@ remain uninstrumented and reject diagnostic kernel markers.
   devices. `directory-relative` checks the same batch and stream fixture as
   ramfs, nested openat/mkdirat/unlinkat, mount crossings, read-only errors,
   busy directory removal and unpinned buffered names without changing cwd.
+  `temporary-creation` runs mkstemp and mkdtemp on two CPUs with the same
+  FAT32 template. Both boots check descriptor I/O, distinct live entries,
+  an existing file, read-only rejection and cleanup.
   `file-lifecycle` exercises unlink with duplicate and inherited descriptors,
   immediate name reuse, moved cwd and directory descriptors, open destination
   replacement during cross-CPU lookup, zero extension and global sync.

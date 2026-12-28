@@ -3,7 +3,7 @@
 Every production program, example and QEMU guest links the same Picolibc
 1.8.12 headers and archive. [xtask](../../../tools/xtask/src/picolibc.rs)
 builds the verified [upstream source](../third_party/README.md) offline.
-The portable genrt archive provides only the OS adapters, startup, TLSF
+The portable genrt archive provides the OS adapters, startup, TLSF
 and strict decimal parsers. There is no dynamic linker, semihosting, TLS
 or second heap.
 
@@ -75,6 +75,31 @@ truncated and do not hold children open.
   through an alias does not invalidate a stream's local buffer. rewinddir
   resets the shared cursor and discards this stream's buffered names and EOF.
   Directory changes between refills can cause skipped or repeated names.
+
+## Temporary files and directories
+
+Include `<stdlib.h>` and pass a writable array ending in at least six
+`X` characters. The [adapter](temporary.c) replaces the trailing run in
+place. For example, with the default writable DATA mount:
+
+```c
+char path[] = "/mnt/disk/DATA/log-XXXXXX";
+int fd = mkstemp(path);
+```
+
+`mkstemp` returns the new read/write descriptor or -1. `mkdtemp` creates
+a directory and returns the same array or NULL. Invalid templates set
+EINVAL. Use a fresh template for each call. The caller chooses the parent:
+relative paths use cwd, and neither function consults TMPDIR or creates
+`/tmp`. The stock initramfs is read-only. Files on FAT32 are persistent;
+close descriptors and remove unwanted entries with unlink or rmdir.
+
+The monotonic clock selects a starting name, not a secret. Each attempt
+uses one exclusive open (O_RDWR | O_CREAT | O_EXCL, 0600) or mkdir (0700).
+Only EEXIST advances to another candidate, up to TMP_MAX attempts (32 in
+this sysroot). The kernel applies [umask](../aarch64/README.md#file-creation-mask)
+once. FAT32 synthesizes permissions; the requested modes do not provide
+Unix access isolation on that backend.
 
 ## Dynamic allocation
 

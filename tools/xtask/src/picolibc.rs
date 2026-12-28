@@ -80,7 +80,7 @@ pub(crate) fn prepare() -> Result<&'static Sysroot> {
     let mut key = Sha256::new();
     key.update(include_bytes!("picolibc.rs"));
     key.update(fs::read(PATCH)?);
-    for tool in ["clang", "cmake", "ninja"] {
+    for tool in ["clang", "cmake", "ninja", "llvm-objcopy"] {
         key.update(output(Command::new(tool).arg("--version"))?);
     }
     key.update(std::env::current_dir()?.as_os_str().as_encoded_bytes());
@@ -159,6 +159,13 @@ pub(crate) fn prepare() -> Result<&'static Sysroot> {
                 .arg("--build")
                 .arg(&build)
                 .args(["--target", "c"]),
+        )?;
+        // mktemp.c also exports mkstemps. Pulling that object must not
+        // conflict with the port's exclusive-create-only mkstemp.
+        output(
+            Command::new("llvm-objcopy")
+                .arg("--weaken-symbol=mkstemp")
+                .arg(&sysroot.libc),
         )?;
         fs::write(ready, sysroot.digest()?)?;
     }

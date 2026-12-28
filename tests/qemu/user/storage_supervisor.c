@@ -434,6 +434,58 @@ static void text_file(const char *path, const char *expected, const char *subjec
           && close(fd) == 0, subject);
 }
 
+static void temporary_creation(void) {
+    const char *subject = "temporary-creation";
+    gtrt_case_start(PRODUCER, subject);
+    char ro_file[] = "/mnt/disk/EXTRA/tmp-XXXXXX";
+    char ro_dir[] = "/mnt/disk/EXTRA/tmp-XXXXXX";
+    check(mkstemp(ro_file) == -1 && errno == EROFS, subject);
+    check(mkdtemp(ro_dir) == NULL && errno == EROFS, subject);
+
+    /* Keep all entries until both creators finish. The inherited descriptor
+     * collects one pair of paths per child in a single shared-offset write. */
+    static const char pattern[] = "/mnt/disk/temporary-XXXXXX";
+    struct paths { char file[sizeof(pattern)], dir[sizeof(pattern)]; };
+    char report[] = "/mnt/disk/temporary-000000";
+    int out = open(report, O_CREAT | O_EXCL | O_RDWR, 0600);
+    check(out >= 3 && write(out, "keep", 4) == 4, subject);
+    pid_t children[2];
+    for (int i = 0; i < 2; ++i) {
+        check(sched_setforkaffinity(i + 1) == 0, subject);
+        children[i] = fork();
+        check(children[i] >= 0, subject);
+        if (children[i] == 0) {
+            struct paths paths;
+            memcpy(paths.file, pattern, sizeof(pattern));
+            memcpy(paths.dir, pattern, sizeof(pattern));
+            int fd = mkstemp(paths.file);
+            char byte;
+            if (fd < 0 || write(fd, "T", 1) != 1 || lseek(fd, 0, SEEK_SET) != 0
+                || read(fd, &byte, 1) != 1 || byte != 'T' || close(fd) != 0) _exit(1);
+            if (mkdtemp(paths.dir) != paths.dir) _exit(2);
+            _exit(write(out, &paths, sizeof(paths)) == sizeof(paths) ? 0 : 3);
+        }
+    }
+    for (int i = 0; i < 2; ++i) {
+        int status;
+        check(waitpid(children[i], &status, 0) == children[i]
+              && WIFEXITED(status) && WEXITSTATUS(status) == 0, subject);
+    }
+    char marker[4];
+    check(lseek(out, 0, SEEK_SET) == 0 && read(out, marker, 4) == 4
+          && !memcmp(marker, "keep", 4), subject);
+    for (int i = 0; i < 2; ++i) {
+        struct paths paths;
+        struct stat st;
+        check(read(out, &paths, sizeof(paths)) == sizeof(paths), subject);
+        text_file(paths.file, "T", subject);
+        check(stat(paths.dir, &st) == 0 && S_ISDIR(st.st_mode)
+              && unlink(paths.file) == 0 && rmdir(paths.dir) == 0, subject);
+    }
+    check(close(out) == 0 && unlink(report) == 0, subject);
+    gtrt_pass(PRODUCER, subject);
+}
+
 static int constructed;
 static FILE *pending;
 
@@ -942,6 +994,7 @@ int main(void) {
     mount_paths();
     scale_traversal(writing);
     writable_io(writing);
+    temporary_creation();
     long_listings();
     shared_offsets();
     concurrent_append();

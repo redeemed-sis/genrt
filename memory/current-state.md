@@ -427,6 +427,9 @@ accepted ADRs remain authoritative when details differ.
 
 - [File creation masks](decisions/ADR-0110-file-creation-mask.md) start at
   `0022`, copy on fork and survive exec. FAT32 does not persist Unix modes.
+- [mkstemp and mkdtemp](../user/c/common/README.md#temporary-files-and-directories)
+  use exclusive open and mkdir in a caller-selected writable directory.
+  They require no new syscall or default temporary mount.
 - [Directory streams](decisions/ADR-0100-directory-streams.md) use batched
   getdents64 and directory rewind over the leased OFD. Picolibc DIR holds
   read-ahead for ls and shell completion. Conventional open, mkdir, unlink

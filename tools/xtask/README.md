@@ -73,12 +73,19 @@ program identity, install path, contract role, and exact invocation coverage are
 manifest-driven.
 
 [Picolibc](../../user/c/third_party/README.md) builds offline with Clang,
-CMake, Ninja and patch under `target/picolibc/<key>/build`. The source digest
+CMake, Ninja, patch and llvm-objcopy under `target/picolibc/<key>/build`. The source digest
 is checked before reuse. The key covers the recipe, patch, compiler/build
 tool versions and workspace path. A file lock serializes setup and a digest
 checks the installed headers and libc.a. Clean an inconsistent cache before
 retrying. Both profiles use this MinSizeRel sysroot and AArch64 libgcc
 builtins, not a Linux libc. Only linked sections reach the static ELF.
+
+Picolibc 1.8.12 declares both temporary creation functions but does not
+define mkdtemp. Its mkstemp probes with a separate read-only open and
+miscounts placeholders after a prefix. The [genrt adapter](../../user/c/common/temporary.c)
+supplies both functions. The sysroot build weakens only the upstream
+mkstemp symbol so linking mkstemps from the same object cannot introduce
+a second strong definition.
 
 The support archive is built from production userspace sources, without test
 defines, marker includes, or generated invocation headers. Test programs receive

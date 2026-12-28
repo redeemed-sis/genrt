@@ -165,6 +165,10 @@ from `/dev/disk1p3`, including unaligned multi-batch reads, copyout failure
 and EOF. The host verifies that the entire second image remains unchanged.
 It checks mount traversal, host-seeded content, create/read/write/append/truncate,
 multi-batch I/O, fsync, shared fork/dup offsets and concurrent independent append.
+The [temporary creation host test](../tests/user/temporary.c) checks template
+validation, exclusive creation flags, requested modes, collision retries,
+exhaustion and error propagation. The [QEMU storage case](../tests/qemu/README.md)
+exercises both public functions on writable and read-only FAT32.
 See [FAT measurements](storage.md#sequential-io-measurements) for the opt-in
 Linux host benchmark and standalone board executable. Timing is not a CI gate.
 It also copies the production sleep ELF to FAT, syncs it, and executes the

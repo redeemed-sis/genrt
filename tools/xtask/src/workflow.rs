@@ -19,12 +19,13 @@ const AARCH64_USER_CRT0: &str = "user/c/aarch64/crt0.S";
 const AARCH64_USER_INCLUDE_DIR: &str = "user/c/aarch64/include";
 const USER_COMMON_INCLUDE_DIR: &str = "user/c/include";
 const TLSF_SOURCE: &str = "user/c/third_party/tlsf/tlsf.c";
-const USER_SUPPORT_SOURCES: [&str; 8] = [
+const USER_SUPPORT_SOURCES: [&str; 9] = [
     "user/c/common/start.c",
     "user/c/common/parse.c",
     "user/c/common/unistd.c",
     "user/c/common/time.c",
     "user/c/common/path.c",
+    "user/c/common/temporary.c",
     "user/c/common/directory.c",
     "user/c/common/malloc.c",
     TLSF_SOURCE,
@@ -301,6 +302,7 @@ fn check_user_support() -> Result<()> {
         ("init", false),
         ("rtbench", true),
         ("time", false),
+        ("temporary", false),
         ("malloc", false),
     ] {
         check_user_host_program(directory, name, wrap_write)?;
@@ -310,7 +312,7 @@ fn check_user_support() -> Result<()> {
         "YMODEM host interoperability and error paths",
     )?;
     println!(
-        "userspace support, init/fstab, shell input/redirection, rtbench, clock and allocator host tests passed"
+        "userspace support, init/fstab, shell input/redirection, rtbench, clock, temporary creation and allocator host tests passed"
     );
     Ok(())
 }
@@ -334,6 +336,13 @@ fn check_user_host_program(directory: &Path, name: &str, wrap_write: bool) -> Re
             "-Wl,--wrap=write",
             "-Wl,--wrap=printf",
             "-Wl,--wrap=dprintf",
+        ]);
+    }
+    if name == "temporary" {
+        compiler.args([
+            "-Wl,--wrap=open",
+            "-Wl,--wrap=mkdir",
+            "user/c/common/temporary.c",
         ]);
     }
     if name == "malloc" {
