@@ -1,7 +1,7 @@
 pub type PhysAddr = usize;
 pub type VirtAddr = usize;
 
-pub const PAGE_SIZE: usize = 4096;
+pub use crate::config::GENRT_PAGE_SIZE as PAGE_SIZE;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum RegionKind {

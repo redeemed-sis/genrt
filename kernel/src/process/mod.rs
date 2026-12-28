@@ -21,11 +21,7 @@ mod state;
 mod table;
 mod wait;
 
-/// Working space below the initial userspace SP, excluding the argument pages.
-///
-/// The value is used only while constructing a user thread in normal thread
-/// context; it neither allocates nor changes scheduler state.
-pub(crate) const USER_STACK_SIZE: usize = 64 * 1024;
+pub(crate) use crate::config::GENRT_USER_STACK_BYTES as USER_STACK_SIZE;
 
 pub use error::ProcessFaultError;
 pub use fault::kill_current_process_on_user_fault;

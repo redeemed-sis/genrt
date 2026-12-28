@@ -79,6 +79,10 @@ pub const SYS_UMASK: usize = 43;
 pub const SYS_UNAME: usize = 44;
 /// Replace the global nodename from a length-delimited byte sequence.
 pub const SYS_SETHOSTNAME: usize = 45;
+/// Query runtime system configuration using a private genrt selector.
+pub const SYS_SYSCONF: usize = 46;
+/// Query mount-specific limits by pathname or pinned descriptor.
+pub const SYS_PATHCONF: usize = 47;
 
 const CLOCK_MONOTONIC: isize = 1;
 const TIMER_ABSTIME: usize = 1;
@@ -188,7 +192,7 @@ fn dispatch_other(
         }
         SYS_RENAMEAT | SYS_TRUNCATE | SYS_FTRUNCATE | SYS_SYNC | SYS_FSYNC | SYS_MOUNT
         | SYS_UMOUNT | SYS_OPENAT | SYS_MKDIRAT | SYS_UNLINKAT | SYS_FCNTL | SYS_LSEEK
-        | SYS_FSTAT | SYS_FSTATAT | SYS_FACCESSAT | SYS_POLL | SYS_UMASK => {
+        | SYS_FSTAT | SYS_FSTATAT | SYS_FACCESSAT | SYS_POLL | SYS_UMASK | SYS_PATHCONF => {
             fs::call::dispatch(context, request);
             Ok(())
         }
@@ -206,6 +210,17 @@ fn dispatch_other(
         }
         SYS_SCHED_GETAFFINITY => {
             sys_sched_getaffinity(context, request);
+            Ok(())
+        }
+        SYS_SYSCONF => {
+            const CPUS_CONFIGURED: usize = 1;
+            const CPUS_ONLINE: usize = 2;
+            let result = match request.arg(0) {
+                CPUS_CONFIGURED => Ok(crate::cpu::expected_count()),
+                CPUS_ONLINE => Ok(sched::online_cpu_count()),
+                _ => Err(errno::EINVAL),
+            };
+            context.set_syscall_result(errno::syscall_ret(result));
             Ok(())
         }
         SYS_UNAME => {

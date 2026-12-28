@@ -381,6 +381,8 @@ static int check_exec_args(char **argv) {
 static void exec_arguments(void) {
     const char *name = "exec-arguments";
     gtrt_case_start(producer, name);
+    if (sysconf(_SC_ARG_MAX) != GENRT_ARG_MAX || sysconf(_SC_NPROCESSORS_CONF) != 4
+        || sysconf(_SC_NPROCESSORS_ONLN) != 4) gtrt_fail(producer, name, "CONFIG");
     pid_t child = fork();
     if (child == 0) {
         char *value = malloc(EXEC_VALUE_BYTES + 1);

@@ -46,6 +46,8 @@
 #define SYS_UMASK 43 /* x0: new mask, returns the previous nine permission bits */
 #define SYS_UNAME 44 /* x0: writable struct utsname */
 #define SYS_SETHOSTNAME 45 /* x0: bytes, x1: length excluding NUL */
+#define SYS_SYSCONF 46 /* x0: runtime system selector */
+#define SYS_PATHCONF 47 /* x0: source kind, x1: path pointer or fd, x2: selector */
 
 #define GENRT_F_GETFD 1
 #define GENRT_F_SETFD 2

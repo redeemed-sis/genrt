@@ -1,4 +1,5 @@
 #include <errno.h>
+#include <genrt/limits.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -7,7 +8,7 @@
 #include "../third_party/tlsf/tlsf.h"
 
 enum {
-    PAGE_BYTES = 4096,
+    PAGE_BYTES = GENRT_PAGE_SIZE,
     INITIAL_BYTES = 64 * 1024,
     MIN_GROWTH = 16 * 1024,
     INIT_FAILURE = 125,

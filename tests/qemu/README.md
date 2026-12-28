@@ -107,6 +107,8 @@ remain uninstrumented and reject diagnostic kernel markers.
   `uname-cli` captures production `/bin/uname` output, errors and exit
   status after production init reads a CRLF hostname on the first boot
   and starts without the file on the second.
+  Configuration queries cover the original directory under a mount,
+  FAT32 traversal, an unchanged file offset and an unlinked file description.
   `file-lifecycle` exercises unlink with duplicate and inherited descriptors,
   immediate name reuse, moved cwd and directory descriptors, open destination
   replacement during cross-CPU lookup, zero extension and global sync.
@@ -164,6 +166,9 @@ remain uninstrumented and reject diagnostic kernel markers.
   `system-identity` checks all five raw and public uname fields, invalid
   pointers, length limits and failed hostname updates. The procfs test
   compares the complete version line with the xtask build identity.
+  `configuration` checks one configured and online CPU, target constants,
+  path lengths, invalid queries and `confstr`. The descriptor case fills
+  the table to `_SC_OPEN_MAX` and still queries the root directory by path.
   The exact production initializer executes two failing mount requests in a
   controlled diskless image and must still exec the shell and exit successfully.
   API checks include raw and Picolibc metadata, access and UART descriptors.
@@ -193,7 +198,8 @@ remain uninstrumented and reject diagnostic kernel markers.
   across exec, remote process lifecycle, production `taskset` placement,
   concurrent hostname snapshots while CPU1 alternates short and full names,
   owner-local absolute sleep on a secondary CPU, and a short production
-  `taskset 1 rtbench` run. A separate CPU1-pinned rtbench child lets the
+  `taskset 1 rtbench` run. `exec-arguments` compares the four-CPU topology
+  and argument budget with `sysconf`. A separate CPU1-pinned rtbench child lets the
   supervisor assert its immutable affinity before wait/reap without adding
   any probe code to the production utility. `fpsimd-lifecycle` exercises
   FP32/FP64 and NEON on all four CPUs. Its [assembly probe](user/fpsimd.s)

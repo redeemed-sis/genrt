@@ -77,6 +77,14 @@ Components are limited to 255 bytes before lookup or creation so every
 accepted name fits a bounded directory record. Backends and archive indexing
 enforce the same limit. Cwd reports a namespace path, not a backend-local path.
 
+[Path configuration](../../../user/c/aarch64/README.md#configuration-queries)
+uses the same resolution as metadata queries, or a pinned descriptor
+location without re-opening it. An overmount does not change the latter.
+Each instance reports component and input path byte limits capped by VFS.
+Only the public path buffer count includes the trailing NUL. These bounds
+do not imply every spelling is legal or every new path fits after prefixing
+the directory's current absolute name.
+
 Mount and node identity is filesystem-independent outside backend adapters.
 Runtime ELF execution uses ordinary read-only Open, Stat and Read operations;
 backends expose neither executable-image callbacks nor permanent file slices.

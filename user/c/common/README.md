@@ -51,6 +51,33 @@ Genrt-specific mount, reboot, affinity and profiling APIs retain
 their direct negative error convention. Use `<genrt/errno.h>` only for
 these interfaces, the strict parsers and explicit raw calls.
 
+## Configuration queries
+
+Include `<unistd.h>` for [the four functions](config.c) and `<limits.h>`
+for target constants. The following selectors are supported:
+
+| Function | Selector | Value |
+| --- | --- | --- |
+| sysconf | `_SC_ARG_MAX` | 65536 bytes for all argv/envp strings including NULs and the aligned pointer table |
+| sysconf | `_SC_OPEN_MAX` | 32 descriptor slots per process, including occupied slots |
+| sysconf | `_SC_PAGESIZE`, `_SC_PAGE_SIZE` | 4096 bytes |
+| sysconf | `_SC_NPROCESSORS_CONF` | CPUs in the boot topology |
+| sysconf | `_SC_NPROCESSORS_ONLN` | CPUs running a scheduler context, not this process's affinity |
+| sysconf | `_SC_HOST_NAME_MAX` | 64 bytes excluding NUL |
+| sysconf | `_SC_LOGIN_NAME_MAX` | Indeterminate until a login name policy exists; a defined limit would include NUL |
+| pathconf, fpathconf | `_PC_NAME_MAX` | Component bytes excluding NUL, at most 255 |
+| pathconf, fpathconf | `_PC_PATH_MAX` | Relative pathname buffer bytes including NUL, at most 4097 |
+| confstr | `_CS_PATH` | `/bin`, the default executable search path, independent of the environment |
+
+Clear errno before numeric queries. A return of -1 with unchanged errno
+means the value is indeterminate. An invalid selector sets `EINVAL`.
+Path and FD errors propagate. `pathconf` follows mounts from cwd or root;
+`fpathconf` uses the object pinned by the existing descriptor.
+
+`confstr(_CS_PATH, NULL, 0)` returns 5, including NUL. The same count is
+returned for a short buffer; any nonzero capacity gets a terminated string.
+An invalid selector returns zero and sets `EINVAL`.
+
 ## Descriptor readiness
 
 Include [`<poll.h>`](../include/poll.h) for `poll(fds, nfds, timeout_ms)`.

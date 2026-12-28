@@ -95,6 +95,13 @@ checks the installed headers and libc.a. Clean an inconsistent cache before
 retrying. Both profiles use this MinSizeRel sysroot and AArch64 libgcc
 builtins, not a Linux libc. Only linked sections reach the static ELF.
 
+xtask compiles the kernel's [fixed limits](../../kernel/src/config/limits.rs)
+and generates `genrt/limits.h` under each ELF output's `support/include/`
+and in `target/user-support-host/include/` for native checks. Rebuild the
+matching kernel and userspace together after changing a limit. The target
+`sys/syslimits.h` overlay replaces generic Picolibc defaults; the cached
+upstream sysroot is not modified.
+
 Picolibc 1.8.12 declares both temporary creation functions but does not
 define mkdtemp. Its mkstemp probes with a separate read-only open and
 miscounts placeholders after a prefix. The [genrt adapter](../../user/c/common/temporary.c)

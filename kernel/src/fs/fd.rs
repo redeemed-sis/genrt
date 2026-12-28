@@ -11,7 +11,7 @@ use crate::{
 };
 use alloc::{boxed::Box, sync::Arc};
 
-pub(crate) const MAX_FDS: usize = 32;
+pub(crate) use crate::config::GENRT_OPEN_MAX as MAX_FDS;
 const _: () = assert!(MAX_FDS <= u32::BITS as usize);
 
 /// Reference-counted open description. Fork shares this exact offset/private state.

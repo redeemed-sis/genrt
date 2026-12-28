@@ -25,6 +25,11 @@ subject = "system-identity"
 [[steps]]
 action = "expect_case"
 producer = "api-supervisor"
+subject = "configuration"
+
+[[steps]]
+action = "expect_case"
+producer = "api-supervisor"
 subject = "file-io"
 
 [[steps]]

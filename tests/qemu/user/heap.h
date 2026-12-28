@@ -7,7 +7,7 @@
 #include <string.h>
 #include <unistd.h>
 
-#define HEAP_PAGE 4096u
+#define HEAP_PAGE GENRT_PAGE_SIZE
 extern unsigned char __image_end[];
 
 static int aligned(void *ptr) {

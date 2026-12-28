@@ -282,6 +282,8 @@ does not set the userspace PC.
   0, 1, and 2, can be closed, reused, and replaced. Open/dup use the lowest free
   number; duplication shares the underlying VFS description and position.
 - Pathnames, argv/envp, I/O, and directory buffers are bounded.
+- [Configuration queries](c/common/README.md#configuration-queries) expose
+  execution, descriptor, CPU and filesystem limits through `<unistd.h>`.
 - Use `malloc`, `calloc`, `realloc` and `free` from `<stdlib.h>`.
   The allocator owns the [program break](c/aarch64/README.md#process-heap);
   applications may query it but must not move it.

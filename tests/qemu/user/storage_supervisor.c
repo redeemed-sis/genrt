@@ -59,6 +59,8 @@ static void boot_mount_policy(int writing) {
     check(waitpid(initializer, &init_status, 0) == initializer
           && WIFEXITED(init_status) && WEXITSTATUS(init_status) == 0, subject);
     /* The covered directory and cwd remain valid rather than being rewritten. */
+    check(fpathconf(covered, _PC_NAME_MAX) == NAME_MAX
+          && pathconf("/mnt/disk", _PC_PATH_MAX) == PATH_MAX, subject);
     check(fstat(covered, &current) == 0 && current.st_dev == lower.st_dev
           && current.st_ino == lower.st_ino && stat(".", &current) == 0
           && current.st_dev == lower.st_dev && current.st_ino == lower.st_ino
@@ -260,6 +262,8 @@ static void writable_io(int writing) {
     int fd = open(path, O_CREAT | O_TRUNC | O_RDWR, 0644);
     struct stat full, changed;
     check(fd >= 3 && write_pattern(fd, 6001) && fstat(fd, &full) == 0
+          && pathconf("/mnt/disk/SUB/..", _PC_NAME_MAX) == NAME_MAX
+          && fpathconf(fd, _PC_PATH_MAX) == PATH_MAX && lseek(fd, 0, SEEK_CUR) == 6001
           && full.st_size == 6001 && full.st_blksize >= 512
           && full.st_blocks * 512 == ((6001 + full.st_blksize - 1) / full.st_blksize) * full.st_blksize
           && access(path, R_OK | W_OK) == 0 && access(path, X_OK) == -1 && errno == EACCES
@@ -863,6 +867,7 @@ static void file_lifecycle(int writing) {
               && a.st_nlink == 1 && unlinkat(base, "life.bin", 0) == 0
               && fstatat(base, "LIFE.BIN", &b, 0) == -1 && errno == ENOENT
               && close(fd) == 0 && fstat(alias, &b) == 0 && b.st_nlink == 0
+              && fpathconf(alias, _PC_NAME_MAX) == NAME_MAX
               && b.st_ino == a.st_ino && ftruncate(alias, -1) == -1 && errno == EINVAL
               && ftruncate(alias, 1LL << 32) == -1 && errno == EOVERFLOW
               && ftruncate(alias, 1) == 0 && lseek(alias, 0, SEEK_CUR) == 3

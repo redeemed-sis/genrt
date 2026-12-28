@@ -347,6 +347,8 @@ fn traversal_retains_one_topology_snapshot_across_concurrent_mount() {
     impl Backend for Paused {
         type InodeData = ();
         type Open = Arc<Inode<Self>>;
+        const MAX_COMPONENT_BYTES: usize = 14;
+        const MAX_PATH_BYTES: usize = 1024;
         fn root(&self) -> (Node, ()) {
             (
                 Node {
@@ -412,6 +414,11 @@ fn traversal_retains_one_topology_snapshot_across_concurrent_mount() {
     ns.mount_device(b"/gate/m", root(Vec::new()), b"test".to_vec(), b"testfs")
         .unwrap();
     let upper = resolve(&ns, ns.root(), b"/gate/m").unwrap();
+    assert_eq!(lower.path_limits(), (14, 1024));
+    assert_eq!(
+        upper.path_limits(),
+        (super::backend::NAME_MAX, crate::config::GENRT_PATH_MAX)
+    );
     backend.pause.store(true, Ordering::Release);
     std::thread::scope(|scope| {
         let lookup = scope.spawn(|| resolve(&ns, ns.root(), b"/gate/m"));

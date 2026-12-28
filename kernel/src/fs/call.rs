@@ -72,10 +72,39 @@ fn path_base(dirfd: isize, path: &[u8]) -> Result<Location, Errno> {
     Ok(entry.location().clone())
 }
 
+fn pathconf(request: SyscallRequest) -> Result<usize, Errno> {
+    const BY_PATH: usize = 0;
+    const BY_FD: usize = 1;
+    const COMPONENT_BYTES: usize = 1;
+    const PATH_BUFFER_BYTES: usize = 2;
+
+    let selector = request.arg(2);
+    if !matches!(selector, COMPONENT_BYTES | PATH_BUFFER_BYTES) {
+        return Err(errno::EINVAL);
+    }
+    let target = request.arg(1);
+    let (component, path_bytes) = match request.arg(0) {
+        BY_PATH => {
+            let path = copy_path(target)?;
+            let base = path_base(AT_FDCWD, &path)?;
+            namespace()?.resolve_query(base, &path)?.path_limits()
+        }
+        BY_FD => process::current_fd(target)?.location().path_limits(),
+        _ => return Err(errno::EINVAL),
+    };
+    // Only PATH_MAX counts the trailing NUL.
+    Ok(if selector == COMPONENT_BYTES {
+        component
+    } else {
+        path_bytes + 1
+    })
+}
+
 /// Execute on the preemptible syscall stack, keeping the original EL0 frame.
 fn execute(context: &mut ActiveContext<'_>, request: SyscallRequest) -> Result<usize, Errno> {
     match request.number() {
         SYS_FSTAT | SYS_FSTATAT | SYS_FACCESSAT => metadata::query(request),
+        SYS_PATHCONF => pathconf(request),
         SYS_POLL => super::poll::poll(request.arg(0), request.arg(1), request.arg(2)),
         SYS_UMASK => Ok(process::current_umask(Some(request.arg(0) as u32))? as usize),
         SYS_FCNTL => {

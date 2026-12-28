@@ -130,5 +130,6 @@ growth.
 | [0109](ADR-0109-devfs-uart.md) | Terminal and raw UART through devfs | Accepted | VFS, console, time, syscall ABI and userspace | [0071](ADR-0071-unified-descriptors-and-shell-redirection.md), [0079](ADR-0079-exclusive-uart-file-transfer.md), [0081](ADR-0081-raw-uart-timeouts.md), [0082](ADR-0082-text-uart-admission.md), [0083](ADR-0083-raw-uart-admission.md), [0099](ADR-0099-file-metadata.md), [0103](ADR-0103-devfs.md), [0108](ADR-0108-descriptor-readiness.md) (see decision) | - |
 | [0110](ADR-0110-file-creation-mask.md) | Per-process file creation mask | Accepted | Process file state, VFS, syscall ABI and libc | [0100](ADR-0100-directory-streams.md) (creation mode handling) | - |
 | [0111](ADR-0111-system-identity.md) | System identity and runtime hostname | Accepted | Kernel, syscall ABI, libc, init and xtask | - | - |
+| [0112](ADR-0112-configuration-queries.md) | Shared limits and runtime configuration queries | Accepted | Kernel, scheduler, VFS, syscall ABI, libc and xtask | - | - |
 
 Use [`TEMPLATE.md`](TEMPLATE.md) for new decisions.

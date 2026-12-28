@@ -110,6 +110,14 @@ parsing. Run `userspace-contract` for the raw and public interfaces,
 `smp-userspace-contract` for concurrent hostname updates, and
 `storage-contract` for production init and captured `uname` output.
 
+For [configuration queries](../user/c/common/README.md#configuration-queries),
+the native adapter test uses target Picolibc headers and the generated limits
+with mock syscall transport. `userspace-contract` checks a one-CPU boot,
+descriptor exhaustion, path lengths, errno and short buffers.
+`smp-userspace-contract` checks four CPUs and the exact exec budget.
+`storage-contract` queries a covered directory and a live FAT32 mount
+without changing the position of an open file.
+
 [devfs](../kernel/src/fs/README.md#device-nodes) is covered by three QEMU contracts.
 `userspace-contract` boots diskless and checks that `/dev` is a
 distinct filesystem containing `console` and `uart0` character nodes.
@@ -302,9 +310,10 @@ For an additional host check with Clang's address and undefined behavior
 sanitizers, run from the repository root:
 
 ```bash
-mkdir -p target/user-support-host
+cargo xtask check
 clang -std=c11 -D_GNU_SOURCE -O2 -g -Wall -Wextra -Werror -ffreestanding -fno-builtin \
-  -Iuser/c/include -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -Itarget/user-support-host/include -Iuser/c/include \
+  -fsanitize=address,undefined -fno-sanitize-recover=all \
   -Dmalloc=genrt_malloc -Dfree=genrt_free -Drealloc=genrt_realloc \
   -Dmemalign=genrt_memalign -Dposix_memalign=genrt_posix_memalign \
   -Daligned_alloc=genrt_aligned_alloc \

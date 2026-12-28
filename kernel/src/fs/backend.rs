@@ -4,8 +4,7 @@ use super::inode::{Dentry, Inode};
 use crate::errno::{self, Errno};
 use alloc::{sync::Arc, vec::Vec};
 
-/// Maximum component size in bytes, excluding the directory record terminator.
-pub(crate) const NAME_MAX: usize = 255;
+pub(crate) use crate::config::GENRT_NAME_MAX as NAME_MAX;
 
 /// Minimum reusable staging capacity, allocated once on successful open.
 pub(crate) const IO_CAPACITY: usize = 4096;
@@ -185,6 +184,10 @@ pub(super) struct Child<D> {
 pub(super) trait Backend: Send + Sync + Sized + 'static {
     type InodeData: Send + Sync;
     type Open: FileOps;
+
+    // Byte ceilings excluding NUL. Backends can further restrict VFS limits.
+    const MAX_COMPONENT_BYTES: usize = NAME_MAX;
+    const MAX_PATH_BYTES: usize = crate::config::GENRT_PATH_MAX;
 
     fn root(&self) -> (Node, Self::InodeData);
     fn lookup(&self, parent: &Inode<Self>, name: &[u8]) -> Result<Child<Self::InodeData>, Errno>;

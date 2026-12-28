@@ -1,8 +1,7 @@
 //! System-wide identity. Only the nodename can change after boot.
 use crate::{errno, sync::SpinLock};
 
-/// Maximum bytes in any utsname field, excluding the terminating NUL.
-pub(crate) const NAME_MAX: usize = 64;
+pub(crate) use crate::config::GENRT_UTSNAME_LEN as NAME_MAX;
 type Field = [u8; NAME_MAX + 1];
 type UtsName = [Field; 5];
 

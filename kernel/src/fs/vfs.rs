@@ -18,9 +18,17 @@ use table::{MountTable, Source};
 
 // Retain backend allocation identity and a type-erased final synchronization.
 trait Instance: Send + Sync {
+    fn path_limits(&self) -> (usize, usize);
     fn prepare_unmount(&self) -> Result<(), Errno>;
 }
 impl<B: Backend> Instance for B {
+    fn path_limits(&self) -> (usize, usize) {
+        (
+            B::MAX_COMPONENT_BYTES.min(NAME_MAX),
+            B::MAX_PATH_BYTES.min(GENRT_PATH_MAX),
+        )
+    }
+
     fn prepare_unmount(&self) -> Result<(), Errno> {
         if self.readonly() {
             Ok(())
@@ -62,6 +70,10 @@ impl Location {
 
     pub(super) fn device(&self) -> u64 {
         self.mount.device
+    }
+    // The pinned instance remains authoritative even under a newer mount.
+    pub(super) fn path_limits(&self) -> (usize, usize) {
+        self.mount.instance.path_limits()
     }
     pub(super) fn block_view(&self) -> Option<Arc<crate::block::view::BlockView>> {
         self.dentry.inode.block_view()

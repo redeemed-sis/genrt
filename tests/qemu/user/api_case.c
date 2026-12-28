@@ -73,6 +73,33 @@ static int metadata(void) {
     return 0;
 }
 
+static int configuration(void) {
+    if (sysconf(_SC_NPROCESSORS_CONF) != 1 || sysconf(_SC_NPROCESSORS_ONLN) != 1
+        || sysconf(_SC_PAGESIZE) != GENRT_PAGE_SIZE || sysconf(_SC_PAGE_SIZE) != GENRT_PAGE_SIZE
+        || sysconf(_SC_HOST_NAME_MAX) != HOST_NAME_MAX) return 1;
+    errno = EIO;
+    if (sysconf(_SC_LOGIN_NAME_MAX) != -1 || errno != EIO
+        || sysconf(-1) != -1 || errno != EINVAL) return 2;
+    char bin[sizeof("/bin")];
+    if (confstr(_CS_PATH, NULL, 0) != sizeof(bin)
+        || confstr(_CS_PATH, bin, sizeof(bin)) != sizeof(bin) || strcmp(bin, "/bin")
+        || confstr(_CS_PATH, bin, 2) != sizeof(bin) || strcmp(bin, "/")
+        || confstr(-1, bin, sizeof(bin)) || errno != EINVAL) return 3;
+
+    int fd = open("/bin", O_DIRECTORY);
+    if (fd < 0 || pathconf("bin/../bin", _PC_NAME_MAX) != NAME_MAX
+        || fpathconf(fd, _PC_PATH_MAX) != PATH_MAX || close(fd)) return 4;
+    if (fpathconf(fd, _PC_NAME_MAX) != -1 || errno != EBADF
+        || pathconf("/missing", _PC_NAME_MAX) != -1 || errno != ENOENT
+        || pathconf("/bin/ls/..", _PC_PATH_MAX) != -1 || errno != ENOTDIR
+        || pathconf("/", -1) != -1 || errno != EINVAL) return 5;
+    static char path[PATH_MAX + 1];
+    memset(path, '/', PATH_MAX);
+    if (pathconf(path, _PC_PATH_MAX) != -1 || errno != ENAMETOOLONG) return 6;
+    path[PATH_MAX - 1] = 0;
+    return pathconf(path, _PC_PATH_MAX) == PATH_MAX ? 0 : 7;
+}
+
 static int system_identity(void) {
     const struct utsname expected = {"genrt", "genrt", EXPECT_RELEASE, EXPECT_VERSION, "aarch64"};
     struct utsname info;
@@ -302,10 +329,13 @@ static int descriptors(void) {
     if (close(1) != 0 || dup(2) != 0 || dup(2) != 1
         || write(1, "", 0) != 0) return 5;
     /* Duplication cannot fail from EMFILE in dup2's chosen destination. */
-    for (int i = 3; i < 32; i++) if (dup(0) != i) return 6;
+    long limit = sysconf(_SC_OPEN_MAX);
+    if (limit != OPEN_MAX) return 6;
+    for (int i = 3; i < limit; i++) if (dup(0) != i) return 6;
     if (!(dup(0) == -1 && errno == EMFILE) || !(dup(-1) == -1 && errno == EBADF)
+        || sysconf(_SC_OPEN_MAX) != limit || pathconf("/", _PC_NAME_MAX) != NAME_MAX
         || dup2(0, 1) != 1 || dup2(1, 1) != 1) return 7;
-    for (int i = 3; i < 32; i++) if (close(i) != 0) return 8;
+    for (int i = 3; i < limit; i++) if (close(i) != 0) return 8;
     return (getdents64(0, bytes, sizeof(bytes)) == -1 && errno == ENOTDIR)
            && (fsync(0) == -1 && errno == EINVAL) ? 0 : 9;
 }
@@ -793,6 +823,7 @@ int main(int argc, char **argv) {
         return 64;
     }
     if (strcmp(argv[1], "system-identity") == 0) return system_identity();
+    if (strcmp(argv[1], "configuration") == 0) return configuration();
     if (strcmp(argv[1], "support-library") == 0) {
         int line = support_library();
         if (line != 0) dprintf(STDERR_FILENO, "support library failed at line %d\n", line);

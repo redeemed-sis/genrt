@@ -57,7 +57,7 @@ higher VA  end of user mappings
 copies both `argv` and `envp` strings into the argument pages. [Startup](../common/start.c) sets `environ`
 to `argv + argc + 1` before constructors and main.
 
-The [limits](../include/genrt/limits.h) are independent. The working stack
+The [limits](../../../kernel/src/config/limits.rs) are independent. The working stack
 always has 64 KiB below the initial SP. The entry block uses 1 to 16 additional
 4 KiB pages above it. Its 64 KiB budget (`GENRT_ARG_MAX`) includes the table
 of `argc + envc + 3` words rounded up to 16 bytes, plus all string bytes
@@ -203,6 +203,21 @@ including raw AT_FDCWD=-100, O_CLOEXEC=02000000 (octal) and AT_REMOVEDIR=0x200.
 Raw F_GETFD=1 and F_SETFD=2 operate on FD_CLOEXEC=1 in one slot.
 Use [directory streams](../common/README.md#directory-streams) instead of
 parsing raw records in applications. See [ADR-0100](../../../memory/decisions/ADR-0100-directory-streams.md).
+
+## Configuration queries
+
+The [libc interfaces](../common/README.md#configuration-queries) translate
+public Picolibc selectors. Only runtime queries cross the syscall boundary:
+
+| Number | Raw call | x0 | x1 | x2 |
+| --- | --- | --- | --- | --- |
+| 46 | SYS_SYSCONF | 1: configured CPUs, 2: online CPUs | unused | unused |
+| 47 | SYS_PATHCONF | 0: pathname, 1: descriptor | C string pointer or fd | 1: component bytes, 2: path buffer bytes |
+
+Both return a nonnegative value or negative errno. Unknown raw modes and
+selectors return `-EINVAL`. Path buffer bytes include NUL; component bytes
+do not. The descriptor form never consumes or changes the file position.
+See [ADR-0112](../../../memory/decisions/ADR-0112-configuration-queries.md).
 
 ## System identity
 

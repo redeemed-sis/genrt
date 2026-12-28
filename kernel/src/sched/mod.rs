@@ -259,6 +259,14 @@ pub(super) fn current_cpu() -> CpuId {
     cpu::current_id().unwrap_or_else(|err| panic!("sched: current CPU lookup failed: {err:?}"))
 }
 
+/// Count CPUs that have entered their first running scheduler context.
+/// # Returns
+/// One snapshot under the IRQ-saving scheduler lock. Scans only the fixed
+/// CPU slots; no allocation, usercopy, or blocking.
+pub(crate) fn online_cpu_count() -> usize {
+    scheduler_mut().cpus.iter().filter(|cpu| cpu.online).count()
+}
+
 /// Return whether the registered `cpu` has entered a running scheduler context.
 ///
 /// This is a bounded, allocation-free query used by CPU-local preemption

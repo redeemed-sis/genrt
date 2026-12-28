@@ -5,6 +5,8 @@ mod dist;
 mod hardware;
 mod identity;
 mod initramfs;
+#[path = "../../../kernel/src/config/limits.rs"]
+mod limits;
 mod panic_policy;
 mod picolibc;
 mod product;

@@ -20,7 +20,7 @@ use super::{
 
 // Bound capture independently of the working stack. The argument pages
 // include the aligned argc/argv/envp table and all NUL-terminated strings.
-const EXEC_ARG_MAX: usize = 64 * 1024;
+use crate::config::GENRT_ARG_MAX as EXEC_ARG_MAX;
 const EXEC_STACK_WORD_BYTES: usize = mem::size_of::<u64>();
 
 pub(super) fn load_user_image(

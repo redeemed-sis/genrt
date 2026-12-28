@@ -416,7 +416,7 @@ accepted ADRs remain authoritative when details differ.
 - The syscall ABI supports `openat`, `read`, `write`, `close`, `dup`, `dup2`,
   `fsync`, `lseek`, `getdents64`, `mount`, `mkdirat`, `unlinkat`, `fcntl`,
   `renameat`, `truncate`, `ftruncate`, `sync`, `umount`, `poll`, `umask`,
-  `uname`, `sethostname`,
+  `uname`, `sethostname`, `sysconf`, `pathconf`,
   `fstat`, `fstatat`, `faccessat`, `chdir`, `getcwd`, `brk`, `fork`, `execve`, `waitpid`, `sched_setforkaffinity`,
   `sched_getaffinity`, `clock_gettime`, `clock_getres`, `clock_nanosleep`,
   Linux-shaped `reboot`, and `exit` with negative errno returns. Restart and
@@ -427,6 +427,10 @@ accepted ADRs remain authoritative when details differ.
   metadata between uname and procfs. The kernel initializes a single
   nodename to `genrt`. Init optionally sets it from `/etc/hostname`;
   gethostname reads it through uname.
+- [Configuration queries](decisions/ADR-0112-configuration-queries.md)
+  use kernel-derived limits for fixed properties, scheduler and boot
+  state for processor counts, and pinned mounts for filesystem limits.
+  Picolibc supplies `confstr(_CS_PATH)` locally.
 
 ## Filesystem and console
 

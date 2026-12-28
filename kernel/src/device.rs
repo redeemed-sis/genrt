@@ -268,7 +268,7 @@ impl Registry {
         if !crate::sync::preempt::is_preemptible() {
             return Err(errno::EPERM);
         }
-        if name.len() > 255 {
+        if name.len() > crate::config::GENRT_NAME_MAX {
             return Err(errno::ENAMETOOLONG);
         }
         if id.major == 0

@@ -19,11 +19,12 @@ const AARCH64_USER_CRT0: &str = "user/c/aarch64/crt0.S";
 const AARCH64_USER_INCLUDE_DIR: &str = "user/c/aarch64/include";
 const USER_COMMON_INCLUDE_DIR: &str = "user/c/include";
 const TLSF_SOURCE: &str = "user/c/third_party/tlsf/tlsf.c";
-const USER_SUPPORT_SOURCES: [&str; 10] = [
+const USER_SUPPORT_SOURCES: [&str; 11] = [
     "user/c/common/start.c",
     "user/c/common/parse.c",
     "user/c/common/unistd.c",
     "user/c/common/identity.c",
+    "user/c/common/config.c",
     "user/c/common/time.c",
     "user/c/common/path.c",
     "user/c/common/temporary.c",
@@ -293,15 +294,40 @@ fn ci() -> Result<()> {
     crate::test::run(crate::test::Options::ci_default())
 }
 
+// Keep generated headers with their consumers, never in the source tree.
+fn write_limits_header(directory: &Path) -> Result<()> {
+    use crate::limits::*;
+    let dest = directory.join("include/genrt");
+    fs::create_dir_all(&dest)?;
+    fs::write(
+        dest.join("limits.h"),
+        format!(
+            "\
+#pragma once
+/* Generated from kernel/src/config/limits.rs. String limits exclude NUL. */
+#define GENRT_PATH_MAX {GENRT_PATH_MAX}
+#define GENRT_NAME_MAX {GENRT_NAME_MAX}
+#define GENRT_OPEN_MAX {GENRT_OPEN_MAX}
+#define GENRT_PAGE_SIZE {GENRT_PAGE_SIZE}
+#define GENRT_UTSNAME_LEN {GENRT_UTSNAME_LEN}
+#define GENRT_USER_STACK_BYTES {GENRT_USER_STACK_BYTES}u
+#define GENRT_ARG_MAX {GENRT_ARG_MAX}u
+"
+        ),
+    )?;
+    Ok(())
+}
+
 fn check_user_support() -> Result<()> {
     let directory = Path::new("target/user-support-host");
-    fs::create_dir_all(directory)?;
+    write_limits_header(directory)?;
     for (name, wrap_write) in [
         ("support", false),
         ("shell_input", false),
         ("shell", false),
         ("init", false),
         ("identity", false),
+        ("config", false),
         ("rtbench", true),
         ("time", false),
         ("temporary", false),
@@ -314,7 +340,7 @@ fn check_user_support() -> Result<()> {
         "YMODEM host interoperability and error paths",
     )?;
     println!(
-        "userspace support, init/fstab, shell input/redirection, rtbench, clock, temporary creation and allocator host tests passed"
+        "userspace support, init/fstab, system configuration, shell input/redirection, rtbench, clock, temporary creation and allocator host tests passed"
     );
     Ok(())
 }
@@ -322,6 +348,7 @@ fn check_user_support() -> Result<()> {
 fn check_user_host_program(directory: &Path, name: &str, wrap_write: bool) -> Result<()> {
     let executable = directory.join(format!("{name}-test"));
     let mut compiler = Command::new("clang");
+    compiler.arg("-I").arg(directory.join("include"));
     compiler.args([
         "-std=c11",
         "-D_GNU_SOURCE",
@@ -380,6 +407,21 @@ fn check_user_host_program(directory: &Path, name: &str, wrap_write: bool) -> Re
             "tests/user/identity_host_include",
             "user/c/common/identity.c",
         ]);
+    }
+    if name == "config" {
+        // Exercise the real target selectors and limits, not the host libc's.
+        // Only the SVC transport and errno storage are substituted.
+        compiler
+            .args([
+                "-I",
+                "tests/user/config_host_include",
+                "-I",
+                AARCH64_USER_INCLUDE_DIR,
+                "-D__PICOLIBC_ERRNO_FUNCTION=test_errno",
+                "user/c/common/config.c",
+                "-isystem",
+            ])
+            .arg(&crate::picolibc::prepare()?.headers);
     }
     if name == "rtbench" {
         compiler.args([
@@ -1301,6 +1343,8 @@ fn build_aarch64_user_elf(
     let mut source_compile = Command::new("clang");
     source_compile
         .args(aarch64_user_compile_args(profile))
+        .arg("-I")
+        .arg(parent.join("support/include"))
         .arg("-isystem")
         .arg(&sysroot.headers)
         .arg("-c")
@@ -1423,7 +1467,7 @@ fn build_user_support(parent: &Path, profile: Profile) -> Result<PathBuf> {
     if built.contains(parent) {
         return Ok(archive);
     }
-    fs::create_dir_all(&directory)?;
+    write_limits_header(&directory)?;
     let mut objects = Vec::new();
     let sysroot = crate::picolibc::prepare()?;
     for source in USER_SUPPORT_SOURCES {
@@ -1433,6 +1477,8 @@ fn build_user_support(parent: &Path, profile: Profile) -> Result<PathBuf> {
         run_checked(
             Command::new("clang")
                 .args(aarch64_user_compile_args(profile))
+                .arg("-I")
+                .arg(directory.join("include"))
                 .arg("-isystem")
                 .arg(&sysroot.headers)
                 .args(["-Werror", "-c"])
