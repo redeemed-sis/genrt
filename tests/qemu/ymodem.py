@@ -25,7 +25,7 @@ from contextlib import contextmanager
 DATA = "/mnt/disk/DATA"
 CRC, ACK, NAK, CAN = b"C", b"\x06", b"\x15", b"\x18"
 DSR = b"\x1b[6n"
-SHELL_READY = b"\r\x1b[s\x1b[u\r\r\x1b[s\x1b[J"
+SHELL_READY = b"\r\x1b[s\x1b[u\r\x1b[s\x1b[J"
 LRZSZ_AUTOSTART = b"rz\r**\x18B00000000000000\r\x8a\x11"
 QUIET = 0.15
 
@@ -304,8 +304,10 @@ def run(args, out):
             uart.command("/bin/ls /dev")
             # The VFS contract checks entries. Here only synchronize on the
             # next shell handoff, independently of other registered devices.
-            uart.command("/bin/echo hello > /dev/console")
-            uart.scan(b"\nhello\r\n", 8)
+            line = "/bin/echo hello > /dev/console"
+            uart.command(line)
+            # One shell echo and one redirected line before the next redraw.
+            uart.expect(line.encode("ascii") + b"\r\nhello\r\n" + SHELL_READY)
             print("PASS shell handoff and devfs console CRLF redirection")
 
             def receive(name, source, autostart=False):

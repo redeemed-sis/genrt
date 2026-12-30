@@ -514,6 +514,9 @@ static int render(struct terminal *terminal) {
             terminal->cursor -= terminal->cursor % terminal->width;
             terminal->pending_wrap = 0;
         } else if (ch == '\n') {
+            // Model one TTY CRLF expansion; the editor supplies LF only.
+            CHECK(!i || output[i - 1] != '\r');
+            terminal->cursor -= terminal->cursor % terminal->width;
             terminal->cursor += terminal->width;
             terminal->pending_wrap = 0;
             terminal_scroll(terminal);

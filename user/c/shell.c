@@ -151,8 +151,8 @@ static void redraw_input(void) {
     // Reserve wrapped rows before drawing, then save the possibly scrolled
     // origin again. A saved screen coordinate alone does not track scrolling.
     size_t rows = (2 + end - view_start) / terminal_columns;
-    printf("\033[u\r");
-    for (size_t row = 0; row < rows; row++) printf("\r\n");
+    printf("\033[u");
+    for (size_t row = 0; row < rows; row++) printf("\n");
     if (rows) printf("\033[%zuA", rows);
     printf("\r\033[s\033[J");
     draw_through(end);
@@ -178,7 +178,7 @@ static void finish_input(void) {
         printf("\033[u");
         draw_through(input.length);
     }
-    printf("%s", "\r\n");
+    printf("\n");
 }
 
 static void show_candidate(const char *name, int directory) {
