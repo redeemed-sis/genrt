@@ -166,6 +166,10 @@ remain uninstrumented and reject diagnostic kernel markers.
   `system-identity` checks all five raw and public uname fields, invalid
   pointers, length limits and failed hostname updates. The procfs test
   compares the complete version line with the xtask build identity.
+  `accounts` checks the four process IDs, `getlogin` across fork and exec,
+  read-only file ownership, and passwd/group lookups by name and number.
+  It repeats lookups beyond `OPEN_MAX`, checks unknown records and then
+  exhausts the descriptor table to force a real database open failure.
   `configuration` checks one configured and online CPU, target constants,
   path lengths, invalid queries and `confstr`. The descriptor case fills
   the table to `_SC_OPEN_MAX` and still queries the root directory by path.
@@ -265,7 +269,9 @@ production product to one exact executable path, argv, expected status, and
 case. `xtask` generates supervisor invocation tables from that plan.
 
 Filesystem tests use `tests/qemu/fixtures/initramfs/`, not mutable production
-sample contents. Test helpers and supervisors live in `tests/qemu/user/`, carry
+sample contents. The userspace contract also stages the stock `/etc/passwd`
+and `/etc/group` from `user/initramfs` so Picolibc reads the shipped records.
+Test helpers and supervisors live in `tests/qemu/user/`, carry
 test markers/provenance, and are rejected by production artifact policy.
 The shell image additionally installs marked probe aliases under `/bin` for
 unique/common-prefix/list completion, plus directory/text decoys and a

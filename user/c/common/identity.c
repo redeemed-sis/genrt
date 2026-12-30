@@ -3,9 +3,15 @@
 #include <string.h>
 #include <sys/utsname.h>
 #include <unistd.h>
+#include <genrt/account.h>
 #include <genrt/raw.h>
 
 #include "abi.h"
+
+uid_t getuid(void)  { return GENRT_UID; }
+uid_t geteuid(void) { return GENRT_UID; }
+gid_t getgid(void)  { return GENRT_GID; }
+gid_t getegid(void) { return GENRT_GID; }
 
 _Static_assert(HOST_NAME_MAX == GENRT_UTSNAME_LEN, "hostname limit");
 _Static_assert(sizeof(struct utsname) == 325

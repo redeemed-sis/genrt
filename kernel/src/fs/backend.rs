@@ -1,7 +1,10 @@
 //! Pinned targets and synchronous, potentially blocking backend operations.
 
 use super::inode::{Dentry, Inode};
-use crate::errno::{self, Errno};
+use crate::{
+    config::account,
+    errno::{self, Errno},
+};
 use alloc::{sync::Arc, vec::Vec};
 
 pub(crate) use crate::config::GENRT_NAME_MAX as NAME_MAX;
@@ -42,19 +45,19 @@ impl Attributes {
     pub(super) const fn synthetic(permissions: u32) -> Self {
         Self {
             permissions,
-            uid: 0,
-            gid: 0,
+            uid: account::UID,
+            gid: account::GID,
             links: 1,
             accessed: 0,
             modified: 0,
         }
     }
 
-    // The single identity has uid=gid=0 and no permission bypass.
+    // Real and effective IDs coincide. There is no root permission bypass.
     pub(super) fn check(&self, requested: u32) -> Result<(), Errno> {
-        let shift = if self.uid == 0 {
+        let shift = if self.uid == account::UID {
             6
-        } else if self.gid == 0 {
+        } else if self.gid == account::GID {
             3
         } else {
             0

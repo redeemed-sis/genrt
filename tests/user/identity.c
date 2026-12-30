@@ -26,6 +26,8 @@ long genrt_syscall2(long nr, long name, long length) {
 }
 
 int main(void) {
+    CHECK(getuid() == 0 && geteuid() == 0);
+    CHECK(getgid() == 0 && getegid() == 0);
     memset(full, 'x', sizeof(full));
     char name[HOST_NAME_MAX + 1] = {0};
     CHECK(sethostname(full, sizeof(full)) == 0);

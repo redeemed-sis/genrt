@@ -297,8 +297,8 @@ fn write_archive(entries: &[SourceEntry], output: &Path) -> Result<()> {
         };
         let builder = cpio::NewcBuilder::new(&entry.manifest.path)
             .ino(u32::try_from(index).context("too many initramfs entries")?)
-            .uid(0)
-            .gid(0)
+            .uid(crate::account::UID)
+            .gid(crate::account::GID)
             .mode(entry.manifest.mode & !CPIO_TYPE_MASK)
             .set_mode_file_type(file_type)
             .mtime(0)

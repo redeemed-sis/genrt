@@ -195,6 +195,7 @@ int main(void) {
     init_affinity();
     run_case("support-library");
     run_case("system-identity");
+    run_case("accounts");
     run_case("configuration");
     run_case("file-io");
     run_case("descriptors");

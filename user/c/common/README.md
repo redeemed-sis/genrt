@@ -51,6 +51,27 @@ Genrt-specific mount, reboot, affinity and profiling APIs retain
 their direct negative error convention. Use `<genrt/errno.h>` only for
 these interfaces, the strict parsers and explicit raw calls.
 
+## Account identity
+
+`getuid()`, `geteuid()`, `getgid()` and `getegid()` in `<unistd.h>` return
+zero, including after fork and exec. These are local reads of the
+[fixed IDs](../../../kernel/src/config/account.rs) used by VFS, not
+system calls. The name `root` grants no permission override.
+
+Picolibc looks up users (`getpwuid`, `getpwnam` in `<pwd.h>`) and groups
+(`getgrgid`, `getgrnam` in `<grp.h>`) in the read-only initramfs files
+[`/etc/passwd`](../../initramfs/etc/passwd) and
+[`/etc/group`](../../initramfs/etc/group). Both have one entry, `root`.
+Clear `errno` before a lookup: NULL with zero means no match; NULL with
+nonzero `errno` means the database could not be opened or read.
+Copy any fields needed beyond the next lookup.
+
+`getlogin()` looks up the real UID, so it returns `root` in the stock
+image even if `LOGNAME` differs. It does not authenticate a user or
+identify a terminal session. A custom `--initramfs-root` must provide its
+own databases; missing files do not change process IDs or trigger a
+fallback record.
+
 ## Configuration queries
 
 Include `<unistd.h>` for [the four functions](config.c) and `<limits.h>`
@@ -64,7 +85,7 @@ for target constants. The following selectors are supported:
 | sysconf | `_SC_NPROCESSORS_CONF` | CPUs in the boot topology |
 | sysconf | `_SC_NPROCESSORS_ONLN` | CPUs running a scheduler context, not this process's affinity |
 | sysconf | `_SC_HOST_NAME_MAX` | 64 bytes excluding NUL |
-| sysconf | `_SC_LOGIN_NAME_MAX` | Indeterminate until a login name policy exists; a defined limit would include NUL |
+| sysconf | `_SC_LOGIN_NAME_MAX` | Indeterminate: the stock name is not an enforced login-name limit |
 | pathconf, fpathconf | `_PC_NAME_MAX` | Component bytes excluding NUL, at most 255 |
 | pathconf, fpathconf | `_PC_PATH_MAX` | Relative pathname buffer bytes including NUL, at most 4097 |
 | confstr | `_CS_PATH` | `/bin`, the default executable search path, independent of the environment |

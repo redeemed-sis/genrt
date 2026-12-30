@@ -1,3 +1,5 @@
+#[path = "../../../kernel/src/config/account.rs"]
+mod account;
 mod artifacts;
 mod cli;
 mod disk;

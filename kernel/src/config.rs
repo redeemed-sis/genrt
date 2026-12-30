@@ -1,5 +1,6 @@
 //! Architecture-neutral kernel runtime configuration.
 
+pub(crate) mod account;
 mod limits;
 pub use limits::*;
 

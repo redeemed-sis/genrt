@@ -416,6 +416,12 @@ fn prepare_test_initramfs(
             // This diskless contract must still reach the production shell
             // after both explicit mount requests fail.
             fs::create_dir_all(root.join("etc"))?;
+            for path in ["etc/passwd", "etc/group"] {
+                fs::copy(
+                    PathBuf::from(workflow::DEFAULT_INITRAMFS_ROOT).join(path),
+                    root.join(path),
+                )?;
+            }
             fs::write(
                 root.join("etc/fstab"),
                 b"/dev/disk0p1 /mnt/disk vfat defaults 0 0\n\

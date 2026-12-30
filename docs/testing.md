@@ -110,6 +110,13 @@ parsing. Run `userspace-contract` for the raw and public interfaces,
 `smp-userspace-contract` for concurrent hostname updates, and
 `storage-contract` for production init and captured `uname` output.
 
+For [account identity](../user/c/common/README.md#account-identity), host
+checks compare the stock records with the kernel IDs and exercise the
+four libc getters. The `accounts` case in `userspace-contract` reads both
+records through Picolibc, checks read-only access and verifies identity
+across fork and exec. It distinguishes missing names and IDs from a
+database open failure with a full descriptor table.
+
 For [configuration queries](../user/c/common/README.md#configuration-queries),
 the native adapter test uses target Picolibc headers and the generated limits
 with mock syscall transport. `userspace-contract` checks a one-CPU boot,

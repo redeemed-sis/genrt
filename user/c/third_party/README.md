@@ -15,8 +15,16 @@ finalizers, preserves the registry on repeated flushes, propagates I/O
 errors, updates getline ownership after realloc, handles exclusive creation,
 validates fdopen, honors inherited positions and append, and distinguishes
 genrt's terminal fault status from a stopped child. It also declares
-renameat in stdio.h for the genrt port. Re-evaluate these changes
-against upstream before updating the archive, digest and notice together.
+renameat in stdio.h for the genrt port.
+
+The four reentrant passwd/group lookups clear the output pointer on
+failure, report database errors and treat clean EOF as a missing record
+without changing errno. This fixes the upstream ambiguity between a
+missing name and a missing file. The record readers reject short buffers
+before accepting a truncated shell path or aligning the group member array
+past the buffer. File paths and getlogin are unchanged. Re-evaluate these
+changes against upstream before updating the archive, digest and notice
+together.
 
 [Build recipe](../../../tools/xtask/src/picolibc.rs) and
 [runtime contract](../common/README.md).

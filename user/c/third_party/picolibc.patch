@@ -211,3 +211,111 @@
 -int   rename(const char *oldpath, const char *newpath) __picolibc_export;
 +int   rename(const char *oldpath, const char *newpath) __picolibc_export;
 +int   renameat(int, const char *, int, const char *) __picolibc_export;
+--- a/libc/posix/getpwuid_r.c
++++ b/libc/posix/getpwuid_r.c
+@@ -50,1 +50,3 @@
++    int saved = errno;
++    *pwbufp = NULL;
+     file = fopen(_PATH_PASSWD, "r");
+@@ -56,4 +58,8 @@
+-    fclose(file);
++    if (ret == ENOENT && feof(file) && !ferror(file))
++        ret = 0;
++    if (fclose(file) != 0 && ret == 0)
++        ret = errno ? errno : EIO;
+     if (ret == 0)
+         *pwbufp = pwd;
+-    return 0;
++    errno = ret ? ret : saved;
++    return ret;
+--- a/libc/posix/getpwnam_r.c
++++ b/libc/posix/getpwnam_r.c
+@@ -50,1 +50,3 @@
++    int saved = errno;
++    *pwbufp = NULL;
+     file = fopen(_PATH_PASSWD, "r");
+@@ -56,4 +58,8 @@
+-    fclose(file);
++    if (ret == ENOENT && feof(file) && !ferror(file))
++        ret = 0;
++    if (fclose(file) != 0 && ret == 0)
++        ret = errno ? errno : EIO;
+     if (ret == 0)
+         *pwbufp = pwd;
+-    return 0;
++    errno = ret ? ret : saved;
++    return ret;
+--- a/libc/posix/getgrgid_r.c
++++ b/libc/posix/getgrgid_r.c
+@@ -50,1 +50,3 @@
++    int saved = errno;
++    *grbufp = NULL;
+     file = fopen(_PATH_GROUP, "r");
+@@ -56,4 +58,8 @@
+-    fclose(file);
++    if (ret == ENOENT && feof(file) && !ferror(file))
++        ret = 0;
++    if (fclose(file) != 0 && ret == 0)
++        ret = errno ? errno : EIO;
+     if (ret == 0)
+         *grbufp = grp;
+-    return 0;
++    errno = ret ? ret : saved;
++    return ret;
+--- a/libc/posix/getgrnam_r.c
++++ b/libc/posix/getgrnam_r.c
+@@ -50,1 +50,3 @@
++    int saved = errno;
++    *grbufp = NULL;
+     file = fopen(_PATH_GROUP, "r");
+@@ -56,4 +58,8 @@
+-    fclose(file);
++    if (ret == ENOENT && feof(file) && !ferror(file))
++        ret = 0;
++    if (fclose(file) != 0 && ret == 0)
++        ret = errno ? errno : EIO;
+     if (ret == 0)
+         *grbufp = grp;
+-    return 0;
++    errno = ret ? ret : saved;
++    return ret;
+--- a/libc/posix/fgetpwent_r.c
++++ b/libc/posix/fgetpwent_r.c
+@@ -83,11 +83,17 @@
++    *pwbufp = NULL;
++    if (size < 2)
++        return (errno = ERANGE);
+     errno = 0;
+     line = fgets(buf, size, stream);
++    if (ferror(stream))
++        return (errno = errno ? errno : EIO);
+     if (!line) {
+-        *pwbufp = NULL;
+         if (errno == 0)
+             errno = ENOENT;
+         return errno;
+     }
+     if ((nl = strchr(line, '\n')) != NULL)
+         *nl = '\0';
++    else if (!feof(stream))
++        return (errno = ERANGE);
+     id = pw_name;
+--- a/libc/posix/fgetgrent_r.c
++++ b/libc/posix/fgetgrent_r.c
+@@ -65,5 +65,9 @@
++    *grbufp = NULL;
++    if (size < 2)
++        return (errno = ERANGE);
+     errno = 0;
+     line = fgets(buf, size, stream);
++    if (ferror(stream))
++        return (errno = errno ? errno : EIO);
+     if (!line) {
+-        *grbufp = NULL;
+         if (errno == 0)
+@@ -76,3 +80,5 @@
+     /* Use the rest of the buffer for pointers to group members */
++    if ((size_t)(buf + size - (nl + 1)) < sizeof(*gr_memp))
++        return (errno = ERANGE);
+     gr_memp = (char **)__align_up(nl + 1, sizeof(*gr_memp));
+     n_gr_mem = ((buf + size) - (char *)gr_memp) / sizeof(*gr_memp);

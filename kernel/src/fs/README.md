@@ -272,7 +272,9 @@ it neither opens the object nor touches a shared offset or directory cursor.
 The namespace supplies the stable device number, the backend the node ID.
 FSTAT inspects the actual descriptor, including after redirection.
 
-Only the single real/effective identity (uid and gid zero) exists. Select
+VFS and libc share [one real and effective identity](../config/account.rs)
+(uid and gid zero). It supplies synthetic ownership, not a replacement
+for an inode's recorded owner. Select
 owner, group or other bits in that order; no privilege bypass. Requesting
 write on a read-only filesystem returns EROFS, otherwise missing bits give
 EACCES. These are advisory checks, not authorization for later I/O or exec.

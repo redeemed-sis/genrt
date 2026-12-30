@@ -131,5 +131,6 @@ growth.
 | [0110](ADR-0110-file-creation-mask.md) | Per-process file creation mask | Accepted | Process file state, VFS, syscall ABI and libc | [0100](ADR-0100-directory-streams.md) (creation mode handling) | - |
 | [0111](ADR-0111-system-identity.md) | System identity and runtime hostname | Accepted | Kernel, syscall ABI, libc, init and xtask | - | - |
 | [0112](ADR-0112-configuration-queries.md) | Shared limits and runtime configuration queries | Accepted | Kernel, scheduler, VFS, syscall ABI, libc and xtask | - | - |
+| [0113](ADR-0113-single-user-identity.md) | Single-user identity and account records | Accepted | VFS, libc, initramfs and xtask | - | - |
 
 Use [`TEMPLATE.md`](TEMPLATE.md) for new decisions.

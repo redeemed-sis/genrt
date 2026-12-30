@@ -96,9 +96,11 @@ retrying. Both profiles use this MinSizeRel sysroot and AArch64 libgcc
 builtins, not a Linux libc. Only linked sections reach the static ELF.
 
 xtask compiles the kernel's [fixed limits](../../kernel/src/config/limits.rs)
-and generates `genrt/limits.h` under each ELF output's `support/include/`
-and in `target/user-support-host/include/` for native checks. Rebuild the
-matching kernel and userspace together after changing a limit. The target
+and [account IDs](../../kernel/src/config/account.rs). It generates
+`genrt/limits.h` and `genrt/account.h` under each ELF output's `support/include/`
+and in `target/user-support-host/include/` for native checks. The account
+IDs also supply newc ownership. Rebuild the matching kernel and userspace
+together after changing these constants. The target
 `sys/syslimits.h` overlay replaces generic Picolibc defaults; the cached
 upstream sysroot is not modified.
 

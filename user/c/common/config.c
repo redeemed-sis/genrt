@@ -21,7 +21,7 @@ long sysconf(int name) {
         case _SC_NPROCESSORS_ONLN:
             return genrt_result(genrt_syscall1(SYS_SYSCONF, CPUS_ONLINE));
         case _SC_LOGIN_NAME_MAX:
-            /* No login database yet: indeterminate, not an errno failure. */
+            /* The stock account name is not a limit on database entries. */
             return -1;
         default:
             errno = EINVAL;

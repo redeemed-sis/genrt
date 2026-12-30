@@ -33,7 +33,8 @@ const USER_SUPPORT_SOURCES: [&str; 11] = [
     TLSF_SOURCE,
 ];
 const USER_SUPPORT_HOST_TEST_SOURCES: [&str; 1] = ["parse"];
-const DEFAULT_INITRAMFS_ROOT: &str = "user/initramfs";
+/// Source of the stock image and its account records for the userspace contract.
+pub(crate) const DEFAULT_INITRAMFS_ROOT: &str = "user/initramfs";
 
 /// Dispatch one parsed xtask command.
 ///
@@ -295,10 +296,15 @@ fn ci() -> Result<()> {
 }
 
 // Keep generated headers with their consumers, never in the source tree.
-fn write_limits_header(directory: &Path) -> Result<()> {
+fn write_support_headers(directory: &Path) -> Result<()> {
+    use crate::account::{GID, UID};
     use crate::limits::*;
     let dest = directory.join("include/genrt");
     fs::create_dir_all(&dest)?;
+    fs::write(
+        dest.join("account.h"),
+        format!("#pragma once\n#define GENRT_UID {UID}u\n#define GENRT_GID {GID}u\n"),
+    )?;
     fs::write(
         dest.join("limits.h"),
         format!(
@@ -320,7 +326,7 @@ fn write_limits_header(directory: &Path) -> Result<()> {
 
 fn check_user_support() -> Result<()> {
     let directory = Path::new("target/user-support-host");
-    write_limits_header(directory)?;
+    write_support_headers(directory)?;
     for (name, wrap_write) in [
         ("support", false),
         ("shell_input", false),
@@ -1467,7 +1473,7 @@ fn build_user_support(parent: &Path, profile: Profile) -> Result<PathBuf> {
     if built.contains(parent) {
         return Ok(archive);
     }
-    write_limits_header(&directory)?;
+    write_support_headers(&directory)?;
     let mut objects = Vec::new();
     let sysroot = crate::picolibc::prepare()?;
     for source in USER_SUPPORT_SOURCES {
@@ -2054,6 +2060,23 @@ fn which(tool: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stock_accounts_match_the_process_identity() {
+        use crate::account::{GID, UID};
+        let etc = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(DEFAULT_INITRAMFS_ROOT)
+            .join("etc");
+        assert_eq!(
+            fs::read_to_string(etc.join("passwd")).unwrap(),
+            format!("root:x:{UID}:{GID}:root:/:/bin/shell\n")
+        );
+        assert_eq!(
+            fs::read_to_string(etc.join("group")).unwrap(),
+            format!("root:x:{GID}:\n")
+        );
+    }
 
     #[test]
     fn kernel_fp_registers_are_confined_to_transfers() {

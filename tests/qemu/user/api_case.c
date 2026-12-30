@@ -12,6 +12,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "support_case.h"
+#include "account_case.h"
 #include "directory_case.h"
 
 #define DIRENT64_HEADER_SIZE 19
@@ -823,6 +824,12 @@ int main(int argc, char **argv) {
         return 64;
     }
     if (strcmp(argv[1], "system-identity") == 0) return system_identity();
+    if (strcmp(argv[1], "accounts") == 0) {
+        int line = accounts();
+        if (line) dprintf(2, "accounts failed at line %d\n", line);
+        return line != 0;
+    }
+    if (strcmp(argv[1], "accounts-after-exec") == 0) return !root_identity();
     if (strcmp(argv[1], "configuration") == 0) return configuration();
     if (strcmp(argv[1], "support-library") == 0) {
         int line = support_library();

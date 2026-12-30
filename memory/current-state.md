@@ -431,6 +431,11 @@ accepted ADRs remain authoritative when details differ.
   use kernel-derived limits for fixed properties, scheduler and boot
   state for processor counts, and pinned mounts for filesystem limits.
   Picolibc supplies `confstr(_CS_PATH)` locally.
+- [Single-user identity](decisions/ADR-0113-single-user-identity.md)
+  supplies real and effective UID/GID zero to libc and VFS without
+  per-process credentials. Picolibc resolves `root` through the stock
+  initramfs account files. There is no authenticated login or privilege
+  bypass.
 
 ## Filesystem and console
 
