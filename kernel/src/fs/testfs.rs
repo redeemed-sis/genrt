@@ -487,6 +487,18 @@ impl FileOps for TestFile {
             return fs.stream.control(bytes);
         }
         if id == 8 {
+            #[cfg(feature = "qemu-test-vfs")]
+            if bytes == b"tty" {
+                if !crate::console::reader_blocked_for_test() {
+                    return Err(errno::EAGAIN);
+                }
+                return Ok(Progress {
+                    count: bytes.len(),
+                    next: offset
+                        .checked_add(bytes.len() as u64)
+                        .ok_or(errno::EOVERFLOW)?,
+                });
+            }
             // The supervisor's final case has joined its workers at this point.
             #[cfg(all(feature = "qemu-test-vfs", not(test)))]
             if bytes == b"stack" {

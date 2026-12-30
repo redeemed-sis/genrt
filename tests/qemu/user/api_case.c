@@ -197,11 +197,25 @@ static int file_io(void) {
     return open("/.__genrt_test__/fixtures/missing", O_RDONLY) < 0 ? 0 : 4;
 }
 
+static int is_console(int fd) {
+    char name[sizeof("/dev/console")];
+    char *result = ttyname(fd);
+    return result && !strcmp(result, "/dev/console") && isatty(fd) == 1
+        && !ttyname_r(fd, name, sizeof(name)) && !memcmp(name, "/dev/console", sizeof(name));
+}
+
+static int not_terminal(int fd, int error) {
+    char name[sizeof("/dev/console")];
+    return !isatty(fd) && errno == error && !ttyname(fd) && errno == error
+        && ttyname_r(fd, name, sizeof(name)) == error;
+}
+
 static int fd_exec_probe(void) {
     char bytes[5];
     /* FD 1 is deliberately a readonly VFS description, inherited through exec.
      * Its offset is shared with the waiting parent, not copied at fork. */
-    if (fcntl(3, F_GETFD) != -1 || errno != EBADF || fcntl(4, F_GETFD)
+    if (!is_console(0) || !not_terminal(1, ENOTTY) || !is_console(2)
+        || fcntl(3, F_GETFD) != -1 || errno != EBADF || fcntl(4, F_GETFD)
         || fcntl(5, F_GETFD) != -1 || errno != EBADF) return 2;
     return read(1, bytes, sizeof(bytes)) == sizeof(bytes)
            && memcmp(bytes, "content", sizeof(bytes)) == 0
@@ -222,13 +236,19 @@ static int raw_descriptors(void) {
     if (stat("/dev/console", &console) || !S_ISCHR(console.st_mode)
         || console.st_rdev != makedev(5, 1)) return 8;
     for (int i = 0; i < 3; ++i) {
-        if (fstat(i, &stdio) || stdio.st_dev != console.st_dev || stdio.st_ino != console.st_ino
+        if (!is_console(i) || fstat(i, &stdio) || stdio.st_dev != console.st_dev || stdio.st_ino != console.st_ino
             || fcntl(i, F_GETFL) != (i ? O_WRONLY : O_RDONLY)) return 8;
     }
-    int terminal = open("/dev/console", O_RDWR | O_NONBLOCK);
+    int terminal = open("/dev/./console", O_RDWR | O_NONBLOCK);
     int input = open("/dev/console", O_RDONLY);
     int output = open("/dev/console", O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    if (terminal < 0 || input < 0 || output < 0 || read(terminal, &byte, 1) != -1
+    char short_name[sizeof("/dev/console") - 1] = "untouched";
+    if (!is_console(terminal) || !is_console(input) || !is_console(output)
+        || ttyname_r(terminal, short_name, sizeof(short_name)) != ERANGE
+        || memcmp(short_name, "untouched", sizeof("untouched"))
+        || ttyname_r(terminal, short_name, 0) != ERANGE
+        || genrt_syscall3(SYS_TTYNAME, terminal, 0, 64) != -GENRT_EFAULT
+        || read(terminal, &byte, 1) != -1
         || errno != EAGAIN || close(input) || close(output)) return 8;
     struct pollfd text = {terminal, POLLIN | POLLOUT, 0};
     if (poll(&text, 1, 1000) != 1 || text.revents != POLLOUT) return 8;
@@ -243,17 +263,22 @@ static int raw_descriptors(void) {
         return 10;
     struct pollfd p = {alias, POLLOUT, 0};
     if (poll(&p, 1, 1000) != 1 || p.revents != POLLOUT) return 9;
+    if (!is_console(terminal) || !is_console(1) || !not_terminal(fd, ENOTTY)
+        || !not_terminal(alias, ENOTTY) || !not_terminal(12, ENOTTY)
+        || !busy_uart() || poll(&text, 1, 0)
+        || poll(&p, 1, 0) != 1 || p.revents != POLLOUT) return 11;
     p.events = POLLIN;
     if (poll(&p, 1, 10) || read(fd, &byte, 1) != -1 || errno != EAGAIN
         || read(alias, &byte, 1) != -1 || errno != EAGAIN) return 9;
     pid_t pid = fork();
     if (pid < 0) return 2;
-    if (pid == 0) _exit((close(alias) == -1 && errno == EBADF) && (close(fd) == -1 && errno == EBADF)
+    if (pid == 0) _exit(is_console(terminal) && not_terminal(alias, EBADF)
+                        && (close(alias) == -1 && errno == EBADF) && (close(fd) == -1 && errno == EBADF)
                         && busy_uart() ? 0 : 1);
     int status;
     if (waitpid(pid, &status, 0) != pid || status || close(fd)
         || close(alias) || !busy_uart() || close(12)
-        || poll(&text, 1, 0) != 1 || text.revents != POLLOUT || close(terminal)) return 3;
+        || !is_console(terminal) || poll(&text, 1, 0) != 1 || text.revents != POLLOUT || close(terminal)) return 3;
     fd = open("/dev/uart0", O_RDWR);
     if (fd < 0 || close(fd)) return 3;
     for (int fault = 0; fault <= 1; ++fault) {
@@ -288,7 +313,7 @@ static int descriptors(void) {
         || !(dup2(999, alias) == -1 && errno == EBADF) || !(dup2(fd, 32) == -1 && errno == EBADF)
         || read(fd, bytes, 4) != 4 || memcmp(bytes, "fixt", 4) != 0
         || read(alias, bytes, 4) != 4 || memcmp(bytes, "ure-", 4) != 0
-        || dup2(alias, 1) != 1) return 1;
+        || dup2(alias, 1) != 1 || !not_terminal(1, ENOTTY) || !is_console(console)) return 1;
     if (fcntl(fd, F_GETFD) != FD_CLOEXEC || fcntl(alias, F_GETFD)
         || fcntl(fd, F_SETFD, 2) != -1 || errno != EINVAL
         || fcntl(fd, F_GETFL) != O_RDONLY
@@ -319,13 +344,14 @@ static int descriptors(void) {
         || WEXITSTATUS(status) != 0 || read(fd, bytes, 3) != 3
         || memcmp(bytes, "nt-", 3) != 0
         || fcntl(1, F_GETFD) || fcntl(console, F_GETFD)
-        || dup2(console, 1) != 1 || close(console) != 0
+        || dup2(console, 1) != 1 || !is_console(1) || close(console) != 0
         || close(alias) != 0 || close(fd) != 0) return 3;
     /* Closing/reusing stdio is table-driven, including zero-length calls. */
     if (fcntl(0, F_SETFD, FD_CLOEXEC) || close(0) != 0 || !(read(0, bytes, 0) == -1 && errno == EBADF)
-        || open(path, O_RDONLY) != 0 || fcntl(0, F_GETFD) || read(0, bytes, 4) != 4
+        || !not_terminal(0, EBADF) || open("/", O_DIRECTORY) != 0 || !not_terminal(0, ENOTTY) || close(0)
+        || open(path, O_RDONLY) != 0 || !not_terminal(0, ENOTTY) || fcntl(0, F_GETFD) || read(0, bytes, 4) != 4
         || memcmp(bytes, "fixt", 4) != 0 || fsync(0) != 0 || close(0) != 0
-        || dup(1) != 0 || write(0, bytes, 0) != 0
+        || dup(1) != 0 || !is_console(0) || write(0, bytes, 0) != 0
         || !(read(0, bytes, 0) == -1 && errno == EBADF) || close(0) != 0) return 4;
     if (close(1) != 0 || dup(2) != 0 || dup(2) != 1
         || write(1, "", 0) != 0) return 5;
@@ -333,7 +359,7 @@ static int descriptors(void) {
     long limit = sysconf(_SC_OPEN_MAX);
     if (limit != OPEN_MAX) return 6;
     for (int i = 3; i < limit; i++) if (dup(0) != i) return 6;
-    if (!(dup(0) == -1 && errno == EMFILE) || !(dup(-1) == -1 && errno == EBADF)
+    if (!(dup(0) == -1 && errno == EMFILE) || !is_console(0) || !(dup(-1) == -1 && errno == EBADF)
         || sysconf(_SC_OPEN_MAX) != limit || pathconf("/", _PC_NAME_MAX) != NAME_MAX
         || dup2(0, 1) != 1 || dup2(1, 1) != 1) return 7;
     for (int i = 3; i < limit; i++) if (close(i) != 0) return 8;

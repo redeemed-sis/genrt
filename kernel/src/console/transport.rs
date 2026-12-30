@@ -95,7 +95,7 @@ pub(super) enum Phase {
     Active { id: u64, emergency: usize },
 }
 
-pub(super) struct Transport {
+pub(super) struct LineState {
     pub hardware: &'static Hardware,
     pub phase: Phase,
     pub epoch: u64,
@@ -106,13 +106,13 @@ pub(super) struct Transport {
     pub raw_activity: bool,
 }
 
-impl Transport {
-    pub(super) const fn new(hardware: &'static Hardware) -> Self {
+impl LineState {
+    pub(super) const fn new(hardware: &'static Hardware, input_limit: usize) -> Self {
         Self {
             hardware,
             phase: Phase::Text,
             epoch: 0,
-            rx: Rx::new(),
+            rx: Rx::new(input_limit),
             tx: Tx::new(hardware.interrupt),
             runtime: false,
             recover_until: 0,
@@ -210,14 +210,17 @@ enum Health {
 
 pub(super) struct Rx {
     ring: Ring<RX_CAPACITY>,
+    input_limit: usize,
     health: Health,
     pub overflow_count: usize,
 }
 
 impl Rx {
-    pub(super) const fn new() -> Self {
+    pub(super) const fn new(input_limit: usize) -> Self {
+        assert!(input_limit <= RX_CAPACITY);
         Self {
             ring: Ring::new(),
+            input_limit,
             health: Health::Clean,
             overflow_count: 0,
         }
@@ -249,13 +252,14 @@ impl Rx {
     }
 
     pub(super) fn text(&mut self, bytes: &[u8]) -> bool {
-        let count = bytes.len().min(super::STDIN_RX_CAPACITY - self.ring.len);
-        self.overflow_count = self.overflow_count.saturating_add(bytes.len() - count);
-        if count == 0 {
-            return false;
-        }
-        self.ring.push(&bytes[..count]);
-        true
+        let count = bytes
+            .len()
+            .min(self.input_limit.saturating_sub(self.ring.len));
+        let prefix = &bytes[..count];
+        self.overflow_count = self
+            .overflow_count
+            .saturating_add(bytes.len() - prefix.len());
+        !prefix.is_empty() && self.ring.push(prefix)
     }
 
     pub(super) fn binary(&mut self, bytes: &[u8], error: bool) -> bool {
@@ -285,8 +289,6 @@ pub(super) struct Tx {
     // Raw open drains all previous output. After close, pending raw bytes
     // therefore form a single prefix, even if the shell has already written.
     raw_prefix: usize,
-    // The head LF remains queued until both bytes of CRLF have been accepted.
-    cr_sent: bool,
     pub(super) failed: bool,
     pumping: bool,
     armed: bool,
@@ -299,7 +301,6 @@ impl Tx {
             ring: Ring::new(),
             space_needed: usize::MAX,
             raw_prefix: 0,
-            cr_sent: false,
             failed: false,
             pumping: false,
             armed: false,
@@ -338,17 +339,33 @@ impl Tx {
         self.ring.len = 0;
         self.raw_prefix = 0;
         self.space_needed = usize::MAX;
-        self.cr_sent = false;
         self.failed = false;
     }
 }
 
-// Ownership was checked under this guard. EAGAIN admits no prefix.
+// Borrow a producer for one pump only. No driver stores a reference to
+// the producer. A raw-only prime leaves any subsequent text to the IRQ.
+pub(super) trait Encoder {
+    fn transmit(&self, bytes: &[u8], emit: impl FnMut(u8) -> bool) -> usize;
+    fn discard(&self);
+}
 
+pub(super) struct RawOnly;
+
+impl Encoder for RawOnly {
+    fn transmit(&self, _: &[u8], _: impl FnMut(u8) -> bool) -> usize {
+        0
+    }
+
+    fn discard(&self) {}
+}
+
+// Ownership was checked under this guard. EAGAIN admits no prefix.
 pub(super) fn enqueue(
     port: &'static Port,
-    mut line: IrqSpinLockGuard<'static, Transport>,
+    mut line: IrqSpinLockGuard<'static, LineState>,
     bytes: &[u8],
+    output: &impl Encoder,
 ) -> Result<usize, Errno> {
     if !line.tx.ring.push(bytes) {
         return Err(errno::EAGAIN);
@@ -357,25 +374,29 @@ pub(super) fn enqueue(
         line.tx.raw_prefix = line.tx.ring.len;
         line.raw_activity = true;
     }
-    prime(port, line);
+    prime(port, line, output);
     Ok(bytes.len())
 }
 
 // Claim the pump in the same critical section as enqueue. A delayed producer
 // must never take responsibility for another session's first FIFO fill.
-pub(super) fn prime(port: &'static Port, line: IrqSpinLockGuard<'static, Transport>) {
+pub(super) fn prime(
+    port: &'static Port,
+    line: IrqSpinLockGuard<'static, LineState>,
+    output: &impl Encoder,
+) {
     if !line.tx.armed && !line.tx.pumping && line.tx.ring.len != 0 {
-        drop(pump(port, line));
+        drop(pump(port, line, output));
     }
 }
 
 // Signal only after pump returns the line lock and the caller drops it.
-pub(super) fn refill(port: &'static Port) -> bool {
+pub(super) fn refill(port: &'static Port, output: &impl Encoder) -> bool {
     let line = port.line.lock();
     if !line.tx.armed || line.tx.pumping {
         return false;
     }
-    let mut line = pump(port, line);
+    let mut line = pump(port, line, output);
     if !line.tx.armed || line.tx.available() >= line.tx.space_needed {
         line.tx.space_needed = usize::MAX;
         return true;
@@ -385,8 +406,9 @@ pub(super) fn refill(port: &'static Port) -> bool {
 
 fn pump(
     port: &'static Port,
-    mut line: IrqSpinLockGuard<'static, Transport>,
-) -> IrqSpinLockGuard<'static, Transport> {
+    mut line: IrqSpinLockGuard<'static, LineState>,
+    output: &impl Encoder,
+) -> IrqSpinLockGuard<'static, LineState> {
     line.tx.pumping = true;
     let runtime = line.runtime;
     let mut budget = BATCH;
@@ -404,32 +426,33 @@ fn pump(
         let mut bytes = [0; BATCH];
         let count = line.tx.ring.peek(&mut bytes[..budget]);
         let raw = line.tx.raw_prefix.min(count);
-        let mut cr_sent = line.tx.cr_sent;
         drop(line);
-        let mut sent = 0;
         let mut failed = false;
-        while sent < count && budget != 0 {
-            let byte = bytes[sent];
-            let insert_cr = sent >= raw && byte == b'\n' && !cr_sent;
-            let wire = if insert_cr { b'\r' } else { byte };
+        let mut emit = |wire| {
             if runtime {
+                if budget == 0 {
+                    return false;
+                }
                 match (hardware.try_tx)(wire) {
-                    1 => {}
-                    0 => break,
+                    1 => budget -= 1,
+                    0 => return false,
                     _ => {
                         failed = true;
-                        break;
+                        return false;
                     }
                 }
-                budget -= 1;
             } else {
                 // Boot precedes IRQ delivery; use the bounded polled backend.
                 console_putc_polled(wire);
             }
-            cr_sent = insert_cr;
-            if !insert_cr {
-                sent += 1;
-            }
+            true
+        };
+        let mut sent = 0;
+        while sent < raw && emit(bytes[sent]) {
+            sent += 1;
+        }
+        if sent == raw && raw < count {
+            sent += output.transmit(&bytes[raw..count], emit);
         }
         console_tx_barrier();
         line = port.line.lock();
@@ -445,11 +468,10 @@ fn pump(
             }
             line.tx.ring.consume(sent);
             line.tx.raw_prefix -= sent.min(raw);
-            line.tx.cr_sent = cr_sent;
             if failed {
                 line.tx.ring.len = 0;
                 line.tx.raw_prefix = 0;
-                line.tx.cr_sent = false;
+                output.discard();
                 line.tx.failed = line.phase != Phase::Text;
             }
         }

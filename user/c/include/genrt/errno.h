@@ -16,6 +16,7 @@
 #define GENRT_EISDIR 21
 #define GENRT_EINVAL 22
 #define GENRT_EMFILE 24
+#define GENRT_ENOTTY 25
 #define GENRT_ENOSPC 28
 #define GENRT_ESPIPE 29
 #define GENRT_EROFS 30

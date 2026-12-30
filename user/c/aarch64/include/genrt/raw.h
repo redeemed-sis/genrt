@@ -48,6 +48,8 @@
 #define SYS_SETHOSTNAME 45 /* x0: bytes, x1: length excluding NUL */
 #define SYS_SYSCONF 46 /* x0: runtime system selector */
 #define SYS_PATHCONF 47 /* x0: source kind, x1: path pointer or fd, x2: selector */
+/* fd, buffer, capacity (zero probes only); returns bytes including NUL. */
+#define SYS_TTYNAME 48
 
 #define GENRT_F_GETFD 1
 #define GENRT_F_SETFD 2

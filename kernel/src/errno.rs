@@ -23,6 +23,8 @@ pub const ENOTDIR: Errno = 20;
 pub const EISDIR: Errno = 21;
 pub const EINVAL: Errno = 22;
 pub const EMFILE: Errno = 24;
+/// A valid descriptor does not refer to a terminal.
+pub const ENOTTY: Errno = 25;
 /// The filesystem has no free data or directory space.
 pub const ENOSPC: Errno = 28;
 /// A descriptor does not support seeking.

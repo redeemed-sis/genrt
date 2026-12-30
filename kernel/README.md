@@ -24,7 +24,8 @@ hooks.
 | `syscall` | Architecture-neutral syscall behavior and errno mapping |
 | `power` | Linux reboot validation and architecture-neutral terminal power policy |
 | [`irq`](src/irq/README.md) | Exclusive and shared IRQ registration, bounded dispatch and synchronized removal |
-| `console`, `log` | Shared IRQ-driven byte queues, text diagnostics and [exclusive raw UART](../docs/uart-transfer.md#what-switches-on-the-board) |
+| [`tty`](src/tty.rs) | `/dev/console` opens, terminal identity, read/write and poll over a byte transport, resumable LF-to-CRLF conversion |
+| [`console`](src/console.rs), `log` | Connect the TTY and [exclusive raw UART](../docs/uart-transfer.md#what-switches-on-the-board) to shared IRQ-driven queues; provide kernel diagnostics |
 | `arch` | Opaque live/saved context ownership and decoded syscall request facade |
 
 Detailed ownership lives in the [memory](src/memory/README.md),

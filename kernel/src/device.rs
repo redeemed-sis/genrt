@@ -42,11 +42,12 @@ pub enum Access {
 
 /// Driver factory. Called once per independent open, never for descriptor aliases.
 pub trait Device: Send + Sync + 'static {
-    /// Identify terminals for which shell O_TRUNC redirection is harmless.
+    /// Identify the terminal independently of any mutable I/O session.
     /// # Returns
-    /// True for a text terminal. Constant, allocation-free and nonblocking.
-    fn is_terminal(&self) -> bool {
-        false
+    /// The same logical terminal for every open, or none for other devices.
+    /// Constant, allocation-free and nonblocking.
+    fn terminal(&self) -> Option<&crate::tty::Terminal> {
+        None
     }
 
     /// Establish private state outside registry and VFS locks. May allocate

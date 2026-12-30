@@ -75,6 +75,13 @@ impl Backend for DevFs {
         }
     }
 
+    fn terminal<'a>(&self, inode: &'a Inode<Self>) -> Option<&'a crate::tty::Terminal> {
+        match &inode.data.as_ref()?.driver {
+            Driver::Device(driver) => driver.terminal(),
+            Driver::Storage(_) => None,
+        }
+    }
+
     fn stat(&self, inode: &Inode<Self>) -> Result<Stat, Errno> {
         let entry = inode.data.as_deref();
         let storage = self.block_view(inode);
@@ -100,7 +107,7 @@ impl Backend for DevFs {
         let Some(entry) = &inode.data else {
             return Ok(Open::Directory(self.0.clone()));
         };
-        if flags.truncate && !matches!(&entry.driver, Driver::Device(d) if d.is_terminal()) {
+        if flags.truncate && self.terminal(&inode).is_none() {
             return Err(errno::EINVAL);
         }
         let access = match (flags.read, flags.write) {

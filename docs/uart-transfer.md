@@ -73,6 +73,8 @@ who owns the byte stream:
 
 Both modes use the same queues and CPU0 UART interrupt. The first writer
 starts transmission; a TX interrupt refills the FIFO while bytes remain.
+Raw ownership suspends console I/O but [terminal queries](../user/c/common/README.md#terminal-identification)
+still identify the console, never the raw descriptor.
 An empty software queue does not mean the last stop bit has left the wire.
 Only raw open waits for hardware idle. Both text and raw writes return once
 queued. Normal last close leaves pending raw bytes ahead of the shell prompt,

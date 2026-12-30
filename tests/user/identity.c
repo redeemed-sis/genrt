@@ -25,6 +25,19 @@ long genrt_syscall2(long nr, long name, long length) {
     return name == (long)full && length == HOST_NAME_MAX ? 0 : -GENRT_EINVAL;
 }
 
+static const char console[] = "/dev/console";
+
+long genrt_syscall3(long nr, long fd, long buf, long len) {
+    if (nr != SYS_TTYNAME) return -GENRT_ENOSYS;
+    if (fd < 0) return -GENRT_EBADF;
+    if (fd != 7) return -GENRT_ENOTTY;
+    if (len) {
+        if ((size_t)len < sizeof(console)) return -GENRT_ERANGE;
+        memcpy((void *)buf, console, sizeof(console));
+    }
+    return sizeof(console);
+}
+
 int main(void) {
     CHECK(getuid() == 0 && geteuid() == 0);
     CHECK(getgid() == 0 && getegid() == 0);
@@ -39,5 +52,20 @@ int main(void) {
     struct utsname info;
     CHECK(uname(&info) == -1 && errno == EFAULT);
     CHECK(gethostname(name, sizeof(name)) == -1 && errno == EFAULT);
+    char buf[sizeof(console)];
+    memset(buf, 'x', sizeof(buf));
+    CHECK(isatty(7) == 1 && isatty(0) == 0 && errno == ENOTTY);
+    CHECK(isatty(-1) == 0 && errno == EBADF);
+    errno = EIO;
+    CHECK(ttyname_r(0, buf, sizeof(buf)) == ENOTTY);
+    CHECK(ttyname_r(-1, buf, sizeof(buf)) == EBADF);
+    CHECK(ttyname_r(7, buf, 0) == ERANGE);
+    CHECK(ttyname_r(7, buf, sizeof(buf) - 1) == ERANGE && buf[0] == 'x');
+    CHECK(ttyname_r(7, buf, sizeof(buf)) == 0 && !memcmp(buf, console, sizeof(buf)));
+    CHECK(errno == EIO);
+    char *result = ttyname(7);
+    CHECK(result && !strcmp(result, console));
+    CHECK(!ttyname(0) && errno == ENOTTY);
+    CHECK(!ttyname(-1) && errno == EBADF);
     return 0;
 }

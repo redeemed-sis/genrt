@@ -153,8 +153,9 @@ continue to borrow the original archive, without copying them into VFS storage.
 `xtask` creates the empty mountpoint in every archive. The first task initializes
 the registry and mounts [devfs](devfs.rs) without fstab. A missing mountpoint
 in a prebuilt archive is synthesized when indexing it. Even diskless boots
-register the [terminal and raw UART](../console/device.rs). They share the
-same port, not a pathname, session or inode.
+register the [terminal](../tty.rs) and [raw UART](../console/device.rs).
+[Console setup](../console.rs) supplies the terminal with a shared channel
+on the same port that the raw device can reserve exclusively.
 
 [Storage registration](../device/disk.rs) publishes read-only block nodes for
 disks and primary partitions. Each registration pins a canonical
@@ -314,6 +315,16 @@ access mode, backend state, staging and position. The initial process opens
 `/dev/console` once read-only and twice write-only for stdin, stdout and
 stderr. Open and dup choose the lowest free slot, including 0 after close.
 
+`SYS_TTYNAME` (48) pins one description and follows its location to the
+registered device. The [TTY](../tty.rs) itself implements `Device` for
+`/dev/console`. Each open delegates I/O and readiness to its transport.
+Only the TTY supplies a terminal identity.
+This borrows neither the mutable I/O state nor the port lock. A blocked
+read, descriptor replacement or raw reservation cannot change the result
+for that pinned object. Independent console opens share the same TTY but
+not file status flags. The same terminal identity allows `O_TRUNC` on
+console redirection. See [ADR-0114](../../../memory/decisions/ADR-0114-tty-core.md).
+
 `dup` shares the source reference. `dup2` validates both numbers and atomically
 replaces the destination, returning the displaced reference for unlocked
 destruction. Valid self-duplication succeeds without changing ownership;
@@ -411,7 +422,11 @@ as the ring accepts it.
 Larger writes return a short count; callers must retry the remainder. When
 space is insufficient, blocking writes wait for the full staged batch.
 Nonblocking writes accept an available prefix or return EAGAIN.
-The FIFO pump expands LF to CRLF outside the lock. See
+The port does not store a terminal. The caller lends the TTY output
+encoder to the FIFO pump for one drain. The pump sends the raw prefix
+unchanged and encodes the text suffix outside the lock. If the FIFO takes
+only CR, the shared TTY remembers that LF is still due; the pump leaves
+that source byte queued. See
 [ADR-0082](../../../memory/decisions/ADR-0082-text-uart-admission.md).
 
 Opening `/dev/uart0` reserves the transport. Blocking open waits for idle;

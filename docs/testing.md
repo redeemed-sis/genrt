@@ -758,6 +758,48 @@ C packet handlers with short-I/O adapters, pairs them with real lrzsz peers,
 and exercises corruption, retransmission, cancellation and storage errors.
 The userspace QEMU contract checks raw descriptor ownership and lifecycle.
 
+### Terminal identification
+
+For [#53](https://github.com/redeemed-sis/genrt/issues/53), run
+`cargo test -p kernel --lib --locked` and `cargo xtask ci`. Host tests pin
+the original description across slot replacement and check the boundary
+where raw bytes and the first CR of a text newline fill one IRQ batch.
+They also split a newline at the FIFO boundary and enqueue stderr output
+before stdout's LF drains, checking that both opens share one TTY cursor.
+The [QEMU contracts](../tests/qemu/README.md) check the three libc queries
+on inherited, redirected, closed and reused descriptors, including while
+a reader sleeps or the raw endpoint owns the line. The separate
+[wire harness](../tests/qemu/README.md#binary-uart-interoperability)
+checks one command echo and one redirected line, both with exactly one
+CRLF, then transfers binary files and checks recovery. The userspace and
+VFS cases passed in debug and release. The release wire run matched
+downloads and offline FAT contents through 262,161 bytes.
+
+### Terminal identification on Raspberry Pi 3B+
+
+On 2026-12-30 the physical board booted the production FIT from RAM via
+TFTP before and after the TTY became the transport client. The final FIT
+had SHA-256 `d784d6be918cf580f8701aaadba1b9bedd001fe0f440ec2c72ef55164419f642`.
+U-Boot verified all three components. UART capture at 115200 8N1 showed
+`echo TTY53 > /dev/console` once and `TTY53` once, each ending in CRLF.
+
+An external probe linked against the release userspace libraries made a
+[YMODEM round trip](uart-transfer.md) through writable DATA using `recv`
+and `send`. All 31,848 bytes matched (SHA-256
+`c54451fccba2d3820fc839f4efeebcdae650048d9bc95cf0b91e1403822cece1`).
+Running it with `taskset 3` verified:
+
+- All three queries identified stdio, an independent open and a duplicate.
+  Replacing stdout with `/etc/banner` via `dup2` gave `ENOTTY`; restoring
+  the duplicate restored the name. A closed FD gave `EBADF` and a short
+  name buffer gave `ERANGE`.
+- During exclusive raw ownership, the raw FD gave `ENOTTY` while the console
+  retained its name, lost write readiness and returned `EAGAIN` on a
+  nonblocking read. Raw output stayed ready. A second raw open gave `EBUSY`.
+- Last close restored console readiness. `echo after53 > /dev/console`
+  succeeded, the temporary ELF was removed and the shell remained usable.
+  The boot partition was not modified.
+
 ### Devfs UART verification
 
 - Host: both directions passed with real lrzsz peers from 0 to 262,145

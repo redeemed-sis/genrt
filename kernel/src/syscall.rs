@@ -83,6 +83,8 @@ pub const SYS_SETHOSTNAME: usize = 45;
 pub const SYS_SYSCONF: usize = 46;
 /// Query mount-specific limits by pathname or pinned descriptor.
 pub const SYS_PATHCONF: usize = 47;
+/// Query terminal identity, optionally copying its canonical name.
+pub const SYS_TTYNAME: usize = 48;
 
 const CLOCK_MONOTONIC: isize = 1;
 const TIMER_ABSTIME: usize = 1;
@@ -192,7 +194,8 @@ fn dispatch_other(
         }
         SYS_RENAMEAT | SYS_TRUNCATE | SYS_FTRUNCATE | SYS_SYNC | SYS_FSYNC | SYS_MOUNT
         | SYS_UMOUNT | SYS_OPENAT | SYS_MKDIRAT | SYS_UNLINKAT | SYS_FCNTL | SYS_LSEEK
-        | SYS_FSTAT | SYS_FSTATAT | SYS_FACCESSAT | SYS_POLL | SYS_UMASK | SYS_PATHCONF => {
+        | SYS_FSTAT | SYS_FSTATAT | SYS_FACCESSAT | SYS_POLL | SYS_UMASK | SYS_PATHCONF
+        | SYS_TTYNAME => {
             fs::call::dispatch(context, request);
             Ok(())
         }

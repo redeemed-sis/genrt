@@ -1,5 +1,6 @@
 use super::transport::{RX_CAPACITY, Rx};
 use super::*;
+use crate::tty::INPUT_CAPACITY;
 use crate::{
     console::try_write_fmt,
     fs::{
@@ -59,7 +60,7 @@ use crate::fs::tests::{events, open_raw};
 
 fn finish_recovery() {
     assert!(matches!(open_raw(), Err(errno::EBUSY)));
-    let until = CONSOLE.line.lock().recover_until;
+    let until = UART0.line.lock().recover_until;
     assert_eq!(until, COUNTER_NOW.get() + 12_000_000);
     fire();
 }
@@ -77,7 +78,7 @@ pub(super) fn try_tx(byte: u8) -> i32 {
         (1, core::mem::take(&mut tx.corrupt_on_admission))
     });
     if corrupt {
-        CONSOLE.line.lock().receive(b"broken", true);
+        UART0.line.lock().receive(b"broken", true);
     }
     result
 }
@@ -102,7 +103,7 @@ fn write(fd: &OpenDescription, bytes: &[u8]) -> Result<usize, Errno> {
 
 #[test]
 fn raw_rx_preserves_a_packet_across_wrap_and_latches_both_kinds_of_overrun() {
-    let mut rx = Rx::new();
+    let mut rx = Rx::new(INPUT_CAPACITY);
     let mut scratch = [0; RX_CAPACITY];
     rx.binary(&[0; RX_CAPACITY - 5], false);
     assert_eq!(rx.read(&mut scratch), RX_CAPACITY - 5);
@@ -126,20 +127,20 @@ fn raw_rx_preserves_a_packet_across_wrap_and_latches_both_kinds_of_overrun() {
 
 #[test]
 fn text_rx_is_bounded_and_preserves_input_order() {
-    let mut rx = Rx::new();
-    assert!(rx.text(&[b'a'; STDIN_RX_CAPACITY - 1]));
+    let mut rx = Rx::new(INPUT_CAPACITY);
+    assert!(rx.text(&[b'a'; INPUT_CAPACITY - 1]));
     assert!(rx.text(b"bc"));
     assert_eq!(rx.overflow_count, 1);
-    let mut bytes = [0; STDIN_RX_CAPACITY];
-    assert_eq!(rx.read(&mut bytes), STDIN_RX_CAPACITY);
-    assert_eq!(bytes[STDIN_RX_CAPACITY - 1], b'b');
+    let mut bytes = [0; INPUT_CAPACITY];
+    assert_eq!(rx.read(&mut bytes), INPUT_CAPACITY);
+    assert_eq!(bytes[INPUT_CAPACITY - 1], b'b');
     assert!(!rx.ready());
 }
 
 #[test]
 fn raw_descriptor_exclusivity_retry_tx_drain_and_lifecycle() {
     COUNTER_NOW.set(0);
-    CONSOLE.line.lock().runtime = true;
+    UART0.line.lock().runtime = true;
     let parent = FdTable::stdio(&crate::fs::tests::console_namespace()).unwrap();
     let stdout = parent.get(1).unwrap();
     assert_eq!(events(&stdout), OUT);
@@ -183,6 +184,12 @@ fn raw_descriptor_exclusivity_retry_tx_drain_and_lifecycle() {
     push_rx(bytes);
     on_uart_irq();
     assert_eq!(events(&fd), IN | OUT);
+    let epoch = UART0.line.lock().epoch;
+    assert!(fd.location().terminal().is_none());
+    assert_eq!(
+        stdout.location().terminal().unwrap().name(),
+        c"/dev/console"
+    );
     let (result, allocs) = crate::test_arch_stubs::allocations(|| read(&fd, &mut data));
     assert_eq!(result, Ok(4));
     assert_eq!(allocs, (0, 0, 0));
@@ -190,6 +197,10 @@ fn raw_descriptor_exclusivity_retry_tx_drain_and_lifecycle() {
     assert_eq!(&data, bytes);
     TX.with_borrow_mut(|tx| tx.room = 2);
     assert_eq!(write(&fd, bytes), Ok(4));
+    assert!(fd.location().terminal().is_none());
+    assert!(stdout.location().terminal().is_some());
+    assert_eq!(UART0.line.lock().epoch, epoch);
+    assert_eq!(UART0.line.lock().tx.ring.len, 2);
     TX.with_borrow(|tx| assert_eq!(tx.bytes, &bytes[..2]));
     TX.with_borrow_mut(|tx| tx.room = 2);
     on_uart_irq();
@@ -198,7 +209,7 @@ fn raw_descriptor_exclusivity_retry_tx_drain_and_lifecycle() {
     assert!(fds.is_empty());
     assert!(matches!(open_raw(), Err(errno::EBUSY)));
     drop(fd);
-    assert!(matches!(CONSOLE.line.lock().phase, Phase::Text));
+    assert!(matches!(UART0.line.lock().phase, Phase::Text));
 
     let old = open_raw().unwrap();
     assert_eq!(write(&old, b"queued"), Ok(6));
@@ -215,7 +226,7 @@ fn raw_descriptor_exclusivity_retry_tx_drain_and_lifecycle() {
     COUNTER_NOW.set(ALARM.get().unwrap());
     push_rx(b"x");
     on_uart_irq();
-    assert_ne!(CONSOLE.line.lock().recover_until, 0);
+    assert_ne!(UART0.line.lock().recover_until, 0);
     fire();
     assert_eq!(events(&stdout), OUT);
     assert_eq!(read(&parent.get(0).unwrap(), &mut data), Ok(1));
@@ -252,7 +263,10 @@ fn raw_descriptor_exclusivity_retry_tx_drain_and_lifecycle() {
     on_uart_irq();
     assert_eq!(read(&parent.get(0).unwrap(), &mut data), Ok(3));
     assert_eq!(&data[..3], b"ls\r");
-    assert_eq!(write(&parent.get(1).unwrap(), b"\n!"), Ok(2));
+    // Both opens share the terminal's cursor when the FIFO splits CRLF.
+    assert_eq!(write(&parent.get(1).unwrap(), b"\n"), Ok(1));
+    TX.with_borrow(|tx| assert_eq!(tx.bytes, b"\r"));
+    assert_eq!(write(&parent.get(2).unwrap(), b"!"), Ok(1));
     TX.with_borrow_mut(|tx| tx.room = 2);
     on_uart_irq();
     TX.with_borrow(|tx| assert_eq!(tx.bytes, b"\r\n!"));
@@ -266,9 +280,9 @@ fn raw_descriptor_exclusivity_retry_tx_drain_and_lifecycle() {
     // At 64 wire bytes per IRQ a full ring of plain text drains exactly here.
     TX.with_borrow_mut(|tx| tx.room = TX_CAPACITY);
     for _ in 0..TX_CAPACITY / 64 {
-        transport::refill(&CONSOLE);
+        transport::refill(&UART0, &CONSOLE.output);
     }
-    assert!(CONSOLE.line.lock().tx.idle());
+    assert!(UART0.line.lock().tx.idle());
     TX.with_borrow(|tx| {
         assert_eq!(&tx.bytes[3..3 + bytes.len()], bytes);
         assert_eq!(&tx.bytes[3 + bytes.len()..], b"yz");
@@ -289,7 +303,7 @@ fn check_partial_write() {
     assert_eq!(events(&fd), 0);
     assert_eq!(write(&fd, b"\n\x06"), Err(errno::EAGAIN));
     TX.with_borrow_mut(|tx| tx.room = 1);
-    assert!(transport::refill(&CONSOLE));
+    assert!(transport::refill(&UART0, &CONSOLE.output));
     assert_eq!(events(&fd), OUT);
     assert_eq!(write(&fd, b"\n\x06"), Ok(1));
     TX.with_borrow_mut(|tx| tx.room = 3);
@@ -299,10 +313,25 @@ fn check_partial_write() {
     assert!(try_write_bytes(b"\n>"));
     TX.with_borrow_mut(|tx| tx.room = TX_CAPACITY + 5);
     for _ in 0..=TX_CAPACITY / 64 {
-        transport::refill(&CONSOLE);
+        transport::refill(&UART0, &CONSOLE.output);
     }
     TX.with_borrow(|tx| {
         assert!(tx.bytes[..TX_CAPACITY].iter().all(|&b| b == 0xff));
         assert_eq!(&tx.bytes[TX_CAPACITY..], b"\n\x06\r\n>");
     });
+
+    // The IRQ budget counts wire bytes even across the raw/text boundary.
+    TX.with_borrow_mut(|tx| {
+        tx.bytes.clear();
+        tx.room = 0;
+    });
+    let raw = open_raw().unwrap();
+    assert_eq!(write(&raw, &[b'x'; 63]), Ok(63));
+    drop(raw);
+    assert!(try_write_bytes(b"\n"));
+    TX.with_borrow_mut(|tx| tx.room = 65);
+    on_uart_irq();
+    TX.with_borrow(|tx| assert_eq!(&tx.bytes[63..], b"\r"));
+    on_uart_irq();
+    TX.with_borrow(|tx| assert_eq!(&tx.bytes[63..], b"\r\n"));
 }

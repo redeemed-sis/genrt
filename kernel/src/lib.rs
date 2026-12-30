@@ -40,6 +40,7 @@ pub mod syscall;
 #[cfg(feature = "qemu-test")]
 mod test_support;
 pub mod time;
+pub mod tty;
 
 use bootinfo::BootInfo;
 

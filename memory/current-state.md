@@ -416,7 +416,7 @@ accepted ADRs remain authoritative when details differ.
 - The syscall ABI supports `openat`, `read`, `write`, `close`, `dup`, `dup2`,
   `fsync`, `lseek`, `getdents64`, `mount`, `mkdirat`, `unlinkat`, `fcntl`,
   `renameat`, `truncate`, `ftruncate`, `sync`, `umount`, `poll`, `umask`,
-  `uname`, `sethostname`, `sysconf`, `pathconf`,
+  `uname`, `sethostname`, `sysconf`, `pathconf`, `ttyname`,
   `fstat`, `fstatat`, `faccessat`, `chdir`, `getcwd`, `brk`, `fork`, `execve`, `waitpid`, `sched_setforkaffinity`,
   `sched_getaffinity`, `clock_gettime`, `clock_getres`, `clock_nanosleep`,
   Linux-shaped `reboot`, and `exit` with negative errno returns. Restart and
@@ -626,11 +626,18 @@ accepted ADRs remain authoritative when details differ.
   open/dup2 before exec. Builtin redirection and malformed syntax are rejected.
   The parent retains its original UART descriptors. See
   [ADR-0071](decisions/ADR-0071-unified-descriptors-and-shell-redirection.md).
+- [Terminal identity](decisions/ADR-0114-tty-core.md) belongs to the logical
+  TTY shared by independent console opens. The [TTY](../kernel/src/tty.rs)
+  opens `/dev/console` and uses a shared transport for I/O and readiness.
+  `isatty`, `ttyname` and `ttyname_r` query a pinned description without
+  leasing the I/O buffer.
+  `/dev/uart0` is never a terminal; raw ownership suspends console I/O
+  without changing its terminal identity.
 - Text and raw UART share one 2 KiB RX ring (256-byte text limit) and a
   32 KiB TX ring. After boot, producers prime the FIFO and CPU0 services
   RX and pending TX refills. [Text writes](decisions/ADR-0082-text-uart-admission.md)
   and [raw writes](decisions/ADR-0083-raw-uart-admission.md) complete at queue
-  admission. The pump expands only text LF to CRLF, outside the lock.
+  admission. The TTY expands only text LF to CRLF, outside the port lock.
   Raw activation requires idle hardware. A coalescing per-CPU alarm checks
   final drain and recovery outside the time lock. Normal last close retains queued
   binary bytes ahead of later text without waiting for physical completion;

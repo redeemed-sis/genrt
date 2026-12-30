@@ -5,6 +5,12 @@ Changes that invalidate one require architecture review and an ADR.
 
 ## Architecture boundary
 
+- [Terminal identity](decisions/ADR-0114-tty-core.md) follows the pinned
+  endpoint, never a descriptor number or transport mode. Queries do not
+  lease transfer state. The terminal uses a transport; the port never
+  retains a terminal or its encoder. Only the terminal translates normal
+  text; queued binary bytes bypass it even after the last raw FD closes.
+
 - Binary UART ownership excludes ordinary console traffic. Exact waits, finite
   buffers and error reporting belong to the port. Protocol deadlines,
   retries and file policy belong to EL0. Text and raw share one transport.

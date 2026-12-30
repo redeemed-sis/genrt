@@ -265,6 +265,10 @@ pub(super) trait Backend: Send + Sync + Sized + 'static {
     fn block_view(&self, _inode: &Inode<Self>) -> Option<Arc<crate::block::view::BlockView>> {
         None
     }
+    // Borrow immutable identity from the pinned inode, not the leased open file.
+    fn terminal<'a>(&self, _inode: &'a Inode<Self>) -> Option<&'a crate::tty::Terminal> {
+        None
+    }
     fn stat(&self, inode: &Inode<Self>) -> Result<Stat, Errno>;
     fn open(
         &self,

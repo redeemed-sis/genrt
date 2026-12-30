@@ -45,8 +45,8 @@ explicit acceptance criteria.
 
 ## Boundary cleanup
 
-6. Extend the devfs console with TTY semantics without moving line discipline
-   into the scheduler or applying text transformations to the raw UART.
+6. Build termios, PTYs and terminal sessions on the [TTY core](../../kernel/src/tty.rs).
+   Keep line discipline out of the scheduler and raw UART.
 7. Consolidate trap-frame initialization and remove interfaces no longer used by
    the established EL1/EL0 restore model.
 

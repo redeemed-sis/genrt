@@ -78,6 +78,12 @@ impl Location {
     pub(super) fn block_view(&self) -> Option<Arc<crate::block::view::BlockView>> {
         self.dentry.inode.block_view()
     }
+    /// # Returns
+    /// The pinned endpoint's logical terminal, if any. No pathname lookup,
+    /// allocation, I/O lease or blocking.
+    pub(crate) fn terminal(&self) -> Option<&crate::tty::Terminal> {
+        self.dentry.inode.terminal()
+    }
     pub(super) fn stat(&self) -> Result<Stat, Errno> {
         self.dentry.inode.stat()
     }

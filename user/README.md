@@ -160,7 +160,9 @@ after editing starts are ignored. Listings and Enter move to the line's end.
 Unknown CSI/SS3 sequences are discarded through their final byte; unsupported
 OSC/DCS strings are discarded through BEL or ST. Newline, backspace, and Tab
 resynchronize partial sequences without copying control payloads into commands.
-CRLF submits once.
+CRLF submits once. The shell echoes input and emits LF for line breaks.
+Only the [TTY](../kernel/src/tty.rs) expands LF to CRLF on console output;
+raw UART transfers bypass that conversion.
 
 Each completion scan owns one buffered directory stream, separate from file reads.
 Completion streams the selected directory, so work

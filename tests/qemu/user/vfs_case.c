@@ -200,7 +200,35 @@ static int procfs(void) {
     return 0;
 }
 
+static int blocked_terminal_reader(void) {
+    int control = open(A "/pending-control", O_WRONLY);
+    int input = open("/dev/console", O_RDONLY);
+    CHECK(control >= 3 && input >= 3 && sched_setforkaffinity(1) == 0);
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        char byte;
+        _exit(FAILS(read(input, &byte, 1), EBUSY) ? 0 : 1);
+    }
+
+    /* Observe a committed sleep, not just registration or a quiet UART. */
+    for (unsigned i = 0; write(control, "tty", 3) != 3; ++i)
+        CHECK(errno == EAGAIN && i < 1000 && usleep(1000) == 0);
+    int alias = dup(input);
+    char name[sizeof("/dev/console")];
+    CHECK(alias >= 3 && isatty(input) == 1 && ttyname_r(alias, name, sizeof(name)) == 0);
+    char *path = ttyname(input);
+    CHECK(path && !strcmp(path, "/dev/console") && !memcmp(path, name, sizeof(name)));
+    CHECK(write(control, "tty", 3) == 3);
+    /* A raw reservation wakes the reader without injecting a test byte. */
+    int raw = open("/dev/uart0", O_RDWR);
+    CHECK(raw >= 3 && close(raw) == 0 && wait_ok(child) == 0);
+    CHECK(isatty(input) == 1 && !close(alias) && !close(input) && !close(control));
+    return 0;
+}
+
 static int devfs(void) {
+    CHECK(blocked_terminal_reader() == 0);
     const char *ch = "/dev/test-char", *blk = "/dev/test-block";
     struct stat root, c, b, st;
     CHECK(stat("/dev", &root) == 0 && S_ISDIR(root.st_mode) && root.st_rdev == 0);

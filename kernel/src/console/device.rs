@@ -1,9 +1,8 @@
-//! devfs policy for the terminal and exclusive byte stream. One session
-//! per open description; polling never borrows the mutable I/O lease.
+//! Shared transport operations and the exclusive raw devfs endpoint.
 use super::{
-    Port, STDIN_RX_CAPACITY,
+    Port,
     raw::Reservation,
-    transport::{self, Phase, RX_CAPACITY, TX_CAPACITY, Transport},
+    transport::{self, LineState, Phase, RX_CAPACITY},
 };
 use crate::{
     device::{Access, Device, DeviceFile, ImagePrivate},
@@ -14,36 +13,25 @@ use crate::{
 };
 use alloc::{boxed::Box, collections::TryReserveError, sync::Arc};
 
-pub(super) struct Uart {
-    pub port: &'static Port,
-    pub terminal: bool,
-}
+pub(super) struct RawUart(pub &'static Port);
 
-struct Session {
+struct RawOpen {
     port: &'static Port,
     access: Access,
-    raw: Option<Reservation>,
+    owner: Reservation,
 }
 
-impl Device for Uart {
-    fn is_terminal(&self) -> bool {
-        self.terminal
-    }
-
+impl Device for RawUart {
     fn open(self: Arc<Self>, access: Access, nonblock: bool) -> Result<Box<dyn DeviceFile>, Errno> {
-        let session = Arc::new(Session {
-            port: self.port,
+        let port = self.0;
+        let session = Arc::new(RawOpen {
+            port,
             access,
-            raw: if self.terminal {
-                None
-            } else {
-                Some(self.port.reserve()?)
-            },
+            owner: port.reserve()?,
         });
-        if session.raw.is_some() && !nonblock {
-            self.port
-                .tx_ready
-                .wait_until(|| session.level(&self.port.line.lock()) != 0);
+        if !nonblock {
+            port.tx_ready
+                .wait_until(|| session.channel().level(&port.line.lock()) != 0);
             if session.events() & (ERR | HUP) != 0 {
                 return Err(errno::EIO);
             }
@@ -52,9 +40,29 @@ impl Device for Uart {
     }
 }
 
-impl Session {
+// A borrowed view, not an open description. Both channels use the same
+// admission checks, wait predicates and physical queues.
+pub(super) struct Channel {
+    port: &'static Port,
+    raw: Option<Reservation>,
+}
+
+impl RawOpen {
+    fn channel(&self) -> Channel {
+        Channel {
+            port: self.port,
+            raw: Some(self.owner),
+        }
+    }
+}
+
+impl Channel {
+    pub(super) const fn shared(port: &'static Port) -> Self {
+        Self { port, raw: None }
+    }
+
     // Unmasked levels also serve blocking open (including read-only opens).
-    fn level(&self, line: &Transport) -> i16 {
+    fn level(&self, line: &LineState) -> i16 {
         let mut events = 0;
         if let Some(owner) = self.raw {
             if !self.port.unchanged(owner.emergency) {
@@ -85,7 +93,7 @@ impl Session {
         events
     }
 
-    fn admitted(&self, line: &mut Transport, read: bool, nonblock: bool) -> Result<bool, Errno> {
+    fn admitted(&self, line: &mut LineState, read: bool, nonblock: bool) -> Result<bool, Errno> {
         if self.raw.is_none() {
             if line.phase != Phase::Text {
                 // In particular, never put the raw owner to sleep on its own stdio.
@@ -108,64 +116,79 @@ impl Session {
     }
 }
 
-impl Readiness for Session {
+impl Readiness for RawOpen {
     fn events(&self) -> i16 {
         let mask = match self.access {
             Access::Read => !OUT,
             Access::Write => !IN,
             Access::ReadWrite => !0,
         };
-        self.level(&self.port.line.lock()) & mask
+        self.channel().events() & mask
+    }
+
+    fn sources<'a>(&'a self, _: i16, set: &mut WaitSet<'a>) -> Result<(), TryReserveError> {
+        // Loss and revocation are unconditional, even for an empty mask.
+        set.add(&self.port.rx_ready)?;
+        set.add(&self.port.tx_ready)
+    }
+}
+
+impl Readiness for Channel {
+    fn events(&self) -> i16 {
+        self.level(&self.port.line.lock())
     }
 
     fn sources<'a>(&'a self, interest: i16, set: &mut WaitSet<'a>) -> Result<(), TryReserveError> {
-        // Loss and revocation are unconditional, even for an empty mask.
-        if self.raw.is_some() || interest & IN != 0 {
+        if interest & IN != 0 {
             set.add(&self.port.rx_ready)?;
         }
-        if self.raw.is_some() || interest & OUT != 0 {
+        if interest & OUT != 0 {
             set.add(&self.port.tx_ready)?;
         }
         Ok(())
     }
 }
 
-impl ImagePrivate for Session {
+impl ImagePrivate for RawOpen {
     fn abandon(&self) {
-        if let Some(owner) = self.raw {
-            self.port.release(owner, true);
-        }
+        self.port.release(self.owner, true);
     }
 }
 
-impl Drop for Session {
+impl Drop for RawOpen {
     fn drop(&mut self) {
-        if let Some(owner) = self.raw {
-            self.port.release(owner, false);
-        }
+        self.port.release(self.owner, false);
     }
 }
 
-impl DeviceFile for Arc<Session> {
+impl DeviceFile for Arc<RawOpen> {
     fn readiness(&self) -> Option<Arc<dyn Readiness>> {
         Some(self.clone())
     }
 
     fn private_owner(&self) -> Option<Arc<dyn ImagePrivate>> {
-        self.raw.map(|_| self.clone() as Arc<dyn ImagePrivate>)
+        Some(self.clone())
     }
 
-    fn transfer_limit(&self, write: bool) -> Option<usize> {
-        Some(if self.raw.is_some() {
-            RX_CAPACITY
-        } else if write {
-            TX_CAPACITY
-        } else {
-            STDIN_RX_CAPACITY
-        })
+    fn transfer_limit(&self, _: bool) -> Option<usize> {
+        Some(RX_CAPACITY)
     }
 
     fn read(&mut self, _: u64, out: &mut [u8], nonblock: bool) -> Result<usize, Errno> {
+        self.channel().receive(out, nonblock)
+    }
+
+    fn write(&mut self, _: u64, bytes: &[u8], nonblock: bool) -> Result<usize, Errno> {
+        self.channel().send(bytes, &transport::RawOnly, nonblock)
+    }
+
+    fn sync(&mut self) -> Result<(), Errno> {
+        Err(errno::EINVAL)
+    }
+}
+
+impl Channel {
+    pub(super) fn receive(&self, out: &mut [u8], nonblock: bool) -> Result<usize, Errno> {
         let epoch = self.port.line.lock().epoch;
         loop {
             let mut line = self.port.line.lock();
@@ -187,7 +210,12 @@ impl DeviceFile for Arc<Session> {
         }
     }
 
-    fn write(&mut self, _: u64, bytes: &[u8], nonblock: bool) -> Result<usize, Errno> {
+    pub(super) fn send(
+        &self,
+        bytes: &[u8],
+        output: &impl transport::Encoder,
+        nonblock: bool,
+    ) -> Result<usize, Errno> {
         loop {
             let mut line = self.port.line.lock();
             if self.admitted(&mut line, false, nonblock)? {
@@ -197,7 +225,7 @@ impl DeviceFile for Arc<Session> {
                     bytes.len()
                 };
                 if count != 0 && line.tx.has_space(count) {
-                    return transport::enqueue(self.port, line, &bytes[..count]);
+                    return transport::enqueue(self.port, line, &bytes[..count], output);
                 }
             }
             if nonblock {
@@ -228,9 +256,5 @@ impl DeviceFile for Arc<Session> {
                 self.port.tx_ready.wait_until(ready);
             }
         }
-    }
-
-    fn sync(&mut self) -> Result<(), Errno> {
-        Err(errno::EINVAL)
     }
 }

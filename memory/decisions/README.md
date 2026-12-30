@@ -132,5 +132,6 @@ growth.
 | [0111](ADR-0111-system-identity.md) | System identity and runtime hostname | Accepted | Kernel, syscall ABI, libc, init and xtask | - | - |
 | [0112](ADR-0112-configuration-queries.md) | Shared limits and runtime configuration queries | Accepted | Kernel, scheduler, VFS, syscall ABI, libc and xtask | - | - |
 | [0113](ADR-0113-single-user-identity.md) | Single-user identity and account records | Accepted | VFS, libc, initramfs and xtask | - | - |
+| [0114](ADR-0114-tty-core.md) | Logical terminals and descriptor identification | Accepted | TTY, console, VFS, syscall ABI and libc | - | - |
 
 Use [`TEMPLATE.md`](TEMPLATE.md) for new decisions.

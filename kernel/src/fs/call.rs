@@ -100,11 +100,28 @@ fn pathconf(request: SyscallRequest) -> Result<usize, Errno> {
     })
 }
 
+fn ttyname(fd: usize, destination: usize, capacity: usize) -> Result<usize, Errno> {
+    // Pin once across usercopy. Neither FD reuse nor a sleeping read can
+    // change the answer or require us to wait for the OFD's I/O buffer.
+    let file = process::current_fd(fd)?;
+    let terminal = file.location().terminal().ok_or(errno::ENOTTY)?;
+    let name = terminal.name().to_bytes_with_nul();
+    if capacity != 0 {
+        if capacity < name.len() {
+            return Err(errno::ERANGE);
+        }
+        let _copy = PreemptGuard::enter();
+        user::copy_to_user(destination, name).map_err(copy_errno)?;
+    }
+    Ok(name.len())
+}
+
 /// Execute on the preemptible syscall stack, keeping the original EL0 frame.
 fn execute(context: &mut ActiveContext<'_>, request: SyscallRequest) -> Result<usize, Errno> {
     match request.number() {
         SYS_FSTAT | SYS_FSTATAT | SYS_FACCESSAT => metadata::query(request),
         SYS_PATHCONF => pathconf(request),
+        SYS_TTYNAME => ttyname(request.arg(0), request.arg(1), request.arg(2)),
         SYS_POLL => super::poll::poll(request.arg(0), request.arg(1), request.arg(2)),
         SYS_UMASK => Ok(process::current_umask(Some(request.arg(0) as u32))? as usize),
         SYS_FCNTL => {

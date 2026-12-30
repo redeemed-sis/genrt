@@ -1,7 +1,8 @@
 use crate::{
-    device::{Access, DeviceId, DeviceKind, Registry},
+    device::{Access, Device, DeviceId, DeviceKind, Registry},
     errno::Errno,
     sync::{IrqSpinLock, WaitQueue},
+    tty,
 };
 use alloc::sync::Arc;
 use core::{
@@ -15,7 +16,7 @@ mod raw;
 mod tests;
 mod transport;
 
-use transport::{Phase, Ring, TX_CAPACITY, Transport};
+use transport::{LineState, Phase, Ring, TX_CAPACITY};
 
 #[cfg(not(test))]
 unsafe extern "C" {
@@ -64,10 +65,8 @@ fn console_tx_barrier() {
     }
 }
 
-/// Natural maximum currently available stdin data, not a usercopy byte limit.
-pub(crate) const STDIN_RX_CAPACITY: usize = 256;
 struct Port {
-    line: IrqSpinLock<Transport>,
+    line: IrqSpinLock<LineState>,
     rx_ready: WaitQueue,
     tx_ready: WaitQueue,
     generation: AtomicUsize,
@@ -76,9 +75,13 @@ struct Port {
 }
 
 impl Port {
-    const fn new(hw: &'static transport::Hardware, alarm: crate::time::Alarm) -> Self {
+    const fn new(
+        hw: &'static transport::Hardware,
+        alarm: crate::time::Alarm,
+        input_limit: usize,
+    ) -> Self {
         Self {
-            line: IrqSpinLock::new(Transport::new(hw)),
+            line: IrqSpinLock::new(LineState::new(hw, input_limit)),
             rx_ready: WaitQueue::new(),
             tx_ready: WaitQueue::new(),
             generation: AtomicUsize::new(0),
@@ -98,7 +101,45 @@ impl Port {
     }
 }
 
-static CONSOLE: Port = Port::new(&transport::SYSTEM, crate::time::Alarm::Uart0);
+static UART0: Port = Port::new(
+    &transport::SYSTEM,
+    crate::time::Alarm::Uart0,
+    tty::INPUT_CAPACITY,
+);
+static CONSOLE: tty::Terminal =
+    tty::Terminal::new(c"/dev/console", &device::Channel::shared(&UART0));
+
+impl tty::Transport for device::Channel {
+    fn write_limit(&self) -> usize {
+        TX_CAPACITY
+    }
+
+    fn read(&self, out: &mut [u8], nonblock: bool) -> Result<usize, Errno> {
+        self.receive(out, nonblock)
+    }
+
+    fn write(&self, bytes: &[u8], output: &tty::Output, nonblock: bool) -> Result<usize, Errno> {
+        self.send(bytes, output, nonblock)
+    }
+}
+
+impl transport::Encoder for tty::Output {
+    fn transmit(&self, bytes: &[u8], emit: impl FnMut(u8) -> bool) -> usize {
+        tty::Output::transmit(self, bytes, emit)
+    }
+
+    fn discard(&self) {
+        tty::Output::discard(self)
+    }
+}
+
+/// Observe the VFS fixture's sole RX waiter without injecting UART input.
+/// # Returns
+/// True after the reader has actually blocked. No allocation or sleep.
+#[cfg(feature = "qemu-test-vfs")]
+pub(crate) fn reader_blocked_for_test() -> bool {
+    UART0.rx_ready.reader_blocked_for_test()
+}
 
 /// Register two independent devfs identities backed by one physical line.
 /// # Arguments
@@ -108,29 +149,26 @@ static CONSOLE: Port = Port::new(&transport::SYSTEM, crate::time::Alarm::Uart0);
 /// # Errors
 /// Returns registry admission or allocation errors.
 pub(crate) fn register(registry: &Registry) -> Result<(), Errno> {
-    for (name, id, terminal) in [
-        ("console", DeviceId { major: 5, minor: 1 }, true),
-        ("uart0", DeviceId { major: 4, minor: 0 }, false),
-    ] {
-        registry.insert(
-            name,
-            id,
-            DeviceKind::Character,
-            Access::ReadWrite,
-            Arc::new(device::Uart {
-                port: &CONSOLE,
-                terminal,
-            }),
-        )?;
-    }
-    Ok(())
+    let add = |name, id, endpoint: Arc<dyn Device>| {
+        registry.insert(name, id, DeviceKind::Character, Access::ReadWrite, endpoint)
+    };
+    add(
+        "console",
+        DeviceId { major: 5, minor: 1 },
+        Arc::new(&CONSOLE),
+    )?;
+    add(
+        "uart0",
+        DeviceId { major: 4, minor: 0 },
+        Arc::new(device::RawUart(&UART0)),
+    )
 }
 
 /// Hand off from boot polling to the CPU0 UART refill interrupt.
 /// # Returns
 /// Nothing. Called once before the scheduler enables IRQs; no allocation or wait.
 pub(crate) fn enable_tx_irqs() {
-    CONSOLE.line.lock().runtime = true;
+    UART0.line.lock().runtime = true;
 }
 
 struct QueueWriter<'a> {
@@ -200,8 +238,8 @@ pub fn write_bytes(bytes: &[u8]) {
 /// Allocation-free; queue copying briefly masks IRQs, UART drain does not.
 pub(crate) fn try_write_bytes(bytes: &[u8]) -> bool {
     console_init_once();
-    let line = CONSOLE.line.lock();
-    line.phase == Phase::Text && transport::enqueue(&CONSOLE, line, bytes).is_ok()
+    let line = UART0.line.lock();
+    line.phase == Phase::Text && transport::enqueue(&UART0, line, bytes, &CONSOLE.output).is_ok()
 }
 
 /// Try to format one indivisible normal console message.
@@ -218,7 +256,7 @@ pub(crate) fn try_write_bytes(bytes: &[u8]) -> bool {
 /// normal diagnostics without formatting or accumulating a backlog.
 pub(crate) fn try_write_fmt(args: fmt::Arguments<'_>) -> bool {
     console_init_once();
-    let mut console = CONSOLE.line.lock();
+    let mut console = UART0.line.lock();
     if console.phase != Phase::Text {
         return false;
     }
@@ -232,7 +270,7 @@ pub(crate) fn try_write_fmt(args: fmt::Arguments<'_>) -> bool {
         queue.len = original_len;
         return false;
     }
-    transport::prime(&CONSOLE, console);
+    transport::prime(&UART0, console, &CONSOLE.output);
     true
 }
 
@@ -246,12 +284,12 @@ pub(crate) fn try_write_fmt(args: fmt::Arguments<'_>) -> bool {
 /// Nothing; polls with a bounded per-byte limit even with IRQ delivery off.
 #[cfg(not(test))]
 pub fn emergency_write(args: fmt::Arguments<'_>) {
-    CONSOLE.emergency_writers.fetch_add(1, Ordering::SeqCst);
+    UART0.emergency_writers.fetch_add(1, Ordering::SeqCst);
     invalidate_raw_uart();
     // Initialization may be the code we interrupted. Never wait for it.
     let _ = EmergencyWriter.write_fmt(args);
     console_tx_barrier();
-    CONSOLE.emergency_writers.fetch_sub(1, Ordering::SeqCst);
+    UART0.emergency_writers.fetch_sub(1, Ordering::SeqCst);
 }
 
 /// Invalidate any concurrently opening or active raw UART session.
@@ -261,31 +299,31 @@ pub fn emergency_write(args: fmt::Arguments<'_>) {
 /// scheduling. The raw owner observes the change before further successful
 /// I/O. Fatal paths cannot depend on scheduler or line lock availability.
 pub fn invalidate_raw_uart() {
-    CONSOLE.generation.fetch_add(1, Ordering::SeqCst);
+    UART0.generation.fetch_add(1, Ordering::SeqCst);
 }
 
 /// Service the combined CPU0 UART interrupt.
 /// # Returns
 /// Nothing. Bounded and allocation-free. Publish after releasing the line.
 pub fn on_uart_irq() {
-    CONSOLE.interrupt();
+    UART0.interrupt(&CONSOLE.output);
 }
 
 /// Process a one-shot console notification outside timer ownership.
 /// # Returns
 /// Nothing. IRQ context, bounded, no allocation or blocking.
 pub(crate) fn on_alarm() {
-    CONSOLE.advance();
+    UART0.advance();
 }
 
 impl Port {
-    fn interrupt(&'static self) {
+    fn interrupt(&'static self, output: &impl transport::Encoder) {
         let (readers, loss) = {
             let mut line = self.line.lock();
             let readers = line.drain_rx(false);
             (readers, line.rx.unreported_loss())
         };
-        let writers = transport::refill(self);
+        let writers = transport::refill(self, output);
         if writers && {
             let line = self.line.lock();
             matches!(line.phase, Phase::Opening { .. }) && !line.tx.armed()

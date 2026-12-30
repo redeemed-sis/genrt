@@ -72,6 +72,22 @@ identify a terminal session. A custom `--initramfs-root` must provide its
 own databases; missing files do not change process IDs or trigger a
 fallback record.
 
+## Terminal identification
+
+Include `<unistd.h>`. These [functions](identity.c) identify the object
+currently open on the descriptor, not its number or readiness:
+
+- `isatty(fd)` returns 1 for a terminal, otherwise 0 and sets `errno`.
+- `ttyname(fd)` returns a NUL-terminated name in static storage, or NULL
+  and sets `errno`. Copy the name before another call.
+- `ttyname_r(fd, buf, len)` returns 0 or an error number directly, without
+  setting `errno`. The buffer must include space for NUL. Short buffers
+  return `ERANGE` without a partial name.
+
+Invalid or closed slots give `EBADF`. Files, directories and `/dev/uart0`
+give `ENOTTY`. Console aliases report `/dev/console` even during binary
+transfers. To check for available I/O use `poll`, not `isatty`.
+
 ## Configuration queries
 
 Include `<unistd.h>` for [the four functions](config.c) and `<limits.h>`

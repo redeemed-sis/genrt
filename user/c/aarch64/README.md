@@ -130,6 +130,16 @@ directory identity, and successful `execve` preserves it. Relative `open`,
 `chdir`, and `execve` paths are resolved component by component from cwd. The pathname ABI is
 bounded by `GENRT_PATH_MAX = 4096` bytes excluding NUL.
 
+## Terminal identification
+
+`SYS_TTYNAME` (48) takes the descriptor in x0, destination in x1 and
+capacity in x2. It returns the byte count including NUL, or negative errno.
+Zero capacity only probes identity and does not access x1. Otherwise a
+short buffer fails with `-ERANGE` before copying, and an inaccessible
+destination fails with `-EFAULT`. `-EBADF` distinguishes an invalid slot
+from a valid non-terminal (`-ENOTTY`). The [libc wrappers](../common/README.md#terminal-identification)
+each issue one query; they never reopen the device.
+
 ## Exclusive UART
 
 Syscall 28 is retired without a compatibility shim. Rebuild static callers.

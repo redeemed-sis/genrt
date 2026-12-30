@@ -53,6 +53,10 @@ remain uninstrumented and reject diagnostic kernel markers.
   The writer requires a reader in the scheduler's Blocked state. Raw and libc
   directory types, stat, shared positions, mutation errors and production
   `ls -l` output cover the two fixtures alongside console and uart0.
+  The `tty` command on `pending-control` confirms a console reader has
+  committed its wait on another CPU. The parent queries the shared
+  description and its duplicate, checks the reader is still blocked,
+  then reserves raw UART to wake it with `EBUSY`.
   The diskless `userspace-contract` checks both character nodes without fixtures.
   The `procfs` step checks all four CPUs, shared read positions, retry after
   copyout failure and repeated open/close accounting. Its test-only command
@@ -181,7 +185,10 @@ remain uninstrumented and reject diagnostic kernel markers.
   fork, failed exec and successful image replacement. `directory-streams`
   checks exact-fit and partial batches, copyout retry, 255-byte names,
   read-ahead, rewind, ownership, raw and public directory-relative calls.
-  `raw-descriptors` verifies initial stdio identity, terminal redirection,
+  The descriptor cases check `isatty`, `ttyname` and `ttyname_r` across
+  dup, dup2, fork, exec, redirection, closed/reused slots and a full FD
+  table. `raw-descriptors` verifies terminal identity before, during and
+  after raw ownership, exact and short buffers, terminal redirection,
   exclusive raw acquisition, readiness, silent poll timeout, EAGAIN, shared
   alias lifetime and cleanup on fork, exec, exit or fault.
   The registered rtbench invocation uses three 1 ms steps with zero payload
@@ -319,8 +326,9 @@ actual measurement loop to verify exact rows, sums, releases, and sleep targets.
 ## Binary UART interoperability
 
 The opt-in [YMODEM harness](ymodem.py) exercises production utilities against
-real lrzsz peers through QEMU UART. It runs `ls /dev`, verifies CRLF output
-from `echo hello > /dev/console`, and checks hashes on download and directly
+real lrzsz peers through QEMU UART. It runs `ls /dev`, verifies one echo and
+one result with exact CRLF framing for `echo hello > /dev/console`, and
+checks hashes on download and directly
 on the offline FAT volume after guest poweroff. It also checks no-clobber,
 readonly refusal, timeout, cancellation, retransmission and execution of a
 transferred ELF. This is separate from the GTRT contract for descriptor

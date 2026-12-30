@@ -4,6 +4,26 @@ mod devfs;
 mod procfs;
 
 #[test]
+fn terminal_is_pinned_across_a_read_lease_and_descriptor_replacement() {
+    let ns = console_namespace();
+    let mut table = FdTable::stdio(&ns).unwrap();
+    let input = table.get(0).unwrap();
+    let output = table.get(1).unwrap();
+    let _read = Transaction::new(&input, Transfer::Read, 1).unwrap();
+    let directory = table
+        .install(&mut Some(open(&ns, b"/dev", flags())))
+        .unwrap();
+    drop(table.dup2(directory, 0).unwrap());
+    assert!(table.get(0).unwrap().location().terminal().is_none());
+    let terminal = input.location().terminal().unwrap();
+    assert!(core::ptr::eq(
+        terminal,
+        output.location().terminal().unwrap()
+    ));
+    assert_eq!(terminal.name(), c"/dev/console");
+}
+
+#[test]
 fn shared_status_and_stream_observation_do_not_lease_staging() {
     use super::{
         io::{O_APPEND, O_NONBLOCK},
