@@ -199,6 +199,7 @@ mod tests {
             ("bin/tool", 0o100751, tool_links, "data"),
             ("private", 0o040750, 2, ""),
             ("private/file", 0o100644, 1, "secret"),
+            ("private/sub", 0o040755, 2, ""),
             ("TRAILER!!!", 0, 1, ""),
         ]
         .into_iter()
@@ -269,6 +270,11 @@ mod tests {
         assert_eq!(private.attrs.links, 2);
         for path in ["private/file", "private/..", "private/"] {
             assert_eq!(query(path.as_bytes()), Err(errno::EACCES));
+            assert_eq!(ns.realpath(ns.root(), path.as_bytes()), Err(errno::EACCES));
         }
+        let sub = ns
+            .resolve(ns.root(), b"private/sub", Default::default())
+            .unwrap();
+        assert_eq!(ns.realpath(sub, b"."), Err(errno::EACCES));
     }
 }

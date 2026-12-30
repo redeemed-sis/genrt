@@ -50,6 +50,8 @@
 #define SYS_PATHCONF 47 /* x0: source kind, x1: path pointer or fd, x2: selector */
 /* fd, buffer, capacity (zero probes only); returns bytes including NUL. */
 #define SYS_TTYNAME 48
+/* Existing path, output buffer, capacity; returns bytes including NUL. */
+#define SYS_REALPATH 49
 
 #define GENRT_F_GETFD 1
 #define GENRT_F_SETFD 2

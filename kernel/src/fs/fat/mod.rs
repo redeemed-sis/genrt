@@ -295,8 +295,10 @@ impl Volume {
 }
 
 fn validate_name(name: &str) -> Result<(), Errno> {
+    if name.len() > NAME_MAX {
+        return Err(errno::ENAMETOOLONG);
+    }
     if name.is_empty()
-            || name.len() > NAME_MAX
             // The VFAT decoder treats 0xffff as padding, not a character.
             || name.contains('\u{ffff}')
             || name.starts_with(' ')

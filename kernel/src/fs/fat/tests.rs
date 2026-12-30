@@ -282,6 +282,12 @@ fn mountpoints_follow_fat_case_and_short_name_aliases() {
         "/parent directory/mount directory/visible".to_string(),
         format!("/{parent_alias}/{child_alias}/visible"),
     ] {
+        assert_eq!(
+            namespace
+                .realpath(namespace.root(), path.as_bytes())
+                .unwrap(),
+            b"/Parent Directory/Mount Directory/visible"
+        );
         let description = open(
             &namespace,
             namespace.root(),
@@ -1348,6 +1354,7 @@ fn moving_an_ancestor_does_not_strand_a_deep_cwd() {
     let expected = [b"/".as_slice(), &prefix, b"/", &path].concat();
     assert!(expected.len() > crate::config::GENRT_PATH_MAX);
     assert_eq!(cwd.path().unwrap(), expected);
+    assert_eq!(ns.realpath(cwd.clone(), b"."), Err(errno::ENAMETOOLONG));
     assert!(
         ns.resolve(cwd.clone(), b"FILE", read_only())
             .unwrap()
@@ -1513,6 +1520,7 @@ fn unrepresentable_name_returns_a_prefix_and_keeps_the_volume_usable() {
     );
     assert_eq!(root.readdir(1, &mut buffer), Err(errno::ENAMETOOLONG));
     let alias = short_alias(&fs, root_cluster(&fs), &"\u{00e9}".repeat(128));
+    assert_eq!(ns.realpath(ns.root(), &alias), Err(errno::ENAMETOOLONG));
     let flags = OpenFlags {
         create_mode: Some(0o644),
         exclusive: true,

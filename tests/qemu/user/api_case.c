@@ -9,6 +9,7 @@
 #include <dirent.h>
 #include <poll.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <time.h>
 #include <unistd.h>
 #include "support_case.h"
@@ -359,6 +360,9 @@ static int descriptors(void) {
     long limit = sysconf(_SC_OPEN_MAX);
     if (limit != OPEN_MAX) return 6;
     for (int i = 3; i < limit; i++) if (dup(0) != i) return 6;
+    char *resolved = realpath("/bin/../bin/ls", NULL);
+    if (!resolved || strcmp(resolved, "/bin/ls")) return 7;
+    free(resolved);
     if (!(dup(0) == -1 && errno == EMFILE) || !is_console(0) || !(dup(-1) == -1 && errno == EBADF)
         || sysconf(_SC_OPEN_MAX) != limit || pathconf("/", _PC_NAME_MAX) != NAME_MAX
         || dup2(0, 1) != 1 || dup2(1, 1) != 1) return 7;

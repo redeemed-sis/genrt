@@ -85,6 +85,8 @@ pub const SYS_SYSCONF: usize = 46;
 pub const SYS_PATHCONF: usize = 47;
 /// Query terminal identity, optionally copying its canonical name.
 pub const SYS_TTYNAME: usize = 48;
+/// Copy the visible, absolute namespace path of an existing object.
+pub const SYS_REALPATH: usize = 49;
 
 const CLOCK_MONOTONIC: isize = 1;
 const TIMER_ABSTIME: usize = 1;
@@ -195,16 +197,12 @@ fn dispatch_other(
         SYS_RENAMEAT | SYS_TRUNCATE | SYS_FTRUNCATE | SYS_SYNC | SYS_FSYNC | SYS_MOUNT
         | SYS_UMOUNT | SYS_OPENAT | SYS_MKDIRAT | SYS_UNLINKAT | SYS_FCNTL | SYS_LSEEK
         | SYS_FSTAT | SYS_FSTATAT | SYS_FACCESSAT | SYS_POLL | SYS_UMASK | SYS_PATHCONF
-        | SYS_TTYNAME => {
+        | SYS_TTYNAME | SYS_GETCWD | SYS_REALPATH => {
             fs::call::dispatch(context, request);
             Ok(())
         }
         SYS_CHDIR => {
             sys_chdir(context, request);
-            Ok(())
-        }
-        SYS_GETCWD => {
-            sys_getcwd(context, request);
             Ok(())
         }
         SYS_SCHED_SETFORKAFFINITY => {
@@ -524,24 +522,6 @@ fn sys_getdents64(context: &mut ActiveContext<'_>, request: SyscallRequest) {
 
 fn sys_chdir(context: &mut ActiveContext<'_>, request: SyscallRequest) {
     fs::call::dispatch(context, request);
-}
-
-fn sys_getcwd(context: &mut ActiveContext<'_>, request: SyscallRequest) {
-    let _window = crate::sync::task::TaskWindow::enter();
-    let ptr = request.arg(0);
-    let size = request.arg(1);
-    let result = (|| {
-        let location = process::current_cwd_dir()?;
-        let cwd = location.path()?;
-        let required = cwd.len().checked_add(1).ok_or(errno::ERANGE)?;
-        if size < required {
-            return Err(errno::ERANGE);
-        }
-
-        user::copy_cstr_to_user(ptr, &cwd, size).map_err(user_copy_errno)?;
-        Ok(required)
-    })();
-    context.set_syscall_result(errno::syscall_ret(result));
 }
 
 fn user_copy_errno(err: UserCopyError) -> errno::Errno {

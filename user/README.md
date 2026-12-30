@@ -284,6 +284,8 @@ does not set the userspace PC.
   0, 1, and 2, can be closed, reused, and replaced. Open/dup use the lowest free
   number; duplication shares the underlying VFS description and position.
 - Pathnames, argv/envp, I/O, and directory buffers are bounded.
+- [`realpath`](c/common/README.md#canonical-paths) resolves existing paths
+  across mounts into a caller buffer or a string owned by the caller.
 - [Account identity](c/common/README.md#account-identity) is fixed at UID
   and GID zero. Picolibc resolves names through `/etc/passwd` and `/etc/group`.
 - [Configuration queries](c/common/README.md#configuration-queries) expose

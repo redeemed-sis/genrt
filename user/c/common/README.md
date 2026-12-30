@@ -72,6 +72,27 @@ identify a terminal session. A custom `--initramfs-root` must provide its
 own databases; missing files do not change process IDs or trigger a
 fallback record.
 
+## Canonical paths
+
+Include `<stdlib.h>` for [`realpath(path, resolved_path)`](realpath.c)
+and `<limits.h>` for `PATH_MAX`. The result is the absolute name of an
+existing object, with the stored spelling even for FAT short names or
+case variants. Relative paths start at cwd. The call neither changes cwd
+nor needs a free file descriptor.
+
+- Provide a buffer of at least `PATH_MAX` bytes (4097 including NUL).
+  Success returns that same pointer. The C interface cannot check the
+  actual size of the caller's buffer.
+- Pass `NULL` for an owned result. Call `free()` on success. The adapter
+  allocates once before lookup and frees its buffer on failure.
+
+Failure returns `NULL` and sets `errno`. `missing/..` fails with `ENOENT`
+and `file/..` or `file/` with `ENOTDIR` for a regular file. An empty path
+or a result [hidden by a mount](../../../kernel/src/fs/README.md#canonical-paths)
+also gives `ENOENT`. A denied directory search gives `EACCES`. Oversized
+input, components or output give `ENAMETOOLONG`, never a truncated name.
+Symbolic links are not supported.
+
 ## Terminal identification
 
 Include `<unistd.h>`. These [functions](identity.c) identify the object

@@ -322,6 +322,8 @@ Changes that invalidate one require architecture review and an ADR.
   filesystem and ID, and one binding per parent inode and canonical name.
   Weak caches and enumeration do not pin children. Ancestry and its
   destruction remain iterative. Build paths from bindings and mount crossings.
+  [`realpath`](decisions/ADR-0115-realpath.md) must not report a hidden
+  binding as the visible object at the same path.
 - Process FD slots own references to VFS open descriptions, not backend
   indexes or independent copied positions. Every slot,
   including initial stdio, is replaceable. Dup2 atomically replaces a validated

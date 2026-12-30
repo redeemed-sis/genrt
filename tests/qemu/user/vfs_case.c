@@ -1,6 +1,8 @@
 #include "artifact_marker.h"
 #include "syscall.h"
 #include <stdio.h>
+#include <limits.h>
+#include <stdlib.h>
 #include <stddef.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -105,10 +107,24 @@ static int entry(int fd, const char *name, long cookie, int type) {
 
 static int paths(void) {
     char cwd[128], tiny[2] = {'x', 'y'};
+    static char resolved[PATH_MAX];
     CHECK(FAILS(rmdir(A), EBUSY) && FAILS(rmdir("/"), EBUSY));
     CHECK(FAILS(mkdir(A "/.", 0), EINVAL) && FAILS(unlink(".."), EINVAL));
     CHECK(FAILS(unlink("/init"), EROFS));
     CHECK(chdir(A "/sub") == 0);
+    CHECK(realpath("./seed", resolved) == resolved && !strcmp(resolved, A "/sub/seed"));
+    char *owned = realpath("..//../mount-b/./sub/..", NULL);
+    CHECK(owned && !strcmp(owned, B));
+    free(owned);
+    CHECK(realpath("/../../", resolved) == resolved && !strcmp(resolved, "/"));
+    CHECK(!realpath("missing/..", NULL) && errno == ENOENT);
+    CHECK(!realpath("seed/..", resolved) && errno == ENOTDIR);
+    CHECK(!realpath("seed/", resolved) && errno == ENOTDIR);
+    CHECK(!realpath("", resolved) && errno == ENOENT);
+    CHECK(genrt_syscall3(SYS_REALPATH, (long)"/", (long)tiny, 1) == -ERANGE);
+    CHECK(tiny[0] == 'x' && tiny[1] == 'y');
+    CHECK(genrt_syscall3(SYS_REALPATH, (long)"/", (long)BAD, 2) == -EFAULT);
+    CHECK(genrt_syscall3(SYS_REALPATH, (long)BAD, (long)resolved, PATH_MAX) == -EFAULT);
     CHECK(getcwd(cwd, sizeof(cwd)) == cwd && strcmp(cwd, A "/sub") == 0);
     CHECK(contents("seed", "seed:a\n") == 0);
     CHECK(FAILS(open(A "/covered", O_RDONLY), ENOENT));
@@ -116,6 +132,8 @@ static int paths(void) {
     CHECK(getcwd(cwd, sizeof(cwd)) && strcmp(cwd, B) == 0);
     CHECK(contents("dynamic", "dynamic:b\n") == 0);
     CHECK(chdir("../mount-a") == 0);
+    CHECK(genrt_syscall2(SYS_GETCWD, (long)cwd, sizeof(cwd)) == (long)sizeof(A));
+    CHECK(!strcmp(cwd, A));
     CHECK(FAILS(open("missing/../dynamic", O_RDONLY), ENOENT));
     CHECK(FAILS(open("dynamic/..", O_RDONLY), ENOTDIR));
     CHECK(FAILS(open("dynamic/", O_RDONLY), ENOTDIR));
@@ -124,6 +142,8 @@ static int paths(void) {
     CHECK(getcwd(cwd, sizeof(cwd)) && strcmp(cwd, A) == 0);
     CHECK(genrt_syscall2(SYS_GETCWD, (long)tiny, sizeof(tiny)) == -ERANGE);
     CHECK(tiny[0] == 'x' && tiny[1] == 'y');
+    CHECK(genrt_syscall3(SYS_REALPATH, (long)"/", (long)tiny, sizeof(tiny)) == 2);
+    CHECK(tiny[0] == '/' && tiny[1] == '\0');
     CHECK(genrt_syscall2(SYS_GETCWD, (long)BAD, sizeof(cwd)) == -EFAULT);
     CHECK(FAILS(open("", O_RDONLY), ENOENT) && FAILS(open(BAD, O_RDONLY), EFAULT));
     CHECK(FAILS(open("must-not-create", O_CREAT | O_DIRECTORY, 0644), EINVAL));

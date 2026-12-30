@@ -104,6 +104,11 @@ together after changing these constants. The target
 `sys/syslimits.h` overlay replaces generic Picolibc defaults; the cached
 upstream sysroot is not modified.
 
+The [realpath adapter](../../user/c/common/realpath.c) uses that same
+`PATH_MAX` for both destination modes. The native test compiles against
+the target headers with a mock syscall and tracked allocations. QEMU uses
+the production TLSF allocator and kernel lookup.
+
 Picolibc 1.8.12 declares both temporary creation functions but does not
 define mkdtemp. Its mkstemp probes with a separate read-only open and
 miscounts placeholders after a prefix. The [genrt adapter](../../user/c/common/temporary.c)

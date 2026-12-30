@@ -19,7 +19,7 @@ const AARCH64_USER_CRT0: &str = "user/c/aarch64/crt0.S";
 const AARCH64_USER_INCLUDE_DIR: &str = "user/c/aarch64/include";
 const USER_COMMON_INCLUDE_DIR: &str = "user/c/include";
 const TLSF_SOURCE: &str = "user/c/third_party/tlsf/tlsf.c";
-const USER_SUPPORT_SOURCES: [&str; 11] = [
+const USER_SUPPORT_SOURCES: [&str; 12] = [
     "user/c/common/start.c",
     "user/c/common/parse.c",
     "user/c/common/unistd.c",
@@ -27,6 +27,7 @@ const USER_SUPPORT_SOURCES: [&str; 11] = [
     "user/c/common/config.c",
     "user/c/common/time.c",
     "user/c/common/path.c",
+    "user/c/common/realpath.c",
     "user/c/common/temporary.c",
     "user/c/common/directory.c",
     "user/c/common/malloc.c",
@@ -334,6 +335,7 @@ fn check_user_support() -> Result<()> {
         ("init", false),
         ("identity", false),
         ("config", false),
+        ("realpath", false),
         ("rtbench", true),
         ("time", false),
         ("temporary", false),
@@ -346,7 +348,7 @@ fn check_user_support() -> Result<()> {
         "YMODEM host interoperability and error paths",
     )?;
     println!(
-        "userspace support, init/fstab, system configuration, shell input/redirection, rtbench, clock, temporary creation and allocator host tests passed"
+        "userspace support, init/fstab, system configuration, realpath, shell input/redirection, rtbench, clock, temporary creation and allocator host tests passed"
     );
     Ok(())
 }
@@ -414,9 +416,11 @@ fn check_user_host_program(directory: &Path, name: &str, wrap_write: bool) -> Re
             "user/c/common/identity.c",
         ]);
     }
-    if name == "config" {
+    if matches!(name, "config" | "realpath") {
         // Exercise the real target selectors and limits, not the host libc's.
-        // Only the SVC transport and errno storage are substituted.
+        if name == "realpath" {
+            compiler.args(["-Dmalloc=test_malloc", "-Dfree=test_free"]);
+        }
         compiler
             .args([
                 "-I",
@@ -424,9 +428,9 @@ fn check_user_host_program(directory: &Path, name: &str, wrap_write: bool) -> Re
                 "-I",
                 AARCH64_USER_INCLUDE_DIR,
                 "-D__PICOLIBC_ERRNO_FUNCTION=test_errno",
-                "user/c/common/config.c",
-                "-isystem",
             ])
+            .arg(format!("user/c/common/{name}.c"))
+            .arg("-isystem")
             .arg(&crate::picolibc::prepare()?.headers);
     }
     if name == "rtbench" {

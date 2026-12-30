@@ -56,6 +56,14 @@ fn copy_path(ptr: usize) -> Result<Vec<u8>, Errno> {
     user::copy_path_cstr_from_user(ptr).map_err(path_copy_errno)
 }
 
+fn copy_path_out(path: &[u8], destination: usize, capacity: usize) -> Result<usize, Errno> {
+    let _copy = PreemptGuard::enter();
+    user::copy_cstr_to_user(destination, path, capacity).map_err(|error| match error {
+        user::UserCopyError::TooLarge => errno::ERANGE,
+        _ => copy_errno(error),
+    })
+}
+
 /// Snapshot the actual base, not its pathname. Absolute lookups never consult
 /// the descriptor table, even when the caller supplied an invalid descriptor.
 fn path_base(dirfd: isize, path: &[u8]) -> Result<Location, Errno> {
@@ -121,6 +129,16 @@ fn execute(context: &mut ActiveContext<'_>, request: SyscallRequest) -> Result<u
     match request.number() {
         SYS_FSTAT | SYS_FSTATAT | SYS_FACCESSAT => metadata::query(request),
         SYS_PATHCONF => pathconf(request),
+        SYS_GETCWD => {
+            let cwd = process::current_cwd_dir()?.path()?;
+            copy_path_out(&cwd, request.arg(0), request.arg(1))
+        }
+        SYS_REALPATH => {
+            let path = copy_path(request.arg(0))?;
+            let base = path_base(AT_FDCWD, &path)?;
+            let name = namespace()?.realpath(base, &path)?;
+            copy_path_out(&name, request.arg(1), request.arg(2))
+        }
         SYS_TTYNAME => ttyname(request.arg(0), request.arg(1), request.arg(2)),
         SYS_POLL => super::poll::poll(request.arg(0), request.arg(1), request.arg(2)),
         SYS_UMASK => Ok(process::current_umask(Some(request.arg(0) as u32))? as usize),

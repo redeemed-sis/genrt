@@ -2,6 +2,7 @@
 #include "directory_case.h"
 #include <limits.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <genrt/errno.h>
 #include <string.h>
 #include <sys/mount.h>
@@ -59,6 +60,7 @@ static void boot_mount_policy(int writing) {
     check(waitpid(initializer, &init_status, 0) == initializer
           && WIFEXITED(init_status) && WEXITSTATUS(init_status) == 0, subject);
     /* The covered directory and cwd remain valid rather than being rewritten. */
+    check(!realpath(".", NULL) && errno == ENOENT, subject);
     check(fpathconf(covered, _PC_NAME_MAX) == NAME_MAX
           && pathconf("/mnt/disk", _PC_PATH_MAX) == PATH_MAX, subject);
     check(fstat(covered, &current) == 0 && current.st_dev == lower.st_dev
@@ -158,13 +160,21 @@ static void runtime_mounts(int writing) {
         }
         check(successes == 1, subject);
     }
-    struct stat first, second, file;
+    struct stat first, second, file, again;
     check(stat("/mnt/disk", &first) == 0 && stat(target, &second) == 0
           && first.st_dev != second.st_dev && first.st_blocks > 0 && first.st_size == 0
           && S_ISDIR(second.st_mode) && access(target, R_OK | X_OK) == 0
           && stat("/mnt/disk/extra/SEED.TXT", &file) == 0 && file.st_dev == second.st_dev
           && file.st_size == 16 && !(file.st_mode & 0222)
           && access("/mnt/disk/EXTRA/seed.txt", W_OK) == -1 && errno == EROFS, subject);
+    char *resolved = realpath("/mnt/disk/extra/SEED.TXT", NULL);
+    check(resolved && !strcmp(resolved, "/mnt/disk/EXTRA/seed.txt")
+          && !stat(resolved, &again) && again.st_dev == file.st_dev
+          && again.st_ino == file.st_ino, subject);
+    free(resolved);
+    resolved = realpath("/mnt/disk/extra/../", NULL);
+    check(resolved && !strcmp(resolved, "/mnt/disk"), subject);
+    free(resolved);
     check(mount(source, target, "vfat", MS_RDONLY, NULL) == -GENRT_EBUSY
           && (open("/mnt/disk/EXTRA/new.txt", O_CREAT | O_WRONLY, 0644) == -1 && errno == EROFS), subject);
     gtrt_pass(PRODUCER, subject);
@@ -268,6 +278,12 @@ static void writable_io(int writing) {
           && full.st_blocks * 512 == ((6001 + full.st_blksize - 1) / full.st_blksize) * full.st_blksize
           && access(path, R_OK | W_OK) == 0 && access(path, X_OK) == -1 && errno == EACCES
           && fsync(fd) == 0 && close(fd) == 0, subject);
+    static char resolved[PATH_MAX];
+    check(realpath("/mnt/disk/LONGFI~1.BIN", resolved) == resolved
+          && !strcmp(resolved, path) && !stat(resolved, &changed)
+          && changed.st_dev == full.st_dev && changed.st_ino == full.st_ino
+          && realpath("/mnt/disk/long FILENAME.BIN", resolved) == resolved
+          && !strcmp(resolved, path), subject);
     fd = open(path, O_RDONLY);
     check(fd >= 3 && read_pattern(fd, 6001) && close(fd) == 0, subject);
     int append = open(path, O_WRONLY | O_APPEND);

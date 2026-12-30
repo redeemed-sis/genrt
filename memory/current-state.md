@@ -416,7 +416,7 @@ accepted ADRs remain authoritative when details differ.
 - The syscall ABI supports `openat`, `read`, `write`, `close`, `dup`, `dup2`,
   `fsync`, `lseek`, `getdents64`, `mount`, `mkdirat`, `unlinkat`, `fcntl`,
   `renameat`, `truncate`, `ftruncate`, `sync`, `umount`, `poll`, `umask`,
-  `uname`, `sethostname`, `sysconf`, `pathconf`, `ttyname`,
+  `uname`, `sethostname`, `sysconf`, `pathconf`, `ttyname`, `realpath`,
   `fstat`, `fstatat`, `faccessat`, `chdir`, `getcwd`, `brk`, `fork`, `execve`, `waitpid`, `sched_setforkaffinity`,
   `sched_getaffinity`, `clock_gettime`, `clock_getres`, `clock_nanosleep`,
   Linux-shaped `reboot`, and `exit` with negative errno returns. Restart and
@@ -578,6 +578,10 @@ accepted ADRs remain authoritative when details differ.
   See [ADR-0067](decisions/ADR-0067-resident-fat-and-canonical-file-handles.md),
   [driver-owned timeouts](decisions/ADR-0068-driver-owned-storage-timeouts.md),
   and the [library comparison](../tests/storage/fat-poc/README.md).
+- [`realpath`](decisions/ADR-0115-realpath.md) resolves existing paths
+  through the VFS and returns visible canonical names without opening a
+  descriptor or changing cwd. The caller supplies `PATH_MAX` bytes or
+  requests an owned string with a NULL destination.
 - Processes have bounded FD tables and mount-aware cwd references. All 32 slots
   refer to VFS descriptions. Initial stdio uses three independent opens of
   `/dev/console` (5:1). Open and dup select the lowest free slot;

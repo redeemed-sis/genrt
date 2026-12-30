@@ -125,6 +125,15 @@ descriptor exhaustion, path lengths, errno and short buffers.
 `storage-contract` queries a covered directory and a live FAT32 mount
 without changing the position of an open file.
 
+For [canonical paths](../kernel/src/fs/README.md#canonical-paths), kernel
+host tests check search permissions, hidden bindings, FAT aliases, the
+exact path limit and longer descendants after rename. The native adapter
+test checks caller-owned storage, allocation failure and cleanup on error.
+Run `vfs-contract` for ordered traversal and usercopy, `userspace-contract`
+for descriptor exhaustion and `storage-contract` for nested mounts and
+canonical FAT names. The storage guest checks device and inode identity
+after a fresh lookup of the returned path.
+
 [devfs](../kernel/src/fs/README.md#device-nodes) is covered by three QEMU contracts.
 `userspace-contract` boots diskless and checks that `/dev` is a
 distinct filesystem containing `console` and `uart0` character nodes.

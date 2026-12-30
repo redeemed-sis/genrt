@@ -130,6 +130,18 @@ directory identity, and successful `execve` preserves it. Relative `open`,
 `chdir`, and `execve` paths are resolved component by component from cwd. The pathname ABI is
 bounded by `GENRT_PATH_MAX = 4096` bytes excluding NUL.
 
+## Canonical paths
+
+`SYS_REALPATH` (49) takes an existing NUL-terminated pathname in x0, a
+writable destination in x1 and its capacity in bytes in x2. It returns
+the number of bytes written including NUL or negative errno. The input
+and canonical output each allow `GENRT_PATH_MAX` bytes excluding NUL.
+Longer names fail with `-ENAMETOOLONG`. A short capacity (including zero)
+gives `-ERANGE`; an inaccessible range gives `-EFAULT`. The kernel checks
+the entire result before writing. There is no size probe: the
+[libc adapter](../common/README.md#canonical-paths) supplies the buffer
+even for `realpath(path, NULL)`.
+
 ## Terminal identification
 
 `SYS_TTYNAME` (48) takes the descriptor in x0, destination in x1 and

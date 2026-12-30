@@ -168,31 +168,16 @@ fn traversal_mount_parent_relative_directory_and_conflicts() {
     let (mut ns, a, _) = fixture();
     let sub = resolve(&ns, ns.root(), b"/m/sub").unwrap();
     assert_eq!(
-        resolve(&ns, sub.clone(), b"..//../n/./dynamic")
-            .unwrap()
-            .path()
-            .unwrap(),
+        ns.realpath(sub.clone(), b"..//../n/./dynamic").unwrap(),
         b"/n/dynamic"
     );
+    assert_eq!(ns.realpath(sub, b"/../../m/../hello").unwrap(), b"/hello");
     assert_eq!(
-        resolve(&ns, sub, b"/../../m/../hello")
-            .unwrap()
-            .path()
-            .unwrap(),
-        b"/hello"
-    );
-    assert!(matches!(
-        resolve(&ns, ns.root(), b"/missing/../hello"),
+        ns.realpath(ns.root(), b"/missing/../hello"),
         Err(errno::ENOENT)
-    ));
-    assert!(matches!(
-        resolve(&ns, ns.root(), b"/hello/../m"),
-        Err(errno::ENOTDIR)
-    ));
-    assert!(matches!(
-        resolve(&ns, ns.root(), b"/m/dynamic/"),
-        Err(errno::ENOTDIR)
-    ));
+    );
+    assert_eq!(ns.realpath(ns.root(), b"/hello/../m"), Err(errno::ENOTDIR));
+    assert_eq!(ns.realpath(ns.root(), b"/m/dynamic/"), Err(errno::ENOTDIR));
     assert_eq!(
         ns.mount(b"/m", Arc::new(TestFs::new("c"))),
         Err(errno::EBUSY)
@@ -288,6 +273,10 @@ fn runtime_mount_keeps_old_locations_and_rejects_stale_publication() {
     assert!(!ns.attach(stale_child, root(Vec::new())).unwrap());
     assert_eq!(read(old_file, 16, true), b"old");
     assert!(resolve(&ns, cwd.clone(), b"old").is_ok());
+    // The pinned cwd still works, but its old spelling names the overmount.
+    assert_eq!(ns.realpath(cwd.clone(), b"."), Err(errno::ENOENT));
+    assert_eq!(ns.realpath(cwd.clone(), b"old"), Err(errno::ENOENT));
+    assert_eq!(ns.realpath(cwd, b"../m/dynamic").unwrap(), b"/m/dynamic");
     assert!(matches!(
         resolve(&ns, ns.root(), b"/m/old"),
         Err(errno::ENOENT)
@@ -689,6 +678,20 @@ fn no_create_side_effect_for_invalid_directory_flags_or_overlong_canonical_path(
     let a = Arc::new(TestFs::new("a"));
     ns.mount(&long, a.clone()).unwrap();
     let cwd = resolve(&ns, ns.root(), &long).unwrap();
+    let exact = [long.as_slice(), b"/x"].concat();
+    open(
+        &ns,
+        &exact,
+        OpenFlags {
+            create_mode: Some(0o644),
+            ..flags()
+        },
+    );
+    assert_eq!(ns.realpath(cwd.clone(), b"x").unwrap(), exact);
+    assert_eq!(
+        ns.realpath(cwd.clone(), b"dynamic"),
+        Err(errno::ENAMETOOLONG)
+    );
     let op = super::fd::open(
         &ns,
         cwd,
@@ -700,7 +703,7 @@ fn no_create_side_effect_for_invalid_directory_flags_or_overlong_canonical_path(
         },
     );
     assert!(matches!(op, Err(errno::ENAMETOOLONG)));
-    assert_eq!(a.creates(), 0);
+    assert_eq!(a.creates(), 1);
 }
 
 #[test]

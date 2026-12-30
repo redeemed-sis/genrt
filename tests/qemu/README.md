@@ -47,6 +47,8 @@ remain uninstrumented and reject diagnostic kernel markers.
   startup and a controlled C supervisor. Test-only mounts exercise generated
   and writable files, mount-root `..`, cwd, bounded transfers, shared fork
   offsets, exec persistence, cleanup, concurrent access, and blocking I/O.
+  The path checks exercise both `realpath` destination modes, ordered
+  component errors, root traversal, short buffers, user faults and stable cwd.
   The `umask` step checks effective modes through stat, fork isolation,
   failed and successful exec, sbase-style mkdir and read-only rejection.
   The `devfs` case uses a character rendezvous and a read-only block fixture.
@@ -113,6 +115,9 @@ remain uninstrumented and reject diagnostic kernel markers.
   and starts without the file on the second.
   Configuration queries cover the original directory under a mount,
   FAT32 traversal, an unchanged file offset and an unlinked file description.
+  `realpath` rejects the covered cwd and resolves nested FAT roots,
+  long names, case variants and 8.3 aliases. Stat of the returned path
+  must match the original device and inode.
   `file-lifecycle` exercises unlink with duplicate and inherited descriptors,
   immediate name reuse, moved cwd and directory descriptors, open destination
   replacement during cross-CPU lookup, zero extension and global sync.
@@ -187,7 +192,8 @@ remain uninstrumented and reject diagnostic kernel markers.
   read-ahead, rewind, ownership, raw and public directory-relative calls.
   The descriptor cases check `isatty`, `ttyname` and `ttyname_r` across
   dup, dup2, fork, exec, redirection, closed/reused slots and a full FD
-  table. `raw-descriptors` verifies terminal identity before, during and
+  table. `realpath` also runs with every descriptor occupied.
+  `raw-descriptors` verifies terminal identity before, during and
   after raw ownership, exact and short buffers, terminal redirection,
   exclusive raw acquisition, readiness, silent poll timeout, EAGAIN, shared
   alias lifetime and cleanup on fork, exec, exit or fault.

@@ -85,6 +85,28 @@ Only the public path buffer count includes the trailing NUL. These bounds
 do not imply every spelling is legal or every new path fits after prefixing
 the directory's current absolute name.
 
+### Canonical paths
+
+[`realpath`](vfs.rs) uses the same component walk and directory search
+checks as `stat`. It pins the resulting location, then takes the sleepable
+topology lease to check visibility and reconstruct the path. Ascending from
+a mounted root uses the covered name and skips to its parent. Ascending
+through a directory hidden by a newer mount instead fails with `ENOENT`.
+For relative input, even parents above cwd must be searchable by the
+absolute result; otherwise `realpath` fails with `EACCES`.
+No second lookup, backend open, FD slot or cwd change is needed.
+
+For example, after `chdir("/mnt/disk")` and an overmount at that path,
+`getcwd()` can still describe the pinned directory as `/mnt/disk`.
+`realpath(".")` fails because a fresh absolute lookup would enter a
+different filesystem. `realpath("..")` can still return `/mnt`, and
+`realpath("/mnt/disk")` names the newly mounted root.
+
+Both calls build names from dentry links and copy out only after releasing
+the lease. `realpath` also rejects a detached binding or a canonical name
+too long to use as an input path. Concurrent namespace changes may invalidate
+a returned name. See [ADR-0115](../../../memory/decisions/ADR-0115-realpath.md).
+
 Mount and node identity is filesystem-independent outside backend adapters.
 Runtime ELF execution uses ordinary read-only Open, Stat and Read operations;
 backends expose neither executable-image callbacks nor permanent file slices.
@@ -502,7 +524,8 @@ active transfers still pin the original inode. Removing or replacing a
 directory still requires it to be empty and unpinned; mountpoints stay busy.
 
 Rename holds the sleepable topology lease across both parent walks and
-publication. This excludes mount attachment, other moves and getcwd snapshots.
+publication. This excludes mount attachment, other moves and path reconstruction
+by getcwd and realpath.
 The filesystem lease serializes lookup of either leaf with the mutation.
 Moving a directory updates one binding, so cwd, open directory descriptors,
 descendants and mount crossings follow it. No spinlock covers disk I/O.

@@ -98,28 +98,26 @@ impl Location {
         self.dentry.inode.node()
     }
 
+    // At a mounted root the name belongs to the covered dentry, but the
+    // next location is its parent, never the hidden mountpoint itself.
+    fn ascend(&mut self) -> Option<Arc<Link>> {
+        if Arc::ptr_eq(&self.dentry, &self.mount.root) {
+            *self = self.mount.covered.clone()?;
+        }
+        let link = self.dentry.link()?;
+        self.dentry = link.parent.clone();
+        Some(link)
+    }
+
     fn parent(&self) -> Option<Location> {
-        let binding = if Arc::ptr_eq(&self.dentry, &self.mount.root) {
-            self.mount.covered.as_ref()?
-        } else {
-            self
-        };
-        Some(Location {
-            mount: binding.mount.clone(),
-            dentry: binding.dentry.link()?.parent.clone(),
-        })
+        let mut current = self.clone();
+        current.ascend()?;
+        Some(current)
     }
 
     fn components(&self) -> impl Iterator<Item = Arc<Link>> {
         let mut current = self.clone();
-        core::iter::from_fn(move || {
-            if Arc::ptr_eq(&current.dentry, &current.mount.root) {
-                current = current.mount.covered.clone()?;
-            }
-            let link = current.dentry.link()?;
-            current.dentry = link.parent.clone();
-            Some(link)
-        })
+        core::iter::from_fn(move || current.ascend())
     }
 
     /// Reconstruct the namespace path from pinned ancestry in task context.
@@ -128,13 +126,16 @@ impl Location {
     /// # Errors
     /// ENOMEM for path allocation failure; ENOENT after unlink.
     pub(crate) fn path(&self) -> Result<Vec<u8>, Errno> {
-        self.mount.topology.with(|_| {
-            let mut links = self.components().peekable();
-            if !Arc::ptr_eq(&self.dentry, &self.mount.root) && links.peek().is_none() {
-                return Err(errno::ENOENT);
-            }
-            build_path(links, true)
-        })
+        self.mount.topology.with(|_| self.path_locked())
+    }
+
+    // The caller holds the sleepable topology lease, not the table lock.
+    fn path_locked(&self) -> Result<Vec<u8>, Errno> {
+        let mut links = self.components().peekable();
+        if !Arc::ptr_eq(&self.dentry, &self.mount.root) && links.peek().is_none() {
+            return Err(errno::ENOENT);
+        }
+        build_path(links, true)
     }
 
     // Called under topology ownership only when publishing a new name.
@@ -274,6 +275,38 @@ impl Namespace {
     pub(super) fn resolve_query(&self, base: Location, path: &[u8]) -> Result<Location, Errno> {
         self.walk(base, path, OpenFlags::default(), true)
             .map(|(location, _)| location)
+    }
+
+    /// Resolve an existing object and report its visible namespace spelling.
+    /// # Arguments
+    /// * `base` - Pinned cwd for a relative lookup.
+    /// * `path` - Components to traverse in order, without a trailing NUL.
+    /// # Returns
+    /// Absolute path bytes excluding NUL. Task context; allocates and may
+    /// sleep during lookup or while acquiring the topology lease.
+    /// # Errors
+    /// Lookup and allocation errors, `ENOENT` for hidden or detached entries,
+    /// `ENAMETOOLONG` if the canonical path exceeds the public limit.
+    pub(super) fn realpath(&self, base: Location, path: &[u8]) -> Result<Vec<u8>, Errno> {
+        let target = self.resolve_query(base, path)?;
+        self.root.mount.topology.with(|_| {
+            // A relative walk can skip parents that an absolute lookup must
+            // search. Check them and the byte budget before building the path.
+            let crossings = self.mounts.lock().crossings();
+            let mut at = target.clone();
+            let mut remaining = GENRT_PATH_MAX;
+            loop {
+                if crossings.covering(&at, at.node()).is_some() {
+                    return Err(errno::ENOENT);
+                }
+                let Some(link) = at.ascend() else { break };
+                remaining = remaining
+                    .checked_sub(link.name.len() + 1)
+                    .ok_or(errno::ENAMETOOLONG)?;
+                at.dentry.inode.check_search()?;
+            }
+            target.path_locked()
+        })
     }
 
     fn walk(
