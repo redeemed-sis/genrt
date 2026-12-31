@@ -2,7 +2,7 @@
 
 Use `recv [-d DEVICE] NEW_PATH` to upload one file and `send [-d DEVICE] PATH`
 to download one file. Both default to `/dev/uart0`. Select another registered
-raw UART with e.g. `send -d /dev/uart1 /etc/banner` if present. The tools
+raw UART with e.g. `send -d /dev/uart1 /etc/hostname` if present. The tools
 check the opened character device family before sending any protocol bytes.
 A regular file or `/dev/console` selected with `-d` fails with `UART unavailable`
 before the first protocol byte. The current boards expose only `/dev/uart0`.
@@ -40,7 +40,7 @@ picocom -b 115200 --flow n \
    with status 2. genrt then times out waiting for the receiver (`-110`).
    Wait for the shell prompt and repeat step 2; the source file is unchanged.
 3. On the host compare `sha256sum upload.bin /path/to/upload.bin` and
-   `wc -c upload.bin /path/to/upload.bin`. Likewise `send /etc/banner`
+   `wc -c upload.bin /path/to/upload.bin`. Likewise `send /etc/hostname`
    reads from initramfs. A supported static genrt ELF uploaded to DATA can be
    invoked with its arguments by absolute path in the running shell. For a
    program taking no arguments use e.g. `taskset 0 /mnt/disk/DATA/program`:

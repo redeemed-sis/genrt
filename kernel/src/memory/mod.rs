@@ -223,10 +223,10 @@ pub(crate) fn init(boot: &'static BootInfo) -> Result<()> {
     for region in &metadata.phys_regions[..metadata.phys_region_count] {
         match region.kind {
             RegionKind::Usable => {
-                crate::debug!("memory: usable region {:?}", region.range);
+                crate::debug!("memory: usable region {}", region.range);
             }
             RegionKind::Reserved => {
-                crate::debug!("memory: reserved region {:?}", region.range);
+                crate::debug!("memory: reserved region {}", region.range);
             }
             RegionKind::Mmio => {}
         }
@@ -234,7 +234,7 @@ pub(crate) fn init(boot: &'static BootInfo) -> Result<()> {
 
     for range in usable {
         crate::debug!(
-            "memory: usable pages {:?} frames={}",
+            "memory: usable pages {} frames={}",
             range,
             range.frame_count()
         );
@@ -249,7 +249,6 @@ pub(crate) fn init(boot: &'static BootInfo) -> Result<()> {
         // rest of the kernel starts using heap-backed containers. Ownership is
         // transferred to the heap subsystem even though `usable_ranges()`
         // continues to describe the broader immutable usable RAM set.
-        crate::debug!("memory: allocating bootstrap heap from frame allocator");
         let bootstrap_heap_range = runtime
             .allocator
             .alloc_contiguous(KERNEL_HEAP_BOOTSTRAP_SIZE / PAGE_SIZE, PAGE_SIZE)
@@ -258,38 +257,37 @@ pub(crate) fn init(boot: &'static BootInfo) -> Result<()> {
         runtime.initialized = true;
         bootstrap_heap_range
     };
-    crate::debug!(
-        "memory: bootstrap heap allocated {:?}",
-        bootstrap_heap_range
-    );
+
     metadata.heap_range = Some(bootstrap_heap_range);
     let usable_range_count = metadata.usable_range_count;
 
-    crate::debug!("memory: initializing linked_list_allocator heap");
     let bootstrap_heap_va = phys_to_kernel_va(bootstrap_heap_range.start);
     kernel_heap::init_heap(
         bootstrap_heap_va,
         bootstrap_heap_range.end - bootstrap_heap_range.start,
     )
     .map_err(MemoryError::HeapInit)?;
-    crate::debug!("memory: running heap smoke tests");
     kernel_heap::run_heap_smoke_tests().map_err(MemoryError::HeapSmokeTest)?;
     crate::debug!("memory: heap smoke tests completed");
     MEMORY_METADATA
         .publish(metadata)
         .unwrap_or_else(|_| panic!("memory: metadata published twice"));
 
-    crate::info!(
-        "memory: initialized usable_ranges={} free_frames={} heap_kib={} heap_phys_range={:?} heap_virt_range={:?}",
-        usable_range_count,
-        free_frame_count().unwrap_or(0),
-        KERNEL_HEAP_BOOTSTRAP_SIZE / 1024,
-        bootstrap_heap_range,
+    crate::debug!("heap: pa={bootstrap_heap_range}");
+    crate::debug!(
+        "heap: va={}",
         VirtRange {
             start: bootstrap_heap_va,
-            end: bootstrap_heap_va + (bootstrap_heap_range.end - bootstrap_heap_range.start),
+            end: bootstrap_heap_va + KERNEL_HEAP_BOOTSTRAP_SIZE,
         }
     );
+    crate::info!(
+        "memory: {} free pages ({} KiB each), {} MiB kernel heap",
+        free_frame_count().unwrap_or(0),
+        PAGE_SIZE / 1024,
+        KERNEL_HEAP_BOOTSTRAP_SIZE / (1024 * 1024)
+    );
+    crate::debug!("memory: {usable_range_count} usable ranges");
     Ok(())
 }
 
@@ -517,7 +515,7 @@ fn run_allocator_self_check(
     let second = allocator.alloc_frame().ok_or(MemoryError::NoUsableRam)?;
     let third = allocator.alloc_frame().ok_or(MemoryError::NoUsableRam)?;
 
-    crate::debug!("memory: self-check alloc frames {first}, {second}, {third}");
+    crate::debug!("memory: self-check alloc frames {first:#018x}, {second:#018x}, {third:#018x}");
 
     allocator.free_frame(third);
     allocator.free_frame(second);

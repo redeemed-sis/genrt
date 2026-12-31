@@ -236,8 +236,8 @@ def run(args, out):
             digest_result = digest(artifact)
             print(f"artifact {artifact}: sha256={digest_result[1]}")
         entries = set(host(["cpio", "-it", "--quiet", "-F", archive], repo).decode().splitlines())
-        if not {"bin/send", "bin/recv", "bin/poweroff", "etc/banner", "etc/fstab"} <= entries:
-            raise OSError("initramfs lacks transfer utilities, poweroff, banner, or fstab")
+        if not {"bin/send", "bin/recv", "bin/poweroff", "etc/hostname", "etc/fstab"} <= entries:
+            raise OSError("initramfs lacks transfer utilities, poweroff, hostname, or fstab")
         host(["cargo", "xtask", "disk-create", "--layout", "examples/storage/disk.toml",
               "--size-mib", "256", "--output", disk], repo, timeout=180)
         table = json.loads(host(["sfdisk", "--json", disk], repo))["partitiontable"]
@@ -285,7 +285,7 @@ def run(args, out):
             return dest
 
         uploads["poweroff"] = archived("bin/poweroff")
-        banner = archived("etc/banner")
+        hostname = archived("etc/hostname")
         recovered = sources / "recover.bin"
         recovered.write_bytes(pattern[:128])
 
@@ -331,7 +331,7 @@ def run(args, out):
                 phase = f"lrzsz download {name}"
                 send(f"{DATA}/{name}", source)
             phase = "readonly initramfs download"
-            send("/etc/banner", banner)
+            send("/etc/hostname", hostname)
 
             for phase, path, metadata in (
                 ("no clobber", f"{DATA}/p129.bin", b"peer.bin\0" b"1"),

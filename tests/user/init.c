@@ -167,13 +167,11 @@ int main(void) {
         CHECK(init_program_main() == 1 && mounts == 2 && executed == 1 && closed == 1);
         CHECK(warnings == (failures == 3 ? 2u : 1u) && stderr_only);
         CHECK(strcmp(mounted[0], "/mnt/disk") == 0 && strcmp(mounted[1], "/mnt/disk/DATA") == 0);
-        unsigned warning_index = 0;
         if (failures & 1)
-            CHECK(strcmp(warning_text[warning_index++],
-                         "init: warning: /etc/fstab:1 mount /dev/disk0p1 on /mnt/disk failed (-5)\n") == 0);
+            CHECK(strstr(warning_text[0], "/etc/fstab:1: /dev/disk0p1 on /mnt/disk: "));
         if (failures & 2)
-            CHECK(strcmp(warning_text[warning_index],
-                         "init: warning: /etc/fstab:2 mount /dev/disk0p2 on /mnt/disk/DATA failed (-5)\n") == 0);
+            CHECK(strstr(warning_text[warnings - 1], "/etc/fstab:2: /dev/disk0p2 on /mnt/disk/DATA: "));
+        for (unsigned i = 0; i < warnings; i++) CHECK(strstr(warning_text[i], strerror(EIO)));
     }
     reset(""); read_error = 1;
     CHECK(init_program_main() == 1 && closed == 1 && executed == 0);

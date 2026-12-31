@@ -5,7 +5,7 @@
   is vendored as the unmodified [tag tarball](https://codeload.github.com/picolibc/picolibc/tar.gz/refs/tags/1.8.12)
   in `picolibc-1.8.12.tar.gz`. SHA-256:
   `910a28f42f67b5b136c6b8793d89876b21aa80ae8406df77644422da6e772e8a`.
-  [COPYING.picolibc](../../initramfs/etc/PICOLIBC-LICENSE) is shipped in both
+  [COPYING.picolibc](../../initramfs/usr/share/licenses/PICOLIBC-LICENSE) is shipped in both
   production images. Clang builds the archive; AArch64 libgcc supplies
   compiler helpers only. No target Linux headers, CRT or libc are linked.
 
@@ -36,8 +36,8 @@ together.
 The [source archive](https://dl.suckless.org/sbase/sbase-0.1.tar.gz) is
 vendored unchanged. Its [published SHA-256](https://dl.suckless.org/sbase/sha256sums.txt)
 is `86f6bb67bcc7df3ba7a3f11da72eaeb2cf58c23e9a35a7dbcd316395d934c634`.
-The [MIT notice and credits](../../initramfs/etc/SBASE-LICENSE) must match
-the archive byte for byte. [Additional notices](../../initramfs/etc/SBASE-NOTICES)
+The [MIT notice and credits](../../initramfs/usr/share/licenses/SBASE-LICENSE) must match
+the archive byte for byte. [Additional notices](../../initramfs/usr/share/licenses/SBASE-NOTICES)
 retain per-file terms from libutf, libutil and headers.
 [xtask](../../../tools/xtask/src/sbase.rs) extracts
 it offline, applies the following patches with no fuzz in a fresh tree,

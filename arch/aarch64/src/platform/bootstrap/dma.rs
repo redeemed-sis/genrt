@@ -84,10 +84,8 @@ pub(super) fn init(r: DmaResources, device: DmaDevice, allowed: u32) -> Result<(
     // Boot actions remain installed for the controller lifetime, including
     // while no client has leased a particular channel.
     let engine = engine.install()?;
-    kernel::info!(
-        "dma: firmware={allowed:#x} permitted={mask:#x} registered={}",
-        engine.channels().len()
-    );
+    kernel::debug!("dma: firmware={allowed:#x}, permitted={mask:#x}");
+    kernel::info!("dma: {} channels registered", engine.channels().len());
     #[cfg(feature = "dma-test")]
     diagnostics::run(engine)?;
     Ok(())

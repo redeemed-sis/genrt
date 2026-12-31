@@ -48,11 +48,12 @@ rm /mnt/disk/DATA/logs/test.txt
 rmdir /mnt/disk/DATA/logs
 ```
 
-The commands accept one absolute or relative path. Removing an open regular
-file frees its name immediately. Its descriptors still work, even if a new
-file takes that name. Directories must be empty and not in use; cwd and
-mountpoints are protected. There is no recursive removal. Close is not a
-durability guarantee: call fsync on the parent directory or sync before reboot.
+Removing an open regular file frees its name immediately. Its descriptors
+still work, even if a new file takes that name. The kernel removes only
+empty directories that are not in use; cwd and mountpoints are protected.
+The [sbase](sbase.md) command `rm -r` walks the tree in userspace.
+Close is not a durability guarantee: call fsync on the parent directory or
+sync before reboot.
 
 ## Boot mount configuration
 

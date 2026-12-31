@@ -84,20 +84,36 @@ const PRODUCTION_THREADS: [sched::StaticThread; 1] = [sched::StaticThread::new(
 /// BSS and platform state initialized and with `boot` resident forever.
 pub extern "C" fn kernel_main(boot: &'static BootInfo) -> ! {
     time::mark_boot();
-    crate::info!("kernel_main entered");
-    crate::info!("bootinfo: arch=aarch64");
+    crate::info!(
+        "{} ({})",
+        identity::PROC_VERSION.trim_end(),
+        option_env!("GENRT_MACHINE").unwrap_or("unknown")
+    );
+    if let Some(platform) = option_env!("GENRT_PLATFORM") {
+        crate::info!("platform: {platform}");
+    }
+    if log::enabled(log::LogLevel::Debug)
+        && let Some(tree) = dtb::runtime()
+        && let Some(root) = tree.fdt().all_nodes().next()
+        && let Some(model) = root.find_property("model").and_then(|p| p.as_str())
+        && !model.is_empty()
+        && model.len() <= 80
+        && model.bytes().all(|b| (b' '..=b'~').contains(&b))
+    {
+        crate::debug!("dtb: model={model}");
+    }
 
     let boot_cpu = cpu::register_boot_cpu()
         .unwrap_or_else(|err| panic!("cpu: failed to register boot CPU: {err:?}"));
-    crate::info!("cpu: registered boot CPU{}", boot_cpu.index());
+    crate::debug!("cpu: boot CPU{}", boot_cpu.index());
     cpu::configure_expected_count(boot.cpu_count as usize)
         .unwrap_or_else(|err| panic!("cpu: invalid boot topology: {err:?}"));
-    crate::info!("cpu: platform expects {} CPU(s)", boot.cpu_count);
+    crate::debug!("cpu: {} configured", boot.cpu_count);
 
     if boot.dtb_pa != 0 {
-        crate::info!("bootinfo: dtb=present size={} bytes", boot.dtb_size);
+        crate::debug!("dtb: pa={:#018x}, {} bytes", boot.dtb_pa, boot.dtb_size);
     } else {
-        crate::info!("bootinfo: dtb=absent");
+        crate::debug!("dtb: absent");
     }
 
     if let Err(err) = memory::init(boot) {
@@ -108,7 +124,7 @@ pub extern "C" fn kernel_main(boot: &'static BootInfo) -> ! {
     if let Err(err) = unsafe { memory::vm::switch_to_runtime_kernel_tables() } {
         panic!("memory: failed to switch to runtime kernel page tables: {err:?}");
     }
-    crate::info!("memory: switched to runtime kernel page tables; TTBR0 cleared");
+    crate::info!("mmu: runtime kernel mappings active");
 
     if let Err(err) = fs::initramfs::mount_from_loader_region() {
         panic!("initramfs: failed to mount loader image: {err:?}");
@@ -133,7 +149,6 @@ pub extern "C" fn kernel_main(boot: &'static BootInfo) -> ! {
         .unwrap_or_else(|err| panic!("cpu: secondary startup failed: {err:?}"));
 
     log_bootstrap_stack_usage("before first thread");
-    crate::info!("sched: irq-return preemptive switching initialized");
     console::enable_tx_irqs();
     // Enters the running thread through architecture trap-frame restore and never returns.
     sched::enter_running_thread()
@@ -229,16 +244,19 @@ fn idle_thread(_arg: sched::ThreadArg) -> usize {
         let now_ms = time::uptime_ms();
         if now_ms.wrapping_sub(last_log_ms) >= 5_000 {
             last_log_ms = now_ms;
-            crate::trace!("idle: alive at {now_ms} ms");
+            crate::trace!("idle: alive");
         }
         core::hint::spin_loop();
     }
 }
 
 fn log_bootstrap_stack_usage(stage: &str) {
+    if !log::enabled(log::LogLevel::Debug) {
+        return;
+    }
     let usage = boot::bootstrap_stack_usage();
-    crate::info!(
-        "boot stack: stage={stage} used={}B unused={}B total={}B low=0x{:x}",
+    crate::debug!(
+        "stack: {stage}: {} B used, {} B free, {} B total, low={:#018x}",
         usage.used_bytes,
         usage.unused_bytes,
         usage.total_bytes,

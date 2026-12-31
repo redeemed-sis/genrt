@@ -2,9 +2,9 @@
 
 #include <sys/types.h>
 #include <errno.h>
+#include <fcntl.h>
 extern char **environ;
 
-#define O_RDONLY 0
 #define SYS_MOUNT 23
 #define open init_test_open
 #define read init_test_read

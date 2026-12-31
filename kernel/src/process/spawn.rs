@@ -103,8 +103,7 @@ fn load_init_image(
     address_space: &mut StagedUserAddressSpace,
 ) -> Result<(UserElfImage, OwnedUserStack, usize), ProcessError> {
     let image = initramfs::init_file().map_err(ProcessError::Initramfs)?;
-    crate::info!("init: loading /init from initramfs");
-    crate::info!("init: /init size={}", image.len());
+    crate::debug!("init: /init ELF, {} bytes", image.len());
     let mut args = ExecArgs::empty();
     args.push(ExecStringVector::Argv, b"/init".to_vec())
         .map_err(|_| ProcessError::OutOfFrames)?;

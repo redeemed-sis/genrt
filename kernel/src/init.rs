@@ -1,9 +1,13 @@
 use crate::{process, sched};
 
 pub(crate) fn kernel_init_thread(_arg: sched::ThreadArg) -> usize {
+    crate::info!(
+        "sched: preemptive, {}/{} CPUs online",
+        sched::online_cpu_count(),
+        crate::cpu::expected_count()
+    );
     crate::fs::initialize_namespace().expect("vfs: namespace initialization");
-    crate::info!("init: scheduler is running");
-    crate::info!("init: spawning first EL0 process");
+    crate::info!("init: starting /init");
 
     match process::spawn_first_user_process() {
         Ok(pid) => match process::process_join(pid) {

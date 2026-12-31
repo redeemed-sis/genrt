@@ -1,5 +1,7 @@
 #include "syscall.h"
 #include <dirent.h>
+#include <limits.h>
+#include <sys/utsname.h>
 #include <genrt/errno.h>
 #include <unistd.h>
 #include <stdio.h>
@@ -13,6 +15,8 @@ struct shell_workspace {
     struct shell_completion completion;
     char path[sizeof("/bin/") + GENRT_NAME_MAX];
     _Alignas(8) char buffer[FILE_IO_SIZE];
+    char prompt[128];
+    size_t prompt_length;
 };
 
 static const char *const builtins[] = {"cd", "exit"};
@@ -126,16 +130,33 @@ static int scan_completion(const struct shell_completion *completion,
     return result;
 }
 
+/* One printable byte per cell. Never replay control bytes from names on the TTY. */
+static void update_prompt(void) {
+    char host[HOST_NAME_MAX + 1];
+    const char *login = getlogin();
+    if (gethostname(host, sizeof(host)) < 0) strcpy(host, "?");
+    const char *dir = getcwd(work->buffer, sizeof(work->buffer));
+    int n = snprintf(work->prompt, sizeof(work->prompt), "%s@%s:%s# ",
+                     login ? login : "?", host, dir ? dir : "?");
+    if (n < 0 || (size_t)n >= sizeof(work->prompt) || (unsigned)n >= terminal_columns) {
+        strcpy(work->prompt, "# ");
+    }
+    for (char *p = work->prompt; *p; p++)
+        if (*p < ' ' || *p > '~') *p = '?';
+    work->prompt_length = strlen(work->prompt);
+}
+
 /* Keep the prompt and cursor on screen even for a multi-screen command. */
 static size_t view_capacity(void) {
     size_t cells = (size_t)terminal_rows * terminal_columns;
-    return cells > 3 ? cells - 3 : 1;
+    size_t reserved = work->prompt_length + 1;
+    return cells > reserved ? cells - reserved : 1;
 }
 
 static void draw_through(size_t end) {
     char saved = input.line[end];
     input.line[end] = '\0';
-    printf("> %s", input.line + view_start);
+    printf("%s%s", work->prompt, input.line + view_start);
     input.line[end] = saved;
 }
 
@@ -150,7 +171,7 @@ static void redraw_input(void) {
 
     // Reserve wrapped rows before drawing, then save the possibly scrolled
     // origin again. A saved screen coordinate alone does not track scrolling.
-    size_t rows = (2 + end - view_start) / terminal_columns;
+    size_t rows = (work->prompt_length + end - view_start) / terminal_columns;
     printf("\033[u");
     for (size_t row = 0; row < rows; row++) printf("\n");
     if (rows) printf("\033[%zuA", rows);
@@ -163,6 +184,7 @@ static void redraw_input(void) {
 }
 
 static void show_prompt(void) {
+    update_prompt();
     view_start = 0;
     printf("\r\033[s");
     redraw_input();
@@ -204,11 +226,11 @@ static void complete_input(void) {
 static void print_file(const char *path) {
     int fd = open(path, O_RDONLY);
     if (fd < 0) {
-        printf("%s", "open failed\n");
+        dprintf(STDERR_FILENO, "%s: %s\n", path, strerror(errno));
         return;
     }
 
-    if (copy_to_stdout(fd, work->buffer) != 0) printf("%s", "copy failed\n");
+    if (copy_to_stdout(fd, work->buffer) != 0) dprintf(STDERR_FILENO, "%s: %s\n", path, strerror(errno));
     close(fd);
 }
 
@@ -241,7 +263,7 @@ static void run_command(char *line) {
         }
         const char *target = argc == 1 ? "/" : argv[1];
         if (chdir(target) < 0) {
-            printf("%s", "cd: failed\n");
+            dprintf(STDERR_FILENO, "cd: %s: %s\n", target, strerror(errno));
         }
         return;
     }
@@ -260,7 +282,7 @@ static void run_command(char *line) {
     if (fflush(stdout) != 0) return;
     pid_t pid = fork();
     if (pid < 0) {
-        printf("%s", "fork failed\n");
+        dprintf(STDERR_FILENO, "fork: %s\n", strerror(errno));
         return;
     }
     if (pid == 0) {
@@ -268,27 +290,26 @@ static void run_command(char *line) {
             int flags = O_WRONLY | O_CREAT | (command->append ? O_APPEND : O_TRUNC);
             int fd = open(command->output, flags, 0666);
             if (fd < 0) {
-                dprintf(STDERR_FILENO, "redirection: open failed (%d)\n", -errno);
+                dprintf(STDERR_FILENO, "%s: %s\n", command->output, strerror(errno));
                 _exit(126);
             }
             int result = dup2(fd, STDOUT_FILENO);
             int error = errno;
             if (fd != STDOUT_FILENO) close(fd);
             if (result < 0) {
-                dprintf(STDERR_FILENO, "redirection: dup2 failed (%d)\n", -error);
+                dprintf(STDERR_FILENO, "redirection: %s\n", strerror(error));
                 _exit(126);
             }
         }
         execve(path, argv, environ);
-        dprintf(STDERR_FILENO, "%s", errno == E2BIG
-                ? "argument list too long\n" : "exec failed\n");
+        dprintf(STDERR_FILENO, "%s: %s\n", argv[0], strerror(errno));
         _exit(127);
     }
 
     int status = 0;
     pid_t waited = waitpid(pid, &status, 0);
     if (waited < 0) {
-        printf("%s", "wait failed\n");
+        dprintf(STDERR_FILENO, "waitpid: %s\n", strerror(errno));
         return;
     }
     if (WIFSIGNALED(status)) {
@@ -313,7 +334,10 @@ int main(int argc, char **argv) {
              "  / __ `/ _ \\/ __ \\/ ___/ __/  |   |\n"
              " / /_/ /  __/ / / / /  / /     |   |\n"
              " \\__, /\\___/_/ /_/_/   \\_______|   |___\n"
-             "/____/\n");
+             "/____/");
+        struct utsname system;
+        if (uname(&system) == 0)
+            printf("%s %s (%s)\n\n", system.sysname, system.release, system.machine);
     }
 
     // A raw UART needs no TTY ioctl. Standard ANSI terminals report the
@@ -330,8 +354,8 @@ int main(int argc, char **argv) {
             char ch;
             ssize_t n = read(STDIN_FILENO, &ch, 1);
             if (n < 0) {
+                dprintf(STDERR_FILENO, "shell: read: %s\n", strerror(errno));
                 shell_destroy();
-                printf("%s", "read failed\n");
                 return 1;
             }
             if (n == 0) {
@@ -344,6 +368,7 @@ int main(int argc, char **argv) {
                     terminal_columns = input.terminal_columns;
                     terminal_rows = input.terminal_rows;
                     terminal_query = 0;
+                    update_prompt();
                     redraw_input();
                 }
                 continue;
@@ -355,7 +380,7 @@ int main(int argc, char **argv) {
             }
             if (action == SHELL_INPUT_APPEND) {
                 if (input.length > view_start + view_capacity()
-                    || (2 + input.length - view_start) % terminal_columns == 0) redraw_input();
+                    || (work->prompt_length + input.length - view_start) % terminal_columns == 0) redraw_input();
                 else write(STDOUT_FILENO, &ch, 1);
             } else if (action == SHELL_INPUT_ERASE) {
                 redraw_input();

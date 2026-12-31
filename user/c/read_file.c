@@ -3,7 +3,7 @@
 #include <stdio.h>
 
 int main(void) {
-    int fd = open("/hello.txt", O_RDONLY);
+    int fd = open("/etc/hostname", O_RDONLY);
     if (fd < 0) {
         printf("open failed\n");
         return 1;

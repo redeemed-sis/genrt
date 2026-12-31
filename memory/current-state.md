@@ -55,6 +55,10 @@ accepted ADRs remain authoritative when details differ.
 
 ## Boot and platform
 
+- Kernel log records use elapsed seconds and microseconds since the boot
+  time marker. The default level reports milestones; debug adds addresses,
+  stack usage and platform diagnostics. See [boot logs](../kernel/README.md#boot-log).
+
 - A low-linked `.boot.*` trampoline parses the QEMU-provided DTB, constructs
   bootstrap translation tables, enables the MMU, and enters high-linked Rust.
 - On QEMU the runtime DTB supplies the enabled CPU count, hardware affinity
@@ -634,6 +638,9 @@ accepted ADRs remain authoritative when details differ.
   mounts, blocking operations, and process ownership through the same VFS
   interfaces. It is absent from production artifacts. See
   [ADR-0062](decisions/ADR-0062-mount-aware-vfs-and-shared-open-descriptions.md).
+- The stock data tree contains only four files in `/etc` (fstab, group,
+  hostname, passwd) and the four license/notice files in `/usr/share/licenses`.
+  xtask validates it before adding executables and mountpoints.
 - `/init` is a separate freestanding initializer; it validates initramfs fstab,
   sets the default environment, mounts automatic entries and execs `/bin/shell`
   in the same process. [One registry](../user/c/programs.toml) selects ten native
@@ -641,7 +648,9 @@ accepted ADRs remain authoritative when details differ.
 - `/bin/sleep` accepts fractional seconds to nanosecond precision via the
   existing relative sleep ABI. See [ADR-0121](decisions/ADR-0121-sbase.md).
 - The shell prints a six-line ASCII logo only when stdin and stdout are
-  terminals. It has a fixed 16-entry history with draft/cursor restoration,
+  terminals, followed by the release and architecture. The prompt shows
+  login, hostname and cwd, falling back to `#` for narrow terminals or long
+  paths. The editor has a fixed 16-entry history with draft/cursor restoration,
   CSI/SS3 Left/Right, cursor-relative insertion/Backspace, and Alt+Backspace
   word/path-component deletion. Tab retains bare command completion for builtins
   and `/bin` ELF images and adds streamed filesystem paths in arguments and

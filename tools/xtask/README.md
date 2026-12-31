@@ -241,6 +241,11 @@ terminal and wait for QEMU to exit. See
 
 - Cargo uses the tracked lockfile and pinned toolchain.
 - Archive entries are sorted and carry controlled mode, uid/gid, and timestamps.
+- Before adding programs and mountpoints, xtask checks the stock data tree
+  against an exact list: `etc/{fstab,group,hostname,passwd}` and the four
+  upstream notices in `usr/share/licenses/`. Missing files, stray files and
+  unexpected directories fail the build. Custom `--initramfs-root` trees
+  and test fixtures do not use this stock list.
 - Both production and test staging create `/dev`, `/proc` and `/mnt/disk`.
   The kernel mounts devfs and procfs before EL0. Device nodes and reports
   are not archive payloads.

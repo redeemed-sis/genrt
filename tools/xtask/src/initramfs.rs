@@ -228,6 +228,39 @@ pub(crate) fn entry_sha256(manifest_path: &Path, path: &str) -> Result<Option<St
         .map(|entry| entry.sha256))
 }
 
+/// Check the shipped data tree before xtask adds mountpoints and programs.
+/// # Arguments
+/// * `root` - Staged copy of the default root, never a custom or test root.
+/// # Returns
+/// Success when every expected configuration and notice is present exactly once.
+/// # Errors
+/// Returns an error for missing, unexpected or unreadable entries.
+pub(crate) fn verify_stock_data(root: &Path) -> Result<()> {
+    let mut files = std::collections::BTreeSet::from([
+        "etc/fstab",
+        "etc/group",
+        "etc/hostname",
+        "etc/passwd",
+        "usr/share/licenses/PICOLIBC-LICENSE",
+        "usr/share/licenses/TLSF-LICENSE",
+        "usr/share/licenses/SBASE-LICENSE",
+        "usr/share/licenses/SBASE-NOTICES",
+    ]);
+    for entry in collect_entries(root, &Provenance::default())? {
+        let path = entry.manifest.path.as_str();
+        match entry.manifest.kind {
+            EntryKind::Directory
+                if matches!(path, "etc" | "usr" | "usr/share" | "usr/share/licenses") => {}
+            EntryKind::File if files.remove(path) => {}
+            _ => bail!("unexpected stock initramfs entry: {path}"),
+        }
+    }
+    if !files.is_empty() {
+        bail!("missing stock initramfs files: {files:?}");
+    }
+    Ok(())
+}
+
 fn collect_entries(root: &Path, provenance: &Provenance) -> Result<Vec<SourceEntry>> {
     let mut entries = Vec::new();
     collect_directory(root, root, provenance, &mut entries)?;
@@ -493,6 +526,27 @@ mod tests {
         elf[16..18].copy_from_slice(&2u16.to_le_bytes());
         elf[18..20].copy_from_slice(&183u16.to_le_bytes());
         elf
+    }
+
+    #[test]
+    fn stock_data_rejects_stray_and_missing_files() {
+        let root = temp_dir("stock");
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../user/initramfs");
+        verify_stock_data(&source).unwrap();
+        assert!(
+            verify_stock_data(&root)
+                .unwrap_err()
+                .to_string()
+                .contains("missing")
+        );
+        fs::write(root.join("hello.txt"), b"demo").unwrap();
+        assert!(
+            verify_stock_data(&root)
+                .unwrap_err()
+                .to_string()
+                .contains("hello.txt")
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

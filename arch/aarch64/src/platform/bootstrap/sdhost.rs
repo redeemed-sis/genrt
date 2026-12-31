@@ -37,7 +37,7 @@ pub(super) fn init(r: pi::Resources, clocks: firmware::ClockLimits) -> Result<i3
     if clocks.minimum / divisor < bcm2835_sdhost::MIN_IDENTIFICATION_HZ {
         return Err(BlockError::Unsupported);
     }
-    kernel::info!(
+    kernel::debug!(
         "sdhost: CORE clock requested={} min={} max={} Hz",
         clocks.requested,
         clocks.minimum,
@@ -59,10 +59,13 @@ pub(super) fn init(r: pi::Resources, clocks: firmware::ClockLimits) -> Result<i3
         )?
     };
     kernel::info!(
-        "sdhost: SDHC sectors={} readonly={} bus_clock_max={} Hz",
-        device.capacity_sectors(),
-        device.is_read_only(),
-        bus_hz
+        "sdhost: SDHC, {}, bus up to {} MHz",
+        if device.is_read_only() {
+            "read-only"
+        } else {
+            "read-write"
+        },
+        bus_hz / 1_000_000
     );
     kernel::device::register_disk(0, 0, device).map_err(|_| BlockError::Io)?;
     Ok(1)

@@ -112,11 +112,7 @@ pub fn init_heap(heap_start: usize, heap_size: usize) -> Result<(), HeapInitErro
     // SAFETY: `memory::init()` allocates one unique contiguous heap range from the
     // frame allocator before handing general kernel code access to `alloc`.
     unsafe { KERNEL_HEAP.init(heap_start, heap_size)? };
-    crate::info!(
-        "heap: initialized start={} size={} KiB",
-        heap_start,
-        heap_size / 1024
-    );
+
     Ok(())
 }
 
@@ -141,7 +137,6 @@ pub fn run_heap_smoke_tests() -> Result<(), HeapSmokeError> {
     run_vecdeque_smoke_test()?;
     run_binary_heap_smoke_test()?;
     run_btree_map_smoke_test()?;
-    crate::info!("heap: alloc smoke tests passed");
     Ok(())
 }
 

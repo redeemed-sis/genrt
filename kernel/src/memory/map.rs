@@ -19,15 +19,15 @@ pub(crate) fn collect_boot_ranges(
 
         match region.kind {
             MemoryRegionKind::Usable => {
-                crate::debug!("memory: dtb usable {:?}", range);
+                crate::debug!("memory: dtb usable {}", range);
                 push_range(ram_out, ram_count, range)?;
             }
             MemoryRegionKind::Reserved => {
-                crate::debug!("memory: dtb reserved {:?}", range);
+                crate::debug!("memory: dtb reserved {}", range);
                 push_range(reserved_out, reserved_count, range)?;
             }
             MemoryRegionKind::Mmio => {
-                crate::trace!("memory: dtb mmio {:?}", range);
+                crate::trace!("memory: dtb mmio {}", range);
             }
         }
     }
@@ -41,7 +41,7 @@ pub(crate) fn add_reserved_range(
     range: PhysRange,
     label: &str,
 ) -> Result<()> {
-    crate::debug!("memory: reserving {label} {:?}", range);
+    crate::debug!("memory: reserving {label} {}", range);
     push_range(reserved_out, reserved_count, range)
 }
 

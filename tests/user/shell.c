@@ -2,9 +2,20 @@
 #include <setjmp.h>
 #include <sys/stat.h>
 #include <stdarg.h>
+#define getlogin shell_test_login
+#define gethostname shell_test_hostname
+#define getcwd shell_test_cwd
 #define main shell_program_main
 #include "../../user/c/shell.c"
 #undef main
+
+char *shell_test_login(void) { return "root"; }
+int shell_test_hostname(char *name, size_t size) {
+    return snprintf(name, size, "genrt") != 5;
+}
+char *shell_test_cwd(char *buf, size_t size) {
+    return snprintf(buf, size, "/") == 1 ? buf : NULL;
+}
 
 #define CHECK(condition) do { if (!(condition)) return __LINE__; } while (0)
 
@@ -239,7 +250,7 @@ static int commands(void) {
     command("missing >file");
     CHECK(executions == 1 && closes == 1 && closed_fd == 3 && exit_code == 127);
     CHECK(error_fd == STDERR_FILENO);
-    const char *rejected[] = {"cd >file", "exit >>file", "/etc/banner >file", "echo >", "echo >a >b", "echo 2>file"};
+    const char *rejected[] = {"cd >file", "exit >>file", "/etc/hostname >file", "echo >", "echo >a >b", "echo 2>file"};
     for (size_t i = 0; i < sizeof(rejected) / sizeof(rejected[0]); i++) {
         reset(); command(rejected[i]);
         CHECK(forks == 0 && opens == 0 && executions == 0 && error_fd == STDERR_FILENO);
@@ -544,6 +555,8 @@ static int rendering(void) {
       for (unsigned bottom = 0; bottom < 2; bottom++) {
         fixture(".");
         terminal_columns = (unsigned)width;
+        const char *prompt = width == 12 ? "# " : "root@genrt:/# ";
+        size_t prefix = strlen(prompt);
         struct terminal terminal = {.width = width, .height = 24};
         memset(terminal.cells, ' ', sizeof(terminal.cells));
         if (bottom) terminal.cursor = (terminal.height - 1) * width;
@@ -555,25 +568,26 @@ static int rendering(void) {
         edit_line(long_line, 10);
         show_prompt();
         CHECK(render(&terminal) == 0);
-        CHECK(terminal.cursor + terminal.pending_wrap == terminal.saved + 2 + input.cursor);
-        CHECK(memcmp(terminal.cells + terminal.saved + 2, input.line, input.length) == 0);
+        CHECK(memcmp(terminal.cells + terminal.saved, prompt, prefix) == 0);
+        CHECK(terminal.cursor + terminal.pending_wrap == terminal.saved + prefix + input.cursor);
+        CHECK(memcmp(terminal.cells + terminal.saved + prefix, input.line, input.length) == 0);
         size_t previous = input.length;
         shell_input_feed(&input, '\b');
         redraw_input();
         CHECK(render(&terminal) == 0);
-        CHECK(terminal.cursor + terminal.pending_wrap == terminal.saved + 2 + input.cursor);
-        CHECK(memcmp(terminal.cells + terminal.saved + 2, input.line, input.length) == 0);
-        CHECK(terminal.cells[terminal.saved + 2 + previous - 1] == ' ');
+        CHECK(terminal.cursor + terminal.pending_wrap == terminal.saved + prefix + input.cursor);
+        CHECK(memcmp(terminal.cells + terminal.saved + prefix, input.line, input.length) == 0);
+        CHECK(terminal.cells[terminal.saved + prefix + previous - 1] == ' ');
         shell_input_feed(&input, 'X');
         redraw_input();
         CHECK(render(&terminal) == 0);
-        CHECK(terminal.cursor + terminal.pending_wrap == terminal.saved + 2 + input.cursor);
-        CHECK(memcmp(terminal.cells + terminal.saved + 2, input.line, input.length) == 0);
+        CHECK(terminal.cursor + terminal.pending_wrap == terminal.saved + prefix + input.cursor);
+        CHECK(memcmp(terminal.cells + terminal.saved + prefix, input.line, input.length) == 0);
         size_t origin = terminal.saved, scrolls = terminal.scrolls;
         finish_input();
         CHECK(render(&terminal) == 0 && terminal.cursor % width == 0);
         origin -= (terminal.scrolls - scrolls) * width;
-        CHECK(memcmp(terminal.cells + origin + 2, input.line, input.length) == 0);
+        CHECK(memcmp(terminal.cells + origin + prefix, input.line, input.length) == 0);
 
         edit_line(long_line, strlen(long_line));
         show_prompt();
@@ -582,8 +596,8 @@ static int rendering(void) {
         shell_input_feed(&input, 0x7f);
         redraw_input();
         CHECK(render(&terminal) == 0 && strcmp(input.line, "cat ") == 0);
-        CHECK(memcmp(terminal.cells + terminal.saved + 2, "cat ", 4) == 0);
-        CHECK(terminal.cells[terminal.saved + 2 + previous - 1] == ' ');
+        CHECK(memcmp(terminal.cells + terminal.saved + prefix, "cat ", 4) == 0);
+        CHECK(terminal.cells[terminal.saved + prefix + previous - 1] == ' ');
         finish_input();
         CHECK(render(&terminal) == 0);
 
@@ -598,10 +612,10 @@ static int rendering(void) {
         CHECK(contains("alpha  alpine/  "));
         CHECK(render(&terminal) == 0);
         origin -= (terminal.scrolls - scrolls) * width;
-        CHECK(memcmp(terminal.cells + origin + 2, input.line, input.length) == 0);
+        CHECK(memcmp(terminal.cells + origin + prefix, input.line, input.length) == 0);
         CHECK(terminal.saved > origin + input.length);
-        CHECK(terminal.cursor + terminal.pending_wrap == terminal.saved + 2 + input.cursor);
-        CHECK(memcmp(terminal.cells + terminal.saved + 2, input.line, input.length) == 0);
+        CHECK(terminal.cursor + terminal.pending_wrap == terminal.saved + prefix + input.cursor);
+        CHECK(memcmp(terminal.cells + terminal.saved + prefix, input.line, input.length) == 0);
         CHECK(!fd_violation && opens == closes);
 
         char pages[2200];
@@ -610,11 +624,11 @@ static int rendering(void) {
         edit_line(pages, strlen(pages));
         show_prompt();
         CHECK(render(&terminal) == 0 && view_start > 0);
-        CHECK(terminal.cursor + terminal.pending_wrap == terminal.saved + 2 + input.length - view_start);
+        CHECK(terminal.cursor + terminal.pending_wrap == terminal.saved + prefix + input.length - view_start);
         input.cursor = 1;
         redraw_input();
         CHECK(render(&terminal) == 0 && view_start == 0);
-        CHECK(terminal.cursor == terminal.saved + 3 && !strcmp(input.line, pages));
+        CHECK(terminal.cursor == terminal.saved + prefix + 1 && !strcmp(input.line, pages));
       }
     }
     return 0;

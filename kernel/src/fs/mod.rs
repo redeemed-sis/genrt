@@ -43,8 +43,10 @@ pub(crate) fn initialize_namespace() -> Result<(), crate::errno::Errno> {
     procfs::initialize(&mut namespace)?;
     // SAFETY: called once in ordinary initialization task context, after the
     // allocator, runtime mappings, CPU registry and local IRQ setup are live.
-    if unsafe { arch_storage_init() } < 0 {
-        return Err(errno::EIO);
+    match unsafe { arch_storage_init() } {
+        n if n < 0 => return Err(errno::EIO),
+        0 => crate::info!("storage: no disks detected"),
+        _ => {}
     }
     #[cfg(feature = "qemu-test-vfs")]
     testfs::install(&mut namespace)?;

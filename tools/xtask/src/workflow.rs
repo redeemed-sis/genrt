@@ -656,6 +656,7 @@ pub(crate) fn build_aarch64_with_disks(
     build.env("GENRT_AARCH64_DTB_PATH", &dtb_path);
     crate::panic_policy::configure(&mut build, false)?;
     crate::identity::current().configure(&mut build)?;
+    build.env("GENRT_PLATFORM", "QEMU virt");
 
     let mut features = Vec::new();
     if let Some(level) = log_level {
@@ -983,6 +984,7 @@ fn build_initramfs_with_provenance(
     provenance: &initramfs::Provenance,
     policy: initramfs::Policy,
 ) -> Result<PathBuf> {
+    let stock_data = root.is_none() && policy == initramfs::Policy::Production;
     let root = root.unwrap_or_else(|| PathBuf::from(DEFAULT_INITRAMFS_ROOT));
     ensure_dir(&root)?;
 
@@ -1005,6 +1007,9 @@ fn build_initramfs_with_provenance(
         .with_context(|| format!("failed to create {}", staging.display()))?;
 
     copy_initramfs_root(&root, &staging)?;
+    if stock_data {
+        initramfs::verify_stock_data(&staging)?;
+    }
     fs::create_dir_all(staging.join("dev"))?;
     fs::create_dir_all(staging.join("proc"))?;
     fs::create_dir_all(staging.join("mnt/disk"))?;

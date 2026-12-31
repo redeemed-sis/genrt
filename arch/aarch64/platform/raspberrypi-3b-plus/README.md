@@ -664,7 +664,7 @@ Try individually, waiting for completion:
 ```text
 pwd
 ls /bin
-cat /etc/banner
+cat /etc/hostname
 taskset 1 echo cpu1
 taskset 2 sleep 1
 taskset 3 echo cpu3

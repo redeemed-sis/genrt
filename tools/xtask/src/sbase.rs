@@ -47,7 +47,7 @@ pub(crate) fn provenance() -> Result<Provenance> {
         version: "0.1",
         source_sha256: SHA256,
         patches_sha256,
-        license: "MIT and per-file terms; see /etc/SBASE-LICENSE and /etc/SBASE-NOTICES",
+        license: "MIT and per-file terms; see /usr/share/licenses/SBASE-LICENSE and /usr/share/licenses/SBASE-NOTICES",
     })
 }
 
@@ -180,8 +180,8 @@ fn unpack(directory: &Path, key: &mut Sha256) -> Result<PathBuf> {
         fs::remove_dir_all(&source)?;
     }
     archive()?.unpack(directory)?;
-    let license =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../user/initramfs/etc/SBASE-LICENSE");
+    let license = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../user/initramfs/usr/share/licenses/SBASE-LICENSE");
     ensure!(
         fs::read(source.join("LICENSE"))? == fs::read(&license)?,
         "sbase license differs from the verified release"

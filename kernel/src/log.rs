@@ -77,8 +77,16 @@ pub fn _print(args: fmt::Arguments<'_>) {
 
 #[inline]
 pub fn _log(level: LogLevel, args: fmt::Arguments<'_>) {
-    let record = core::format_args!("[{}] {}\n", level.tag(), args);
-    let _ = console::try_write_fmt(record);
+    let _ = match crate::time::since_boot() {
+        Some(t) => console::try_write_fmt(format_args!(
+            "[{:5}.{:06}] {} {}\n",
+            t.seconds,
+            t.nanoseconds / 1_000,
+            level.tag(),
+            args
+        )),
+        None => console::try_write_fmt(format_args!("[     -.------] {} {}\n", level.tag(), args)),
+    };
 }
 
 #[macro_export]

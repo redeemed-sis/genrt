@@ -234,7 +234,7 @@ fn load_segment(
     });
 
     crate::debug!(
-        "elf: PT_LOAD vaddr=0x{:x} filesz={} memsz={} flags=0x{:x} mapped_pa={:?}",
+        "elf: PT_LOAD vaddr={:#018x} filesz={} memsz={} flags={:#x} mapped_pa={}",
         vaddr,
         filesz,
         memsz,

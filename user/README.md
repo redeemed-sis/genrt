@@ -76,7 +76,11 @@ no fallback disk is selected. See [storage](../docs/storage.md#boot-mount-config
 
 The shell displays the [genrt wordmark](../docs/assets/genrt.svg) in plain
 ASCII at startup only when both stdin and stdout are terminals. The banner
-is part of the shell, not a file in the root filesystem.
+includes the system release and architecture from `uname`. The prompt
+shows the current login, hostname and directory (e.g. `root@genrt:/#`).
+It is computed once per command, replaces non-printable or non-ASCII
+bytes with `?`, and falls back to `#` when too long for the terminal.
+See the [Raspberry Pi recording](../docs/demo.md).
 
 `mount` lists the live `/proc/mounts` snapshot. `mount -a` and one-operand
 `mount` use the same [table parser](c/mount_table.h) as `/init`. `umount`
@@ -254,7 +258,8 @@ are available. See the [startup ABI](c/aarch64/README.md),
 
 ## Initramfs
 
-`user/initramfs/` contains product data files. `xtask` stages registered ELF
+`user/initramfs/` contains `/etc/{fstab,group,hostname,passwd}` and third-party
+notices in `/usr/share/licenses/`. `xtask` stages registered ELF
 programs and this data into a deterministic readonly `newc` archive. `/init` is
 the system initializer by default; the shell resides at `/bin/shell`.
 The kernel mounts [devfs](../kernel/src/fs/README.md#device-nodes) at `/dev`

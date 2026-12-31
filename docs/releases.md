@@ -84,11 +84,11 @@ power-off behavior. No QEMU argument forwarding or runtime DTB generation is
 supported. `RUN.md` provides equivalent direct commands, console/exit guidance,
 and troubleshooting without referring to the source checkout.
 
-Both the QEMU bundle and Pi FIT contain the [TLSF notice](../user/initramfs/etc/TLSF-LICENSE)
-at `/etc/TLSF-LICENSE` and the [Picolibc notices](../user/initramfs/etc/PICOLIBC-LICENSE)
-at `/etc/PICOLIBC-LICENSE`. The same initramfs also contains the
-[sbase license](../user/initramfs/etc/SBASE-LICENSE) and
-[per-file notices](../user/initramfs/etc/SBASE-NOTICES) under `/etc`.
+Both the QEMU bundle and Pi FIT contain the [TLSF notice](../user/initramfs/usr/share/licenses/TLSF-LICENSE)
+at `/usr/share/licenses/TLSF-LICENSE` and the [Picolibc notices](../user/initramfs/usr/share/licenses/PICOLIBC-LICENSE)
+at `/usr/share/licenses/PICOLIBC-LICENSE`. The same initramfs also contains the
+[sbase license](../user/initramfs/usr/share/licenses/SBASE-LICENSE) and
+[per-file notices](../user/initramfs/usr/share/licenses/SBASE-NOTICES) under `/usr/share/licenses`.
 
 The bundle manifest records SemVer prerelease status, commit, tool versions,
 target/profile/features, and SHA-256 hashes of every payload file, including

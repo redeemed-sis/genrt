@@ -31,6 +31,19 @@ hooks.
 Detailed ownership lives in the [memory](src/memory/README.md),
 [scheduler](src/sched/README.md), and [filesystem](src/fs/README.md) guides.
 
+## Boot log
+
+`[    0.012493] INFO  memory: ...` uses monotonic elapsed seconds with
+six fractional digits since the kernel boot marker. This excludes firmware
+and U-Boot time. An unavailable timestamp appears as `[     -.------]`.
+The prefix uses integer formatting, independently of the calendar clock.
+
+The default log summarizes the image, platform, memory, initramfs, online
+CPUs, devices and handoff to `/init`. Use `cargo xtask run-aarch64 --log-level debug`
+for hexadecimal addresses, stack usage and probe details. The QEMU test
+protocol is independent of these human-readable records. See a
+[physical boot](../docs/demo.md).
+
 ## Execution model
 
 The architecture's early bootstrap publishes one resident `RuntimeDtb` before

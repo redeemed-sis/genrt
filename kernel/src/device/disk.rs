@@ -70,15 +70,24 @@ impl Registry {
                 Driver::Storage(view),
             )
         };
+        let sectors = disk.sectors;
         let partitions = disk.partitions();
         publish(&name, 0, disk)?;
         if let Ok(partitions) = partitions {
+            let mut count = 0;
             for (index, view) in partitions.into_iter().enumerate() {
                 if let Some(view) = view {
                     let slot = index as u32 + 1;
                     publish(&format!("{name}p{slot}"), slot, view)?;
+                    count += 1;
                 }
             }
+            crate::info!(
+                "{name}: {} MiB, {count} MBR partitions",
+                sectors * SECTOR_SIZE as u64 / (1024 * 1024)
+            );
+        } else {
+            crate::warn!("{name}: no readable MBR, raw device only");
         }
         Ok(())
     }

@@ -30,6 +30,12 @@ pub type VirtRange = AddrRange<VirtAddr>;
 pub type VirtRegion = AddrRegion<VirtAddr>;
 pub type FrameRange = AddrRange<PhysAddr>;
 
+impl core::fmt::Display for AddrRange<usize> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "[{:#018x}, {:#018x})", self.start, self.end)
+    }
+}
+
 impl AddrRange<usize> {
     pub(crate) const fn empty() -> Self {
         Self { start: 0, end: 0 }

@@ -3,8 +3,8 @@
 Vendored from [Matt Conte's TLSF](https://github.com/mattconte/tlsf/tree/046e3031054492dde4d9ff4b2e2e4a2bc61afdc4)
 at commit `046e3031054492dde4d9ff4b2e2e4a2bc61afdc4`. No network fetch is
 part of the build. The original BSD-3-Clause notice remains in
-[tlsf.h](tlsf.h); the default initramfs ships a [copy](../../../initramfs/etc/TLSF-LICENSE)
-at `/etc/TLSF-LICENSE`. Include the notice when redistributing other images.
+[tlsf.h](tlsf.h); the default initramfs ships a [copy](../../../initramfs/usr/share/licenses/TLSF-LICENSE)
+at `/usr/share/licenses/TLSF-LICENSE`. Include the notice when redistributing other images.
 
 SHA-256 before local edits:
 

@@ -5,7 +5,7 @@
 #include <syscall.h>
 #include <sys/mount.h>
 
-#include "mount_table.h"
+#include "mount_command.h"
 
 static int load_hostname(void) {
     int fd = open("/etc/hostname", O_RDONLY);
@@ -36,14 +36,14 @@ static int mount_filesystems(void) {
     unsigned line;
     int fd = open(FSTAB_PATH, O_RDONLY);
     if (fd < 0 && errno != ENOENT) {
-        dprintf(2, "init: open /etc/fstab failed (%d)\n", -errno);
+        dprintf(2, "init: /etc/fstab: %s\n", strerror(errno));
         return 1;
     }
     if (fd < 0) return 0;
     struct mount_table config;
     int error = mount_table_read(&config, fd, 1, &line);
     if (error) {
-        dprintf(2, "init: /etc/fstab:%u invalid or unreadable (%d)\n", line, error);
+        dprintf(2, "init: /etc/fstab:%u: %s\n", line, strerror(-error));
         return 1;
     }
     for (unsigned i = 0; i < config.count; i++) {
@@ -51,8 +51,8 @@ static int mount_filesystems(void) {
         if (entry->noauto) continue;
         int result = mount(entry->source, entry->target, entry->type, entry->flags, NULL);
         if (result < 0) {
-            dprintf(2, "init: warning: /etc/fstab:%u mount %s on %s failed (%d)\n",
-                    entry->line, entry->source, entry->target, result);
+            dprintf(2, "init: warning: /etc/fstab:%u: %s on %s: %s\n",
+                    entry->line, entry->source, entry->target, mount_error(result));
         }
     }
     free(config.text);
@@ -63,14 +63,14 @@ int main(void) {
     /* Supply boot defaults here, not in CRT startup: env -i must stay empty. */
     if (setenv("PATH", "/bin", 0) || setenv("HOME", "/", 0) ||
         setenv("USER", "root", 0) || setenv("LOGNAME", "root", 0)) {
-        dprintf(2, "init: setting environment failed (%d)\n", -errno);
+        dprintf(2, "init: environment: %s\n", strerror(errno));
         return 1;
     }
     int error = load_hostname();
-    if (error) dprintf(2, "init: warning: /etc/hostname failed (%d)\n", error);
+    if (error) dprintf(2, "init: warning: /etc/hostname: %s\n", strerror(-error));
     if (mount_filesystems()) return 1;
     char *argv[] = {"shell", NULL};
     execve("/bin/shell", argv, environ);
-    dprintf(2, "init: exec /bin/shell failed (%d)\n", -errno);
+    dprintf(2, "init: /bin/shell: %s\n", strerror(errno));
     return 1;
 }

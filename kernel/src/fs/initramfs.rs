@@ -29,8 +29,8 @@ pub fn mount_from_loader_region() -> Result<(), InitramfsError> {
     let range = vm::initramfs_load_range();
     let size = range.end - range.start;
     let image_va = vm::phys_to_virt(range.start);
-    crate::info!(
-        "initramfs: mounting image at pa=0x{:x} max_size={}",
+    crate::debug!(
+        "initramfs: pa={:#018x}, loader region {} bytes",
         range.start,
         size
     );
@@ -45,7 +45,15 @@ pub fn mount_from_loader_region() -> Result<(), InitramfsError> {
 pub fn mount_from_cpio_newc(image: &'static [u8]) -> Result<(), InitramfsError> {
     ramfs::mount(parse_newc(image)?).map_err(mount_index_error)?;
     let (file_count, dir_count) = ramfs::counts();
-    crate::info!("initramfs: mounted {file_count} files, {dir_count} directories");
+    // The QEMU loader reservation may be larger than the archive.
+    crate::info!(
+        "initramfs: {file_count} files, {dir_count} directories, {} KiB of data",
+        (0..file_count)
+            .filter_map(ramfs::data)
+            .map(<[u8]>::len)
+            .sum::<usize>()
+            .div_ceil(1024)
+    );
     Ok(())
 }
 
