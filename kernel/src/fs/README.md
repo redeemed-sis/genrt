@@ -314,8 +314,8 @@ EACCES. These are advisory checks, not authorization for later I/O or exec.
   bits do not otherwise change permissions. A regular file has no execute
   bit, even if its contents are a valid ELF. Root has no timestamps. Treat
   stored calendar fields as UTC: access date at midnight, modification time
-  to two seconds. Invalid dates, missing dates and the default clock's
-  1980-01-01 00:00:00 sentinel are reported as zero. Creation is not ctime.
+  to two seconds. Invalid or missing dates are reported as zero. A stored
+  1980-01-01 is a real date, not an absent field. Creation is not ctime.
   Preferred I/O is one cluster. Count the allocated chain in 512-byte units,
   including directories and preallocation, in constant space under the
   volume lease. Bad or cyclic chains fail with EIO.
@@ -327,8 +327,47 @@ EACCES. These are advisory checks, not authorization for later I/O or exec.
   Metadata lookup does not reserve the physical line.
 
 Directories and UART have zero logical size. Other unavailable fields, all
-status-change times, nanoseconds and non-device rdev are zero. See
+status-change times, unsupported nanoseconds and non-device rdev are zero. See
 [ADR-0099](../../../memory/decisions/ADR-0099-file-metadata.md) for wire details.
+
+## Metadata updates
+
+The [syscall adapter](call/metadata.rs) copies and validates inputs before
+mutation. Path and dirfd calls reuse the stat resolver; descriptor calls pin
+the open location directly. No offset or directory cursor moves. The inode
+serializes the typed update with rename and unlink under the sleepable
+filesystem namespace lease. A name can change after lookup; a retained
+inode never redirects to a replacement.
+
+| Backend | Mode | Owner/group | Access and modification times |
+| --- | --- | --- | --- |
+| ramfs, devfs, procfs, read-only FAT mount or media | EROFS | EROFS | EROFS |
+| Writable FAT regular file | 0644 or 0444 | 0 or unchanged | UTC day / two seconds |
+| Writable FAT directory | 0755 only | 0 or unchanged | As above, except root has no slot |
+| Mutable testfs entries | 0000 through 0777 | Existing IDs or unchanged | Signed seconds and nanoseconds |
+
+Read-only policy applies even to identical requests. On writable objects,
+an unchanged supported value succeeds. Each ID of -1 preserves that field;
+another identity returns EPERM. The creation mask never filters chmod.
+Special bits, unrepresentable permissions and setting root timestamps on
+FAT return ENOTSUP. This does not introduce new credentials or ACLs.
+
+FAT accepts 1980-01-01 through 2107-12-31 inclusive, rounding down to
+midnight for access and to an even second for modification. Out-of-range
+explicit times (including a requested current time) return EOVERFLOW
+before either field changes. On create, nonempty writes and size changes
+of linked files, use realtime with 1980-01-01 as fallback until a usable
+clock is available. Creation initializes both times; writes and size
+changes update only mtime, including in memory after unlink. Reads do
+not touch atime. There is no Unix ctime.
+
+Under the volume lease, update only selected short-entry fields and
+invalidate the parsed directory. chmod toggles the read-only bit on files;
+new writable opens check the current bit. Existing descriptions retain
+their open access. Detached file metadata lives only on that inode until
+reclamation; no update can touch the old slot. Use fsync or clean unmount
+for durability. As with data writes, device failures can leave partial
+changes. See [ADR-0119](../../../memory/decisions/ADR-0119-file-metadata-updates.md).
 
 ## Descriptors and lifetimes
 
@@ -564,7 +603,7 @@ Its backend, fixtures, and protocol markers are test-only. Ordinary userspace,
 shell, SMP, and release checks continue to exercise the production ramfs root.
 
 The Pi SDHOST backend uses these same interfaces without FAT/VFS special cases.
-Forced unmount, links, credential enforcement, metadata mutation,
+Forced unmount, links, credential enforcement, arbitrary Unix permissions,
 termios and a page cache remain separate work.
 
 See [ADR-0062](../../../memory/decisions/ADR-0062-mount-aware-vfs-and-shared-open-descriptions.md)

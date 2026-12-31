@@ -64,6 +64,51 @@ int lstat(const char *path, struct stat *out) {
     return fstatat(AT_FDCWD, path, out, AT_SYMLINK_NOFOLLOW);
 }
 
+/* Never treat a NULL pathname from a path call as a descriptor operation. */
+int fchmodat(int fd, const char *path, mode_t mode, int flags) {
+    if (flags & ~AT_SYMLINK_NOFOLLOW) return genrt_result(-GENRT_EINVAL);
+    return genrt_result(genrt_syscall4(SYS_FCHMODAT, raw_dirfd(fd), (long)path,
+                                      mode, flags ? GENRT_AT_SYMLINK_NOFOLLOW : 0));
+}
+
+int chmod(const char *path, mode_t mode) {
+    return fchmodat(AT_FDCWD, path, mode, 0);
+}
+
+int fchmod(int fd, mode_t mode) {
+    return genrt_result(genrt_syscall4(SYS_FCHMODAT, fd, 0, mode, GENRT_AT_FD));
+}
+
+int fchownat(int fd, const char *path, uid_t owner, gid_t group, int flags) {
+    if (flags & ~AT_SYMLINK_NOFOLLOW) return genrt_result(-GENRT_EINVAL);
+    return genrt_result(genrt_syscall5(SYS_FCHOWNAT, raw_dirfd(fd), (long)path,
+                                      owner, group, flags ? GENRT_AT_SYMLINK_NOFOLLOW : 0));
+}
+
+int chown(const char *path, uid_t owner, gid_t group) {
+    return fchownat(AT_FDCWD, path, owner, group, 0);
+}
+
+int lchown(const char *path, uid_t owner, gid_t group) {
+    return fchownat(AT_FDCWD, path, owner, group, AT_SYMLINK_NOFOLLOW);
+}
+
+int fchown(int fd, uid_t owner, gid_t group) {
+    return genrt_result(genrt_syscall5(SYS_FCHOWNAT, fd, 0, owner, group, GENRT_AT_FD));
+}
+
+_Static_assert(UTIME_NOW == 1073741823L && UTIME_OMIT == 1073741822L, "utimens ABI");
+
+int utimensat(int fd, const char *path, const struct timespec times[2], int flags) {
+    if (flags & ~AT_SYMLINK_NOFOLLOW) return genrt_result(-GENRT_EINVAL);
+    return genrt_result(genrt_syscall4(SYS_UTIMENSAT, raw_dirfd(fd), (long)path,
+                                      (long)times, flags ? GENRT_AT_SYMLINK_NOFOLLOW : 0));
+}
+
+int futimens(int fd, const struct timespec times[2]) {
+    return genrt_result(genrt_syscall4(SYS_UTIMENSAT, fd, 0, (long)times, GENRT_AT_FD));
+}
+
 int faccessat(int fd, const char *path, int mode, int flags) {
     if (flags & ~AT_EACCESS) return genrt_result(-GENRT_EINVAL);
     return genrt_result(genrt_syscall4(SYS_FACCESSAT, raw_dirfd(fd), (long)path,

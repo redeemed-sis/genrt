@@ -4,6 +4,9 @@
 
 Accepted
 
+Partially superseded by [ADR-0119](ADR-0119-file-metadata-updates.md)
+for the FAT clock and the volume owner's Send implementation.
+
 The FAT-wide call/time budget is superseded by
 [ADR-0068](ADR-0068-driver-owned-storage-timeouts.md). Driver deadlines and
 actual device/metadata failure latching remain accepted.

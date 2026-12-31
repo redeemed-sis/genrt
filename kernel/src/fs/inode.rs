@@ -1,5 +1,5 @@
 //! Filesystem-local publication of typed inodes and canonical name bindings.
-use super::backend::{Backend, Child, FileOps, Kind, NAME_MAX, Node, OpenFlags, Stat};
+use super::backend::{Backend, Child, FileOps, Kind, NAME_MAX, Node, OpenFlags, SetAttr, Stat};
 use crate::{
     errno::{self, Errno},
     sync::{Slot, SpinLock},
@@ -230,6 +230,7 @@ pub(super) trait InodeOps: Send + Sync {
     fn block_view(&self) -> Option<Arc<crate::block::view::BlockView>>;
     fn terminal(&self) -> Option<&crate::tty::Terminal>;
     fn stat(&self) -> Result<Stat, Errno>;
+    fn setattr(&self, change: SetAttr) -> Result<(), Errno>;
     fn open(self: Arc<Self>, binding: &Dentry, flags: OpenFlags)
     -> Result<Box<dyn FileOps>, Errno>;
 }
@@ -458,6 +459,15 @@ impl<B: Backend> InodeOps for Inode<B> {
     fn terminal(&self) -> Option<&crate::tty::Terminal> {
         self.backend().terminal(self)
     }
+    fn setattr(&self, change: SetAttr) -> Result<(), Errno> {
+        self.fs.namespace.with(|_| {
+            if self.backend().readonly() {
+                return Err(errno::EROFS);
+            }
+            self.backend().setattr(self, change)
+        })
+    }
+
     fn stat(&self) -> Result<Stat, Errno> {
         let mut stat = self.backend().stat(self)?;
         if self.links.load(Ordering::Acquire) == 0 {

@@ -30,6 +30,49 @@ pub(crate) enum Kind {
     Device(crate::device::DeviceKind),
 }
 
+/// A normalized Unix timestamp; explicit file dates may precede 1970.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct FileTime {
+    pub(super) seconds: i64,
+    pub(super) nanos: u32,
+}
+
+impl FileTime {
+    pub(super) const fn whole(seconds: i64) -> Self {
+        Self { seconds, nanos: 0 }
+    }
+
+    pub(super) fn now() -> Result<Self, Errno> {
+        let now = crate::time::realtime::get().map_err(|_| errno::EOVERFLOW)?;
+        Ok(Self {
+            seconds: now.seconds as i64,
+            nanos: now.nanoseconds,
+        })
+    }
+}
+
+/// Keep Now symbolic until the backend owns the object for mutation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TimeUpdate {
+    Omit,
+    Now,
+    At(FileTime),
+}
+
+/// One validated mutation. None preserves the respective ID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SetAttr {
+    Mode(u32),
+    Owner {
+        uid: Option<u32>,
+        gid: Option<u32>,
+    },
+    Times {
+        accessed: TimeUpdate,
+        modified: TimeUpdate,
+    },
+}
+
 /// File attributes shared by regular files and directories. No type bits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Attributes {
@@ -37,8 +80,8 @@ pub(super) struct Attributes {
     pub(super) uid: u32,
     pub(super) gid: u32,
     pub(super) links: u32,
-    pub(super) accessed: i64,
-    pub(super) modified: i64,
+    pub(super) accessed: FileTime,
+    pub(super) modified: FileTime,
 }
 
 impl Attributes {
@@ -48,9 +91,35 @@ impl Attributes {
             uid: account::UID,
             gid: account::GID,
             links: 1,
-            accessed: 0,
-            modified: 0,
+            accessed: FileTime::whole(0),
+            modified: FileTime::whole(0),
         }
+    }
+
+    // Work on a snapshot so a backend can reject an unrepresentable result
+    // without committing even one of the requested fields.
+    pub(super) fn changed(mut self, change: SetAttr) -> Result<Self, Errno> {
+        match change {
+            SetAttr::Mode(mode) if mode & !0o777 != 0 => return Err(errno::ENOTSUP),
+            SetAttr::Mode(mode) => self.permissions = mode,
+            SetAttr::Owner { uid, gid } => {
+                if uid.is_some_and(|id| id != self.uid) || gid.is_some_and(|id| id != self.gid) {
+                    return Err(errno::EPERM);
+                }
+            }
+            SetAttr::Times { accessed, modified } => {
+                // One sample for both fields; explicit dates need no clock.
+                let now = core::cell::LazyCell::new(FileTime::now);
+                let resolve = |update, old| match update {
+                    TimeUpdate::Omit => Ok(old),
+                    TimeUpdate::Now => *now,
+                    TimeUpdate::At(time) => Ok(time),
+                };
+                self.accessed = resolve(accessed, self.accessed)?;
+                self.modified = resolve(modified, self.modified)?;
+            }
+        }
+        Ok(self)
     }
 
     // Real and effective IDs coincide. There is no root permission bypass.
@@ -270,6 +339,10 @@ pub(super) trait Backend: Send + Sync + Sized + 'static {
         None
     }
     fn stat(&self, inode: &Inode<Self>) -> Result<Stat, Errno>;
+    // Called with the filesystem namespace lease, never an owner spinlock.
+    fn setattr(&self, _inode: &Inode<Self>, _change: SetAttr) -> Result<(), Errno> {
+        Err(errno::ENOTSUP)
+    }
     fn open(
         &self,
         inode: Arc<Inode<Self>>,

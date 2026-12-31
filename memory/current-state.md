@@ -428,12 +428,18 @@ accepted ADRs remain authoritative when details differ.
   `fsync`, `lseek`, `getdents64`, `mount`, `mkdirat`, `unlinkat`, `fcntl`,
   `renameat`, `truncate`, `ftruncate`, `sync`, `umount`, `poll`, `umask`,
   `uname`, `sethostname`, `sysconf`, `pathconf`, `ttyname`, `realpath`,
-  `fstat`, `fstatat`, `faccessat`, `chdir`, `getcwd`, `brk`, `fork`, `execve`, `waitpid`, `sched_setforkaffinity`,
+  `fstat`, `fstatat`, `faccessat`, `fchmodat`, `fchownat`, `utimensat`,
+  `chdir`, `getcwd`, `brk`, `fork`, `execve`, `waitpid`, `sched_setforkaffinity`,
   `sched_getaffinity`, `clock_gettime`, `clock_getres`, `clock_settime`, `clock_nanosleep`,
   Linux-shaped `reboot`, `exit` and `abort`. Failures use negative errno. Restart and
   power off use PSCI on QEMU and the watchdog/firmware backend on Pi. Both
   are terminal on success and allocate nothing; all processes may
   currently request them because credentials are not implemented.
+- [Metadata updates](decisions/ADR-0119-file-metadata-updates.md) use the
+  pinned inode for chmod, chown and utimens, including FD variants after
+  rename or unlink. FAT32 persists its read-only attribute, UTC access
+  date and two-second mtime, not arbitrary POSIX mode bits or owners.
+  The single identity, read-only mounts and creation mask are unchanged.
 - [System identity](decisions/ADR-0111-system-identity.md) shares build
   metadata between uname and procfs. The kernel initializes a single
   nodename to `genrt`. Init optionally sets it from `/etc/hostname`;
@@ -698,7 +704,7 @@ accepted ADRs remain authoritative when details differ.
 - EL0 supports FP32, FP64 and 128-bit NEON. No SVE, SME or kernel FP math.
 - No ASIDs, copy-on-write, demand paging, recoverable usercopy faults,
   asynchronous signals or multiple user threads within one process.
-- No GPT/extended partitions, page cache, metadata mutation,
+- No GPT/extended partitions, page cache, arbitrary ownership changes,
   forced unmount, or terminal line discipline. FAT is not crash-consistent.
 - Kernel TTBR1 mutation remains limited to the current mapping granularity.
 - Heap growth and comprehensive hardware latency certification are deferred.

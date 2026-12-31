@@ -8,6 +8,7 @@
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/utsname.h>
+#include <time.h>
 
 #define PRODUCER "storage-supervisor"
 #define SUITE "storage-contract"
@@ -366,13 +367,15 @@ static void long_listings(void) {
     int fd = open(file, O_EXCL | O_CREAT | O_WRONLY, 0644);
     check(fd >= 3 && write(fd, "one", 3) == 3 && close(fd) == 0, subject);
     listing((char *[]){"ls", dir, NULL}, 0, "ONE.TXT\n", "", 0);
-    listing((char *[]){"ls", "-l", dir, NULL}, 0, "-rw-r--r-- 1 0 0 3 - ONE.TXT\n", "", 0);
+    listing((char *[]){"ls", "-l", dir, NULL}, 0,
+            "-rw-r--r-- 1 0 0 3 1980-01-01 00:00:00 ONE.TXT\n", "", 0);
     listing((char *[]){"ls", "-l", "/mnt/disk/SUB/seed.txt", NULL}, 0,
             "-rw-r--r-- 1 0 0 14 2023-11-14 22:13:20 /mnt/disk/SUB/seed.txt\n", "", 0);
     listing((char *[]){"ls", "-l", "/", NULL}, 0, "drwxr-xr-x 1 0 0 0 - bin\n", "", 1);
     listing((char *[]){"ls", "-l", "/bin", NULL}, 0, " - ls\n", "", 1);
     listing((char *[]){"ls", "-l", "/missing", file, NULL}, 1,
-            "-rw-r--r-- 1 0 0 3 - /mnt/disk/SHOW/ONE.TXT\n", "ls: /missing: cannot stat\n", 0);
+            "-rw-r--r-- 1 0 0 3 1980-01-01 00:00:00 /mnt/disk/SHOW/ONE.TXT\n",
+            "ls: /missing: cannot stat\n", 0);
     listing((char *[]){"ls", "-z", NULL}, 1, "", "ls: invalid option: usage: ls [-l] [path ...]\n", 0);
     check(unlink(file) == 0 && rmdir(dir) == 0, subject);
     gtrt_pass(PRODUCER, subject);
@@ -949,6 +952,77 @@ static void file_lifecycle(int writing) {
     gtrt_pass(PRODUCER, subject);
 }
 
+static void file_metadata(int writing) {
+    const char *subject = "file-metadata";
+    const char *path = "/mnt/disk/META.BIN";
+    gtrt_case_start(PRODUCER, subject);
+    int dir = open("/mnt/disk", O_DIRECTORY);
+    struct stat st;
+    check(dir >= 3 && chmod("/etc/fstab", 0644) == -1 && errno == EROFS
+          && chmod("/dev/console", 0600) == -1 && errno == EROFS
+          && chown("/proc/version", 0, 0) == -1 && errno == EROFS
+          && fchmodat(dir, "EXTRA/seed.txt", 0444, 0) == -1 && errno == EROFS
+          && utimensat(dir, "EXTRA/seed.txt", NULL, 0) == -1 && errno == EROFS
+          && fchmod(-1, 0644) == -1 && errno == EBADF
+          && fchmodat(dir, "missing", 0644, 0) == -1 && errno == ENOENT
+          && fchownat(dir, ".", 0, 0, -1) == -1 && errno == EINVAL, subject);
+    const struct timespec now = {1750000000, 0};
+    check(clock_settime(CLOCK_REALTIME, &now) == 0, subject);
+    if (writing) {
+        int fd = openat(dir, "META.TMP", O_CREAT | O_EXCL | O_RDWR, 0644);
+        check(fd >= 3 && write(fd, "abc", 3) == 3 && fstat(fd, &st) == 0
+              && st.st_mtime >= now.tv_sec && st.st_mtime < now.tv_sec + 60
+              && renameat(dir, "META.TMP", dir, "META.BIN") == 0
+              && fchmodat(dir, "META.BIN", 0444, AT_SYMLINK_NOFOLLOW) == 0
+              && open(path, O_WRONLY) == -1 && errno == EACCES
+              && fchmod(fd, 0644) == 0 && access(path, W_OK) == 0, subject);
+        check(lchown(path, 0, (gid_t)-1) == 0 && fchown(fd, (uid_t)-1, 0) == 0
+              && chown(path, 1, (gid_t)-1) == -1 && errno == EPERM
+              && fchownat(dir, "META.BIN", (uid_t)-1, 1, 0) == -1 && errno == EPERM
+              && chmod(path, 0600) == -1 && errno == ENOTSUP, subject);
+        struct timespec times[2] = {{946684923, 123}, {1700000001, 999999999}};
+        const struct timespec change[2] = {{-1, UTIME_OMIT}, {-1, UTIME_NOW}};
+        check(utimensat(dir, "META.BIN", times, AT_SYMLINK_NOFOLLOW) == 0
+              && futimens(fd, NULL) == 0 && fstat(fd, &st) == 0
+              && st.st_atime == now.tv_sec / 86400 * 86400 && st.st_mtime >= now.tv_sec
+              && futimens(fd, times) == 0
+              && futimens(fd, change) == 0 && fstat(fd, &st) == 0
+              && st.st_atime == 946684800 && st.st_mtime >= now.tv_sec
+              && futimens(fd, times) == 0 && lseek(fd, 0, SEEK_SET) == 0
+              && write(fd, "abc", 3) == 3 && fstat(fd, &st) == 0
+              && st.st_mtime >= now.tv_sec && st.st_atime == 946684800
+              && futimens(fd, times) == 0, subject);
+        times[0] = now;
+        times[1] = (struct timespec){0, 1000000000};
+        check(futimens(fd, times) == -1 && errno == EINVAL, subject);
+        times[1].tv_nsec = 0;
+        check(futimens(fd, times) == -1 && errno == EOVERFLOW
+              && futimens(fd, (const struct timespec *)1) == -1 && errno == EFAULT
+              && fchmod(fd, 0444) == 0 && lseek(fd, 0, SEEK_CUR) == 3
+              && fsync(fd) == 0 && close(fd) == 0, subject);
+    }
+
+    int fd = open(path, O_RDONLY);
+    char data[3];
+    check(fd >= 3 && fstat(fd, &st) == 0 && (st.st_mode & 0777) == 0444
+          && st.st_uid == 0 && st.st_gid == 0 && st.st_atime == 946684800
+          && st.st_mtime == 1700000000 && !st.st_atim.tv_nsec && !st.st_mtim.tv_nsec
+          && st.st_size == 3 && read(fd, data, 3) == 3 && !memcmp(data, "abc", 3), subject);
+    if (!writing) {
+        check(chmod(path, 0644) == 0 && close(fd) == 0, subject);
+        fd = open(path, O_RDWR);
+        check(fd >= 3 && unlink(path) == 0, subject);
+        int replacement = open(path, O_CREAT | O_EXCL | O_RDWR, 0644);
+        check(replacement >= 3 && ftruncate(fd, 1) == 0 && fchmod(fd, 0444) == 0
+              && fstat(fd, &st) == 0 && st.st_mtime >= now.tv_sec && st.st_size == 1
+              && !st.st_nlink && (st.st_mode & 0777) == 0444
+              && fstat(replacement, &st) == 0 && !st.st_size && (st.st_mode & 0777) == 0644
+              && close(replacement) == 0 && unlink(path) == 0, subject);
+    }
+    check(close(fd) == 0 && close(dir) == 0, subject);
+    gtrt_pass(PRODUCER, subject);
+}
+
 static void dynamic_mounts(int writing) {
     const char *subject = "dynamic-mounts";
     char *parent = "/mnt/disk", *target = "/mnt/disk/EXTRA", *source = "/dev/disk0p2";
@@ -1046,6 +1120,7 @@ int main(void) {
     relative_operations();
     namespace_mutations(writing);
     file_lifecycle(writing);
+    file_metadata(writing);
     const char *subject = "persistence";
     gtrt_case_start(PRODUCER, subject);
     int fd = open("/mnt/disk/PERSIST.BIN", writing ? O_CREAT | O_TRUNC | O_WRONLY : O_RDONLY, 0644);

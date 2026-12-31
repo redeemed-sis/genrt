@@ -17,7 +17,13 @@ Sync keeps the volume dirty until all detached files have been reclaimed.
 Zero extension uses static chunks over one walk of the reserved chain.
 Dirty FAT writes use bounded batches; per-fragment run lists grow fallibly.
 
-On update, recheck the epoch-clock Send invariant, all slot access paths,
+[ADR-0119](../../memory/decisions/ADR-0119-file-metadata-updates.md) adds
+selective short-entry edits, mtime updates on in-place writes, and
+[stored times](src/dir.rs) distinguishing absent dates from 1980-01-01.
+The installed clock must be Send so the volume can move between task
+owners without an unsafe Send implementation.
+
+On update, recheck the clock bound, all slot access paths,
 directory cache invalidation and dirty-state ordering. Run the kernel FAT
 tests and both boots of the storage contract. The upstream README describes
 the unmodified release, not genrt's lifecycle API.

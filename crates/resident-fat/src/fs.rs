@@ -86,7 +86,7 @@ pub struct FileSystem<D: BlockDevice> {
     /// pointer, because a clock reasonably owns something: an offset, a
     /// peripheral handle, a fixed value a test wants to control.
     /// [`crate::time::FnClock`] covers the stateless case.
-    clock: alloc::boxed::Box<dyn crate::time::Clock>,
+    clock: alloc::boxed::Box<dyn crate::time::Clock + Send>,
     /// Whether this mount has set the volume's dirty flag.
     ///
     /// Also the record of whether anything has been written at all, which is
@@ -282,12 +282,18 @@ impl<D: BlockDevice> FileSystem<D> {
     /// and correct them: a device that learns the time from the network
     /// halfway through its life has files from both eras, and inventing a
     /// timestamp for the older ones would be worse than leaving them honest.
-    pub fn set_clock(&mut self, clock: alloc::boxed::Box<dyn crate::time::Clock>) {
+    /// # Arguments
+    /// * `clock` - Owned source that can move with the filesystem.
+    /// # Returns
+    /// Replaces and drops the previous clock without performing disk I/O.
+    pub fn set_clock(&mut self, clock: alloc::boxed::Box<dyn crate::time::Clock + Send>) {
         self.clock = clock;
     }
 
-    /// What the clock says, for stamping an entry.
-    pub(crate) fn now(&self) -> crate::time::DateTime {
+    /// # Returns
+    /// Current volume time, also used to stamp detached files. Calls
+    /// the installed clock; the genrt clock snapshots realtime under a lock.
+    pub fn now(&self) -> crate::time::DateTime {
         self.clock.now()
     }
 

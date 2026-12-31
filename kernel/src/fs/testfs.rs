@@ -22,7 +22,7 @@ use core::{
 
 struct File {
     node: Node,
-    permissions: u32,
+    attrs: Attributes,
     parent: u64,
     name: Vec<u8>,
     data: Vec<u8>,
@@ -89,7 +89,7 @@ impl TestFs {
             store: Slot::new(Store {
                 files: vec![File {
                     node: node(16),
-                    permissions: 0o644,
+                    attrs: Attributes::synthetic(0o644),
                     parent: 2,
                     name: b"seed".to_vec(),
                     data: format!("seed:{label}\n").into_bytes(),
@@ -240,7 +240,7 @@ impl TestFs {
                 .get((node.id - 16) as usize)
                 .ok_or(errno::ENOENT)?;
             let mut stat = Stat::generated(node, file.data.len() as u64);
-            stat.attrs.permissions = file.permissions;
+            stat.attrs = file.attrs;
             Ok(stat)
         })
     }
@@ -265,7 +265,7 @@ impl TestFs {
             }
             store.files.push(File {
                 node,
-                permissions,
+                attrs: Attributes::synthetic(permissions),
                 parent,
                 name: name.to_vec(),
                 data,
@@ -371,6 +371,15 @@ impl Backend for TestFs {
             self.delay(Some(1));
         }
         Ok(file)
+    }
+
+    fn setattr(&self, inode: &Inode<Self>, change: SetAttr) -> Result<(), Errno> {
+        let index = inode.node.id.checked_sub(16).ok_or(errno::ENOTSUP)?;
+        self.store.with(|store| {
+            let file = store.files.get_mut(index as usize).ok_or(errno::ENOENT)?;
+            file.attrs = file.attrs.changed(change)?;
+            Ok(())
+        })
     }
 
     fn stat(&self, inode: &Inode<Self>) -> Result<Stat, Errno> {

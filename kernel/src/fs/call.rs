@@ -128,6 +128,7 @@ fn ttyname(fd: usize, destination: usize, capacity: usize) -> Result<usize, Errn
 fn execute(context: &mut ActiveContext<'_>, request: SyscallRequest) -> Result<usize, Errno> {
     match request.number() {
         SYS_FSTAT | SYS_FSTATAT | SYS_FACCESSAT => metadata::query(request),
+        SYS_FCHMODAT | SYS_FCHOWNAT | SYS_UTIMENSAT => metadata::update(request),
         SYS_PATHCONF => pathconf(request),
         SYS_GETCWD => {
             let cwd = process::current_cwd_dir()?.path()?;

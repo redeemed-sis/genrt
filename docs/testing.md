@@ -789,6 +789,14 @@ a destination during cross-CPU opens, truncate, check zero fill and sync.
 A second QEMU boot checks the resulting names and bytes. The host extracts
 `LIFE.BIN` with mcopy and checks both partitions with `fsck.fat -n`.
 
+The `file-metadata` case sets realtime, changes a renamed file via both a
+dirfd and the original FD, and exercises unsupported changes and read-only
+mounts. The second boot checks its bytes, mode, owner, UTC access date and
+rounded mtime before reusing the name and modifying the detached inode.
+The host FAT test compares raw entry bytes, including unrelated attributes.
+The `vfs-contract` creation-mask case checks that chmod ignores umask and
+that a nanosecond-capable backend can retain both times independently.
+
 Physical Pi verification of [these lifecycle changes](storage.md#file-lifetime-and-recovery)
 is pending. Repeat with temporary files on writable DATA, sync, reboot,
 check persisted contents and inspect the unmounted partition with fsck.

@@ -341,8 +341,8 @@ pub struct DirEntry {
     index: u32,
     first_slot: u32,
     created: DateTime,
-    modified: DateTime,
-    accessed: DateTime,
+    modified: Option<DateTime>,
+    accessed: Option<DateTime>,
 }
 
 impl DirEntry {
@@ -413,18 +413,28 @@ impl DirEntry {
         self.created
     }
 
-    /// When the file was last written, to the nearest two seconds.
+    /// # Returns
+    /// Last modification time rounded down to two seconds, or the FAT
+    /// epoch if the date was absent. No I/O.
     pub fn modified(&self) -> DateTime {
-        self.modified
+        self.modified.unwrap_or(DateTime::EPOCH)
     }
 
-    /// When the file was last read, to the nearest day.
+    /// # Returns
+    /// Stored access date at midnight, or the FAT epoch if absent. No I/O.
     ///
     /// FAT records access as a date with no time at all. Many
     /// implementations never update it, this one included — a read that
     /// wrote to the volume would turn browsing a card into wearing it out.
     pub fn accessed(&self) -> DateTime {
-        self.accessed
+        self.accessed.unwrap_or(DateTime::EPOCH)
+    }
+
+    /// # Returns
+    /// Stored (access, modification) dates. None means a zero date field,
+    /// distinct from a genuine 1980-01-01. No allocation, locks or I/O.
+    pub fn stored_times(&self) -> (Option<DateTime>, Option<DateTime>) {
+        (self.accessed, self.modified)
     }
 
     /// The first slot this entry occupies, counting the long-name slots in
@@ -594,15 +604,19 @@ impl Directory {
                 // Access has a date and no time, and modification has no
                 // hundredths field — the extra precision belongs to
                 // creation alone.
-                accessed: DateTime::unpack(Packed {
-                    date: read_u16(entry, 0x12),
-                    time: 0,
-                    hundredths: 0,
+                accessed: (read_u16(entry, 0x12) != 0).then(|| {
+                    DateTime::unpack(Packed {
+                        date: read_u16(entry, 0x12),
+                        time: 0,
+                        hundredths: 0,
+                    })
                 }),
-                modified: DateTime::unpack(Packed {
-                    date: read_u16(entry, 0x18),
-                    time: read_u16(entry, 0x16),
-                    hundredths: 0,
+                modified: (read_u16(entry, 0x18) != 0).then(|| {
+                    DateTime::unpack(Packed {
+                        date: read_u16(entry, 0x18),
+                        time: read_u16(entry, 0x16),
+                        hundredths: 0,
+                    })
                 }),
             });
         }
@@ -697,17 +711,45 @@ pub(crate) fn write_dot_entries(into: &mut [u8], cluster: u32, parent: u32, at: 
     );
 }
 
-/// Rewrites just the first cluster and size of an existing entry.
+/// Change only the selected short-entry fields, retaining the creation
+/// timestamp, case flags, archive bit, name, size and cluster chain.
+/// # Arguments
+/// * `into` - One complete mutable short entry.
+/// * `read_only` - New read-only bit, if requested.
+/// * `accessed` - New access date, if requested.
+/// * `modified` - New modification time, if requested.
+/// # Returns
+/// Updates the supplied bytes in place without allocation or I/O.
+/// # Panics
+/// If the slice is too short to contain a selected field.
+pub(crate) fn set_metadata(
+    into: &mut [u8],
+    read_only: Option<bool>,
+    accessed: Option<DateTime>,
+    modified: Option<DateTime>,
+) {
+    if let Some(protect) = read_only {
+        let bit = Attributes::READ_ONLY.bits();
+        into[0x0B] = (into[0x0B] & !bit) | if protect { bit } else { 0 };
+    }
+    if let Some(at) = accessed {
+        into[0x12..0x14].copy_from_slice(&at.pack().date.to_le_bytes());
+    }
+    if let Some(at) = modified {
+        let stamp = at.pack();
+        into[0x16..0x18].copy_from_slice(&stamp.time.to_le_bytes());
+        into[0x18..0x1A].copy_from_slice(&stamp.date.to_le_bytes());
+    }
+}
+
+/// Rewrites the first cluster, size and mtime of an existing entry.
 ///
 /// Everything else — the name, the attributes, the case flags — is left
 /// exactly as it was, so updating a file cannot lose fields this crate does
 /// not model.
 pub(crate) fn update_entry(into: &mut [u8], first_cluster: u32, size: u32, at: DateTime) {
-    let stamp = at.pack();
-    into[0x14..0x16].copy_from_slice(&((first_cluster >> 16) as u16).to_le_bytes());
-    into[0x16..0x18].copy_from_slice(&stamp.time.to_le_bytes());
-    into[0x18..0x1A].copy_from_slice(&stamp.date.to_le_bytes());
-    into[0x1A..0x1C].copy_from_slice(&((first_cluster & 0xFFFF) as u16).to_le_bytes());
+    set_first_cluster(into, first_cluster);
+    set_metadata(into, None, None, Some(at));
     into[0x1C..0x20].copy_from_slice(&size.to_le_bytes());
 }
 

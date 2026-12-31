@@ -219,6 +219,71 @@ fn short_alias(fs: &Fat, directory: u32, name: &str) -> Vec<u8> {
 fn root_cluster(fs: &Fat) -> u32 {
     fs.with_volume(|volume| volume.filesystem.root_cluster())
 }
+
+#[test]
+fn metadata_updates_preserve_the_rest_of_the_directory_entry() {
+    use crate::fs::backend::{FileTime, SetAttr, TimeUpdate};
+    use resident_fat::DateTime;
+
+    let (fs, bytes) = fixture();
+    let offset = fs.with_volume(|vol| {
+        let volume = &mut vol.filesystem;
+        let file = volume.write_file("KEPT.BIN", b"data").unwrap();
+        let block = volume.boot_sector().cluster_sector(volume.root_cluster());
+        volume.sync().unwrap();
+        block as usize * SECTOR_SIZE + file.index() as usize * 32
+    });
+    drop(fs);
+    // Give the entry hidden and system attributes, which chmod must preserve.
+    bytes.lock().unwrap()[offset + 11] |= 0x06;
+    let slot = || -> [u8; 32] {
+        bytes.lock().unwrap()[offset..offset + 32]
+            .try_into()
+            .unwrap()
+    };
+    let mut expected = slot();
+    let ns = mounted(
+        Fat::new(Box::new(Memory {
+            bytes: bytes.clone(),
+        }))
+        .unwrap(),
+    );
+    let node = lookup(&ns, b"KEPT.BIN").unwrap();
+    let first = DateTime::EPOCH.to_unix_seconds();
+    let last = DateTime::LATEST.to_unix_seconds();
+    let times = |a, m| SetAttr::Times {
+        accessed: TimeUpdate::At(FileTime::whole(a)),
+        modified: TimeUpdate::At(FileTime::whole(m)),
+    };
+    for (uid, gid) in [(Some(1), None), (None, Some(1))] {
+        assert_eq!(node.setattr(SetAttr::Owner { uid, gid }), Err(errno::EPERM));
+    }
+    node.setattr(SetAttr::Owner {
+        uid: Some(0),
+        gid: None,
+    })
+    .unwrap();
+    assert_eq!(node.setattr(SetAttr::Mode(0o600)), Err(errno::ENOTSUP));
+    assert_eq!(node.setattr(times(last, last + 1)), Err(errno::EOVERFLOW));
+    assert_eq!(node.setattr(times(first - 1, last)), Err(errno::EOVERFLOW));
+    assert_eq!(slot(), expected);
+    node.setattr(SetAttr::Mode(0o444)).unwrap();
+    expected[11] |= 1;
+    assert_eq!(slot(), expected);
+    assert_eq!(node.open(rw()).err(), Some(errno::EACCES));
+    node.setattr(times(first, last)).unwrap();
+    let attrs = node.stat().unwrap().attrs;
+    assert_eq!(attrs.accessed, FileTime::whole(first));
+    assert_eq!(attrs.modified, FileTime::whole(last - 1));
+    node.setattr(SetAttr::Mode(0o644)).unwrap();
+    node.open(rw()).unwrap();
+    expected[11] &= !1;
+    let actual = slot();
+    expected[18..20].copy_from_slice(&actual[18..20]);
+    expected[22..26].copy_from_slice(&actual[22..26]);
+    assert_eq!(actual, expected);
+}
+
 #[test]
 fn mountpoints_follow_fat_case_and_short_name_aliases() {
     use crate::fs::{

@@ -91,6 +91,12 @@ pub const SYS_REALPATH: usize = 49;
 pub const SYS_ABORT: usize = 50;
 /// Set the shared Unix calendar clock from a normalized timespec.
 pub const SYS_CLOCK_SETTIME: usize = 51;
+/// Change permissions on a path or a pinned descriptor.
+pub const SYS_FCHMODAT: usize = 52;
+/// Request owner and group changes independently.
+pub const SYS_FCHOWNAT: usize = 53;
+/// Set access and modification times, including NOW and OMIT selectors.
+pub const SYS_UTIMENSAT: usize = 54;
 
 // Picolibc <time.h> values are passed through unchanged.
 const CLOCK_REALTIME: isize = 1;
@@ -207,7 +213,7 @@ fn dispatch_other(
         SYS_RENAMEAT | SYS_TRUNCATE | SYS_FTRUNCATE | SYS_SYNC | SYS_FSYNC | SYS_MOUNT
         | SYS_UMOUNT | SYS_OPENAT | SYS_MKDIRAT | SYS_UNLINKAT | SYS_FCNTL | SYS_LSEEK
         | SYS_FSTAT | SYS_FSTATAT | SYS_FACCESSAT | SYS_POLL | SYS_UMASK | SYS_PATHCONF
-        | SYS_TTYNAME | SYS_GETCWD | SYS_REALPATH => {
+        | SYS_TTYNAME | SYS_GETCWD | SYS_REALPATH | SYS_FCHMODAT | SYS_FCHOWNAT | SYS_UTIMENSAT => {
             fs::call::dispatch(context, request);
             Ok(())
         }

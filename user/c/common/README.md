@@ -191,6 +191,16 @@ truncated and do not hold children open.
   resets the shared cursor and discards this stream's buffered names and EOF.
   Directory changes between refills can cause skipped or repeated names.
 
+## File metadata
+
+[path.c](path.c) translates the Picolibc chmod, chown and utimens families
+to [three operations](../aarch64/README.md#changing-file-metadata). It
+passes the timespec pointer through to checked kernel usercopy, including
+NULL. The [stat overlay](../aarch64/include/sys/stat.h) supplies the two
+timestamp selectors missing from the pinned headers. Modes are passed
+without consulting umask. Unsupported changes fail with errno; no libc
+cache supplies synthetic results.
+
 ## Temporary files and directories
 
 Include `<stdlib.h>` and pass a writable array ending in at least six

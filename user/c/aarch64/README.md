@@ -227,6 +227,32 @@ Raw operations 30 (FSTAT), 31 (FSTATAT) and 32 (FACCESSAT) use the
 [genrt ABI](../../../memory/decisions/ADR-0099-file-metadata.md), not
 Picolibc constant values. See [field policies](../../../kernel/src/fs/README.md#metadata-and-access).
 
+## Changing file metadata
+
+Use `<sys/stat.h>` for `chmod`, `fchmod`, `fchmodat`, `utimensat` and
+`futimens`; `<unistd.h>` for `chown`, `lchown`, `fchown` and `fchownat`.
+They return 0 or -1 with errno. The `*at` calls accept 0 or
+`AT_SYMLINK_NOFOLLOW`. `lchown` selects the latter. An FD operation
+continues to address the open file after rename or unlink.
+
+| Raw syscall | Arguments |
+| --- | --- |
+| FCHMODAT (52) | dirfd, path, mode, flags |
+| FCHOWNAT (53) | dirfd, path, uid, gid, flags |
+| UTIMENSAT (54) | dirfd, path, times, flags |
+
+The [ABI](../../../memory/decisions/ADR-0119-file-metadata-updates.md)
+reserves `GENRT_AT_FD` for the port's descriptor forms only. The C API
+does not accept it. Invalid flags or nanoseconds return EINVAL, inaccessible
+input EFAULT, invalid required descriptors EBADF and missing names ENOENT.
+Pass -1 independently for uid or gid to leave it untouched.
+
+The timespec pair gives atime then mtime. Set `tv_nsec` to `UTIME_OMIT`
+to preserve a field or `UTIME_NOW` to sample realtime; both selectors
+ignore `tv_sec`. A null times pointer sets both to one sample. Until
+realtime reaches 1980, asking FAT32 for the current time fails with
+EOVERFLOW. See [filesystem capabilities](../../../kernel/src/fs/README.md#metadata-updates).
+
 ## Directory streams and relative operations
 
 **Rebuild all static ELFs and initramfs with the kernel.** The previous raw

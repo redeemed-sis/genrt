@@ -1,4 +1,4 @@
-//! Metadata ABI (ADR-0099). Encode directly into the verified public buffer
+//! Metadata ABI (ADR-0099, ADR-0119). Encode into the verified public buffer
 //! layout so an invalid destination fails usercopy, not a later EL0 store.
 use super::{
     Kind, PreemptGuard, SyscallRequest, copy_errno, copy_path, errno, namespace, path_base,
@@ -7,12 +7,18 @@ use super::{
 use crate::{
     device::DeviceKind,
     errno::Errno,
-    fs::backend::Stat,
-    syscall::{SYS_FACCESSAT, SYS_FSTAT},
+    fs::{
+        backend::{FileTime, SetAttr, Stat, TimeUpdate},
+        vfs::Location,
+    },
+    syscall::{SYS_FACCESSAT, SYS_FCHMODAT, SYS_FCHOWNAT, SYS_FSTAT, SYS_UTIMENSAT},
 };
 
 const AT_SYMLINK_NOFOLLOW: usize = 0x100;
 const AT_EACCESS: usize = 0x200;
+const AT_FD: usize = 0x1000;
+const UTIME_NOW: i64 = (1 << 30) - 1;
+const UTIME_OMIT: i64 = (1 << 30) - 2;
 const S_IFREG: u32 = 0o100000;
 const S_IFDIR: u32 = 0o040000;
 const S_IFCHR: u32 = 0o020000;
@@ -74,8 +80,14 @@ impl WireStat {
             size: stat.size.try_into().map_err(|_| errno::EOVERFLOW)?,
             block_size: stat.block_size.try_into().map_err(|_| errno::EOVERFLOW)?,
             blocks: stat.blocks.try_into().map_err(|_| errno::EOVERFLOW)?,
-            accessed: [stat.attrs.accessed, 0],
-            modified: [stat.attrs.modified, 0],
+            accessed: [
+                stat.attrs.accessed.seconds,
+                stat.attrs.accessed.nanos.into(),
+            ],
+            modified: [
+                stat.attrs.modified.seconds,
+                stat.attrs.modified.nanos.into(),
+            ],
             ..Self::default()
         })
     }
@@ -84,6 +96,16 @@ impl WireStat {
         // SAFETY: repr(C), all fields are initialized integers, both alignment
         // gaps are explicit reserved words and the fields total exactly 120 bytes.
         unsafe { core::slice::from_raw_parts(core::ptr::from_ref(self).cast(), size_of::<Self>()) }
+    }
+}
+
+fn resolve(dirfd: usize, ptr: usize, flags: usize) -> Result<Location, Errno> {
+    let path = copy_path(ptr)?;
+    let base = path_base(dirfd as isize, &path)?;
+    if flags & AT_SYMLINK_NOFOLLOW != 0 {
+        namespace()?.resolve_nofollow(base, &path)
+    } else {
+        namespace()?.resolve_query(base, &path)
     }
 }
 
@@ -109,9 +131,7 @@ pub(super) fn query(request: SyscallRequest) -> Result<usize, Errno> {
         let file = process::current_fd(request.arg(0))?;
         WireStat::file(file.location().device(), file.location().stat()?)?
     } else {
-        let path = copy_path(request.arg(1))?;
-        let base = path_base(request.arg(0) as isize, &path)?;
-        let location = namespace()?.resolve_query(base, &path)?;
+        let location = resolve(request.arg(0), request.arg(1), request.arg(3))?;
         let stat = location.stat()?;
         if access {
             stat.check_access(request.arg(2) as u32)?;
@@ -124,10 +144,93 @@ pub(super) fn query(request: SyscallRequest) -> Result<usize, Errno> {
     Ok(0)
 }
 
+fn times(ptr: usize) -> Result<SetAttr, Errno> {
+    let pair = if ptr == 0 {
+        [[0, UTIME_NOW]; 2]
+    } else {
+        // Snapshot both timespecs before resolving a name or changing a field.
+        let mut bytes = [0; 32];
+        {
+            let _copy = PreemptGuard::enter();
+            user::copy_from_user(&mut bytes, ptr).map_err(copy_errno)?;
+        }
+        core::array::from_fn(|i| {
+            core::array::from_fn(|j| {
+                let start = (2 * i + j) * 8;
+                i64::from_ne_bytes(bytes[start..start + 8].try_into().unwrap())
+            })
+        })
+    };
+    decode_times(pair)
+}
+
+fn decode_times(pair: [[i64; 2]; 2]) -> Result<SetAttr, Errno> {
+    let decode = |[seconds, nanos]: [i64; 2]| match nanos {
+        UTIME_NOW => Ok(TimeUpdate::Now),
+        UTIME_OMIT => Ok(TimeUpdate::Omit),
+        0..=999_999_999 => Ok(TimeUpdate::At(FileTime {
+            seconds,
+            nanos: nanos as u32,
+        })),
+        _ => Err(errno::EINVAL),
+    };
+    Ok(SetAttr::Times {
+        accessed: decode(pair[0])?,
+        modified: decode(pair[1])?,
+    })
+}
+
+pub(super) fn update(request: SyscallRequest) -> Result<usize, Errno> {
+    let [fd, path, arg, fourth, fifth, _] = *request.args();
+    let flags = if request.number() == SYS_FCHOWNAT {
+        fifth
+    } else {
+        fourth
+    };
+    if !matches!(flags, 0 | AT_SYMLINK_NOFOLLOW | AT_FD) || (flags == AT_FD && path != 0) {
+        return Err(errno::EINVAL);
+    }
+    let id = |value| {
+        let value = u32::try_from(value).map_err(|_| errno::EINVAL)?;
+        Ok::<_, Errno>((value != u32::MAX).then_some(value))
+    };
+    let change = match request.number() {
+        SYS_FCHMODAT => SetAttr::Mode(arg as u32 & 0o7777),
+        SYS_FCHOWNAT => SetAttr::Owner {
+            uid: id(arg)?,
+            gid: id(fourth)?,
+        },
+        SYS_UTIMENSAT => times(arg)?,
+        _ => return Err(errno::EINVAL),
+    };
+    let location = if flags == AT_FD {
+        process::current_fd(fd)?.location().clone()
+    } else {
+        resolve(fd, path, flags)?
+    };
+    location.setattr(change)?;
+    Ok(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::fs::backend::Node;
+
+    #[test]
+    fn time_selectors_ignore_seconds_and_defer_the_clock_read() {
+        assert_eq!(
+            decode_times([[i64::MAX, UTIME_NOW], [-1, UTIME_OMIT]]),
+            Ok(SetAttr::Times {
+                accessed: TimeUpdate::Now,
+                modified: TimeUpdate::Omit,
+            }),
+        );
+        assert_eq!(
+            decode_times([[0, UTIME_NOW], [0, 1_000_000_000]]),
+            Err(errno::EINVAL)
+        );
+    }
 
     #[test]
     fn wire_rejects_unrepresentable_sizes_and_initializes_reserved_fields() {

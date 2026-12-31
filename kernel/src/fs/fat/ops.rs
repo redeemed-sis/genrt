@@ -4,6 +4,7 @@
 use super::*;
 use crate::block::{BlockError, MAX_TRANSFER_SECTORS, SECTOR_SIZE};
 use core::ops::Range;
+use resident_fat::DateTime;
 
 type Mounted = resident_fat::FileSystem<io::Disk>;
 
@@ -49,7 +50,6 @@ fn child(
         node,
         name: entry.name().as_bytes().to_vec(),
         data: FatData {
-            write_protected: write_protected(entry),
             entry: SpinLock::new(Entry::Slot {
                 parent: dir.cluster,
                 index: entry.index(),
@@ -67,7 +67,6 @@ impl Backend for Fat {
         (
             ROOT,
             FatData {
-                write_protected: false,
                 entry: SpinLock::new(Entry::Root),
                 handle: Handle::Directory(Directory { cluster: self.root }),
             },
@@ -145,7 +144,6 @@ impl Backend for Fat {
                 },
                 name,
                 data: FatData {
-                    write_protected: false,
                     entry: SpinLock::new(Entry::Slot {
                         parent,
                         index: file.index(),
@@ -339,21 +337,72 @@ impl Backend for Fat {
         self.checked(|vol| metadata(&mut vol.filesystem, inode, self.readonly))
     }
 
+    fn setattr(&self, inode: &Inode<Self>, change: SetAttr) -> Result<(), Errno> {
+        self.checked(|vol| {
+            let entry = *inode.data.entry.lock();
+            let old = vol.current_attrs(inode, entry)?;
+            let mut next = old.changed(change)?;
+            let protect = if next.permissions == old.permissions {
+                None
+            } else {
+                match (inode.node.kind, next.permissions) {
+                    (Kind::File, 0o444) => Some(true),
+                    (Kind::File, 0o644) => Some(false),
+                    _ => return Err(errno::ENOTSUP),
+                }
+            };
+            let (accessed, modified) = match change {
+                SetAttr::Times { accessed, modified } => {
+                    // Validate both fields before writing either one.
+                    (
+                        (accessed != TimeUpdate::Omit)
+                            .then(|| fat_date(next.accessed))
+                            .transpose()?,
+                        (modified != TimeUpdate::Omit)
+                            .then(|| fat_date(next.modified))
+                            .transpose()?,
+                    )
+                }
+                _ => (None, None),
+            };
+            if let Some(at) = accessed {
+                next.accessed = FileTime::whole(at.to_unix_seconds() / 86_400 * 86_400);
+            }
+            if let Some(at) = modified {
+                next.modified = FileTime::whole(at.to_unix_seconds() / 2 * 2);
+            }
+            if next == old {
+                return Ok(());
+            }
+            match entry {
+                Entry::Root => Err(errno::ENOTSUP),
+                Entry::Detached(_) => {
+                    // Unlink may already have reused the old slot.
+                    *inode.data.entry.lock() = Entry::Detached(next);
+                    Ok(())
+                }
+                Entry::Slot { parent, index } => vol
+                    .filesystem
+                    .set_metadata_slot(parent, index, protect, accessed, modified)
+                    .map_err(fat_errno),
+            }
+        })
+    }
+
     fn open(
         &self,
         inode: Arc<Inode<Self>>,
         _binding: &Dentry,
         flags: OpenFlags,
     ) -> Result<Self::Open, Errno> {
-        if flags.write {
-            if self.readonly {
-                return Err(errno::EROFS);
-            }
-            if inode.data.write_protected {
-                return Err(errno::EACCES);
-            }
+        if flags.write && self.readonly {
+            return Err(errno::EROFS);
         }
         self.checked(|vol| {
+            if flags.write {
+                let entry = *inode.data.entry.lock();
+                vol.current_attrs(&inode, entry)?.check(2)?;
+            }
             if let Handle::File(slot) = &inode.data.handle {
                 if slot.lock().is_some() {
                     return Ok(());
@@ -371,6 +420,27 @@ impl Backend for Fat {
 }
 
 impl Volume {
+    // The volume lease stabilizes the placement and the cached directory.
+    // Do not walk the allocation chain just to check the write bit.
+    fn current_attrs(&mut self, inode: &Inode<Fat>, entry: Entry) -> Result<Attributes, Errno> {
+        match entry {
+            Entry::Root => Ok(Attributes::synthetic(0o755)),
+            Entry::Detached(attrs) => Ok(attrs),
+            Entry::Slot { parent, index } => {
+                let found = self
+                    .filesystem
+                    .read_dir(parent)
+                    .map_err(fat_errno)?
+                    .at(index)
+                    .ok_or(errno::EIO)?;
+                if identity(&self.identities, parent, found)? != inode.node {
+                    return Err(errno::EIO);
+                }
+                Ok(attributes(found, false))
+            }
+        }
+    }
+
     fn retain_detached(
         &mut self,
         inode: &Inode<Fat>,
@@ -388,6 +458,16 @@ impl Volume {
 }
 
 impl Inode<Fat> {
+    // Called with the volume lease held. Detached files have no on-disk
+    // entry for the library to stamp. Sample the clock outside spinlocks.
+    fn touch_detached(&self, fs: &Mounted) {
+        let entry = *self.data.entry.lock();
+        if let Entry::Detached(mut attrs) = entry {
+            attrs.modified = FileTime::whole(fs.now().to_unix_seconds() / 2 * 2);
+            *self.data.entry.lock() = Entry::Detached(attrs);
+        }
+    }
+
     fn with_file<R>(
         &self,
         work: impl FnOnce(&mut Mounted, &mut resident_fat::File) -> Result<R, Errno>,
@@ -436,11 +516,15 @@ impl FileOps for Arc<Inode<Fat>> {
                 return Err(errno::ENOTSUP);
             }
             let count = writable_prefix(fs, file, offset, end)?;
-            transfer(fs, offset, count, |fs, at, range| {
+            let progress = transfer(fs, offset, count, |fs, at, range| {
                 let bytes = &bytes[range];
                 fs.write_at(file, at, bytes)?;
                 Ok(bytes.len())
-            })
+            })?;
+            if progress.count != 0 {
+                self.touch_detached(fs);
+            }
+            Ok(progress)
         })
     }
 
@@ -455,7 +539,14 @@ impl FileOps for Arc<Inode<Fat>> {
             return Err(errno::EROFS);
         }
         let size = u32::try_from(size).map_err(|_| errno::EOVERFLOW)?;
-        self.with_file(|fs, file| fs.truncate(file, size).map_err(fat_errno))
+        self.with_file(|fs, file| {
+            let changed = size != file.len();
+            fs.truncate(file, size).map_err(fat_errno)?;
+            if changed {
+                self.touch_detached(fs);
+            }
+            Ok(())
+        })
     }
 
     fn sync(&mut self) -> Result<(), Errno> {
@@ -491,8 +582,9 @@ fn attributes(entry: &resident_fat::DirEntry, readonly: bool) -> Attributes {
     if readonly || write_protected(entry) {
         attrs.permissions &= !0o222;
     }
-    attrs.accessed = timestamp(entry.accessed());
-    attrs.modified = timestamp(entry.modified());
+    let (accessed, modified) = entry.stored_times();
+    attrs.accessed = FileTime::whole(accessed.map_or(0, timestamp));
+    attrs.modified = FileTime::whole(modified.map_or(0, timestamp));
     attrs
 }
 
@@ -546,19 +638,35 @@ fn metadata(fs: &mut Mounted, inode: &Inode<Fat>, readonly: bool) -> Result<Stat
     })
 }
 
-fn timestamp(date: resident_fat::DateTime) -> i64 {
-    // EpochClock writes this sentinel when wall time is unavailable.
-    if date == resident_fat::DateTime::EPOCH
-        || resident_fat::DateTime::new(
-            date.year,
-            date.month,
-            date.day,
-            date.hour,
-            date.minute,
-            date.second,
-            0,
-        )
-        .is_none()
+fn fat_date(time: FileTime) -> Result<DateTime, Errno> {
+    // The library conversion clamps. Explicit setters must not.
+    if !(DateTime::EPOCH.to_unix_seconds()..=DateTime::LATEST.to_unix_seconds())
+        .contains(&time.seconds)
+    {
+        return Err(errno::EOVERFLOW);
+    }
+    Ok(DateTime::from_unix_seconds(time.seconds))
+}
+
+#[cfg(not(test))]
+pub(super) fn fat_now() -> DateTime {
+    // A boot without a calendar source must still be able to create files.
+    FileTime::now()
+        .and_then(fat_date)
+        .unwrap_or(DateTime::EPOCH)
+}
+
+fn timestamp(date: DateTime) -> i64 {
+    if DateTime::new(
+        date.year,
+        date.month,
+        date.day,
+        date.hour,
+        date.minute,
+        date.second,
+        0,
+    )
+    .is_none()
     {
         0
     } else {

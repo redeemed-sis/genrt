@@ -8,6 +8,9 @@ only for when an existing file acquires its canonical handle.
 Partially superseded by [ADR-0109](ADR-0109-devfs-uart.md)
 for anonymous UART metadata.
 
+Partially superseded by [ADR-0119](ADR-0119-file-metadata-updates.md)
+for metadata updates, nanoseconds and the FAT epoch.
+
 ## Context
 
 Directory walkers need stable identities and relative lookup, including while

@@ -189,6 +189,37 @@ impl<D: BlockDevice> FileSystem<D> {
         self.open_slot(cluster, index)
     }
 
+    /// Update selected fields of an existing short entry. The caller must
+    /// retain exclusive volume ownership from identity lookup through update.
+    /// # Arguments
+    /// * `parent` - First cluster of the parent directory.
+    /// * `index` - Current short-entry slot, not a persistent identity.
+    /// * `read_only` - New read-only bit, or None to preserve it.
+    /// * `accessed` - New access date, or None to preserve it.
+    /// * `modified` - New modification timestamp, or None to preserve it.
+    /// # Returns
+    /// Success after a sector edit and directory cache invalidation.
+    /// May load the directory and block on device I/O; no handle invalidation.
+    /// # Errors
+    /// Absent slot, malformed directory or device failure.
+    pub fn set_metadata_slot(
+        &mut self,
+        parent: u32,
+        index: u32,
+        read_only: Option<bool>,
+        accessed: Option<DateTime>,
+        modified: Option<DateTime>,
+    ) -> Result<(), D::Error> {
+        if self.read_dir(parent)?.at(index).is_none() {
+            return Err(Error::NotFound {
+                name: String::new(),
+            });
+        }
+        self.edit_entry(parent, index, |entry| {
+            crate::dir::set_metadata(entry, read_only, accessed, modified);
+        })
+    }
+
     /// Open a linked slot under the caller's exclusive volume lease.
     /// # Arguments
     /// * `cluster` - Parent directory's first cluster.
@@ -232,6 +263,7 @@ impl<D: BlockDevice> FileSystem<D> {
     }
 
     /// Refuses a handle whose directory slot has stopped being its own.
+    /// Returns the stored mtime from the same lookup, if present and linked.
     ///
     /// Guards every operation that writes. The damage it prevents is not to
     /// the file named by the handle — that one is gone — but to whichever
@@ -255,18 +287,18 @@ impl<D: BlockDevice> FileSystem<D> {
     /// slot never belonged to it in the first place, which is the shape a
     /// handle carried across mounts has, since every generation of a fresh
     /// mount starts at zero.
-    fn check_live(&mut self, file: &File) -> Result<(), D::Error> {
+    fn check_live(&mut self, file: &File) -> Result<Option<DateTime>, D::Error> {
         if file.detached {
-            return Ok(());
+            return Ok(None);
         }
         let generation = self.generation(file.directory, file.index);
-        let live = generation == file.generation
-            && self
-                .read_dir(file.directory)?
-                .at(file.index)
-                .is_some_and(|entry| entry.short_name().as_bytes() == file.short_name.as_bytes());
-        if live {
-            return Ok(());
+        if generation == file.generation {
+            let entry = self.read_dir(file.directory)?.at(file.index);
+            if let Some(live) =
+                entry.filter(|e| e.short_name().as_bytes() == file.short_name.as_bytes())
+            {
+                return Ok(live.stored_times().1);
+            }
         }
         Err(Error::StaleFile {
             name: file.short_name.to_display_string_with(self.codepage()),
@@ -754,7 +786,7 @@ impl<D: BlockDevice> FileSystem<D> {
         // another file's clusters as well as another file's entry, so the
         // check has to come ahead of `write_chain` and not merely ahead of
         // the entry update.
-        self.check_live(file)?;
+        let modified = self.check_live(file)?;
         let end = offset + data.len() as u64;
         if end > u64::from(u32::MAX) {
             return Err(FatError::DiskFull {
@@ -780,6 +812,16 @@ impl<D: BlockDevice> FileSystem<D> {
                 crate::dir::update_entry(entry, first, size, now);
             })?;
             file.size = size;
+        } else if !file.detached {
+            // Only mtime changes on overwrite. Never republish a cached size
+            // or cluster, and skip the sector write within a two-second tick.
+            let mut stamp = now.pack();
+            stamp.hundredths = 0;
+            if modified != Some(DateTime::unpack(stamp)) {
+                self.edit_linked(file, |entry| {
+                    crate::dir::set_metadata(entry, None, None, Some(now));
+                })?;
+            }
         }
         Ok(())
     }

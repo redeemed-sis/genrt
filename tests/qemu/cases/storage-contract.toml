@@ -97,6 +97,11 @@ subject = "file-lifecycle"
 [[steps]]
 action = "expect_case"
 producer = "storage-supervisor"
+subject = "file-metadata"
+
+[[steps]]
+action = "expect_case"
+producer = "storage-supervisor"
 subject = "persistence"
 
 [[steps]]

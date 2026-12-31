@@ -1,6 +1,6 @@
 //! Bounded mount topology. Locations pair a filesystem-local binding with its mount.
 use super::{
-    backend::{Backend, FileOps, Kind, NAME_MAX, Node, OpenFlags, Stat},
+    backend::{Backend, FileOps, Kind, NAME_MAX, Node, OpenFlags, SetAttr, Stat},
     inode::{Dentry, Link, Rename, build_path},
 };
 use crate::{
@@ -86,6 +86,9 @@ impl Location {
     }
     pub(super) fn stat(&self) -> Result<Stat, Errno> {
         self.dentry.inode.stat()
+    }
+    pub(super) fn setattr(&self, change: SetAttr) -> Result<(), Errno> {
+        self.dentry.inode.setattr(change)
     }
     pub(super) fn open(&self, flags: OpenFlags) -> Result<Box<dyn FileOps>, Errno> {
         self.dentry.inode.clone().open(&self.dentry, flags)
@@ -273,6 +276,12 @@ impl Namespace {
     /// Advisory queries check each visited directory, including before '..'.
     /// Do not turn these checks into authorization for ordinary operations.
     pub(super) fn resolve_query(&self, base: Location, path: &[u8]) -> Result<Location, Errno> {
+        // No backend has symbolic links yet. When links are added, only
+        // the following query may dereference a final link here.
+        self.resolve_nofollow(base, path)
+    }
+
+    pub(super) fn resolve_nofollow(&self, base: Location, path: &[u8]) -> Result<Location, Errno> {
         self.walk(base, path, OpenFlags::default(), true)
             .map(|(location, _)| location)
     }

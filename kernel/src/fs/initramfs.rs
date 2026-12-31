@@ -4,7 +4,7 @@ use cpio_reader::Mode;
 
 use crate::memory::vm;
 
-use super::backend::Attributes;
+use super::backend::{Attributes, FileTime};
 use super::ramfs::{self, MountedRamfs, RamFile};
 
 const NEWC_MAGIC: &[u8] = b"070701";
@@ -68,8 +68,8 @@ fn parse_newc(image: &'static [u8]) -> Result<MountedRamfs, InitramfsError> {
             uid: entry.uid(),
             gid: entry.gid(),
             links: entry.nlink(),
-            accessed: 0,
-            modified: entry.mtime() as i64, // newc stores unsigned 32-bit seconds.
+            accessed: FileTime::whole(0),
+            modified: FileTime::whole(entry.mtime() as i64), // newc: unsigned 32-bit seconds.
         };
         match file_type(entry.mode()) {
             MODE_REGULAR_FILE => {
@@ -253,8 +253,8 @@ mod tests {
                 uid: 11,
                 gid: 12,
                 links: 1,
-                modified: 12345,
-                accessed: 0,
+                modified: FileTime::whole(12345),
+                accessed: FileTime::whole(0),
             }
         );
         assert_eq!(file.check_access(1), Ok(()));

@@ -354,8 +354,15 @@ run/debug/release composition remains diskless. The standalone release launcher
 does not attach disks.
 
 Use `ls -l /mnt/disk` to see permissions, logical sizes and UTC modification
-times. A dash means no usable timestamp. FAT32 modes are synthesized; see
-[metadata and access](../kernel/src/fs/README.md#metadata-and-access).
+times. A dash means no usable timestamp. The FAT epoch (1980-01-01) is
+a valid timestamp, also used for ordinary writes until the clock is set.
+Explicit timestamp requests outside 1980 through 2107 fail with EOVERFLOW;
+access dates round down to a UTC day and modification times to two seconds.
+
+On writable FAT32, programs can switch a file between 0644 and 0444 with
+`chmod`. Ownership remains 0:0. Other modes or owners cannot be preserved
+by copying a file to FAT. To preserve timestamps, apply them **after** the
+last write, then sync. See the [backend matrix](../kernel/src/fs/README.md#metadata-updates).
 
 The shell can inspect mounted files with `ls` and `cat`, and redirect external
 commands' stdout. This example assumes the default DATA mount succeeded:

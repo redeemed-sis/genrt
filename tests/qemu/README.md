@@ -122,6 +122,10 @@ remain uninstrumented and reject diagnostic kernel markers.
   immediate name reuse, moved cwd and directory descriptors, open destination
   replacement during cross-CPU lookup, zero extension and global sync.
   Both boots and the host verify the final eight bytes of LIFE.BIN.
+  `file-metadata` covers chmod, chown and utimens through Picolibc, including
+  readonly errors, realtime, preservation on rejected changes and a renamed
+  file. The second boot verifies META.BIN before checking that a detached FD
+  cannot mutate the new file at that name. Host fsck checks both partitions.
   The long-listings case runs production /bin/ls on /, /bin, FAT,
   regular files and mixed operands. It checks bounded stdout/stderr captures,
   UTC formatting and exit status, without interpreting serial output.

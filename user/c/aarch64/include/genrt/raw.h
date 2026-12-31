@@ -56,6 +56,12 @@
 #define SYS_ABORT 50
 /* Only CLOCK_REALTIME is adjustable. x1 points to a timespec. */
 #define SYS_CLOCK_SETTIME 51
+/* dirfd, path, mode or times[2], flags; FCHOWNAT takes uid, gid before flags. */
+#define SYS_FCHMODAT 52
+#define SYS_FCHOWNAT 53
+#define SYS_UTIMENSAT 54
+/* Explicit descriptor target: fd in x0, NULL path, no other flags. */
+#define GENRT_AT_FD 0x1000
 
 /* SYS_WAITPID result word, distinct from all exit codes and faults. */
 #define GENRT_WAIT_ABORTED (1 << 16)

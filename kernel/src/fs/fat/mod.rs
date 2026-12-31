@@ -116,7 +116,6 @@ enum Handle {
 }
 
 pub(super) struct FatData {
-    write_protected: bool,
     entry: SpinLock<Entry>,
     handle: Handle,
 }
@@ -130,13 +129,6 @@ struct Volume {
     failed: Option<Errno>,
     retry_metadata: bool,
 }
-
-// SAFETY: the only erased non-Send member in resident-fat 0.3.1 is its clock.
-// This private owner is constructed only with the library's Send EpochClock;
-// no custom clock is installed or exposed. Disk and canonical handles are Send.
-// No references escape the exclusive lease; moving the owner never permits
-// concurrent filesystem access. Re-audit this invariant on dependency updates.
-unsafe impl Send for Volume {}
 
 /// Mounted FAT32 instance with canonical handles and exclusive logical ownership.
 /// Only lease transfer uses a lock; library allocations and I/O are task work.
@@ -177,6 +169,10 @@ impl Fat {
         resident_fat::BlockDevice::read(&mut disk, 0, &mut boot).map_err(block_errno)?;
         validate_geometry(&boot)?;
         let mut filesystem = resident_fat::FileSystem::mount(disk).map_err(fat_errno)?;
+        // Host fixtures have no kernel boot epoch. They retain the library's
+        // fixed clock unless a test supplies a controlled clock.
+        #[cfg(not(test))]
+        filesystem.set_clock(Box::new(resident_fat::FnClock::new(ops::fat_now)));
         let root = filesystem.root_cluster();
         let readonly = filesystem.device().is_read_only();
         filesystem.device_mut().release();

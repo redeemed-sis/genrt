@@ -468,6 +468,13 @@ static int creation_mask(void) {
     CHECK(fstatat(dir, "masked", &st, 0) == 0 && (st.st_mode & 0777) == 0750);
     int fd = openat(dir, "masked/file", O_CREAT | O_EXCL | O_WRONLY, 0666);
     CHECK(fd >= 3 && fstat(fd, &st) == 0 && (st.st_mode & 0777) == 0640);
+    CHECK(fchmodat(dir, "masked/file", 0677, AT_SYMLINK_NOFOLLOW) == 0);
+    const struct timespec times[2] = {{123, 456}, {789, 987654321}};
+    CHECK(futimens(fd, times) == 0 && fstat(fd, &st) == 0);
+    CHECK((st.st_mode & 0777) == 0677 && st.st_atime == 123 && st.st_atim.tv_nsec == 456
+          && st.st_mtime == 789 && st.st_mtim.tv_nsec == 987654321);
+    CHECK(futimens(fd, NULL) == 0 && fstat(fd, &st) == 0
+          && st.st_atime == st.st_mtime && st.st_atim.tv_nsec == st.st_mtim.tv_nsec);
     CHECK(close(fd) == 0 && close(dir) == 0);
 
     pid_t child = fork();
