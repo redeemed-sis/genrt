@@ -166,6 +166,8 @@ remain uninstrumented and reject diagnostic kernel markers.
   entry per call. CPU2 exits only after the parent blocks in `wait`;
   CPU1 stays alive until an exact join. The fixture also exercises
   `ECHILD`, a remote abort and `wait(NULL)` on an already published exit.
+  CPU3 also changes realtime after CPU0 blocks in an absolute monotonic
+  sleep but before its deadline. CPU0 checks the deadline on return.
   Both this and `kernel-contract`
   sample prefilled stack margins; the pass threshold is 4 KiB remaining.
 - `userspace-contract`: production kernel plus test supervisor, exact
@@ -220,6 +222,8 @@ remain uninstrumented and reject diagnostic kernel markers.
   owner-local absolute sleep on a secondary CPU, and a short production
   `taskset 1 rtbench` run. `wait-any` checks concurrent fork/exec batches,
   foreign and stale PIDs, status-pointer retry and unsupported selectors.
+  [`realtime-clock`](user/realtime.h) verifies the boot epoch, calendar
+  formatting, rejected updates and two-way time changes across CPUs 0 and 1.
   `abnormal-termination` checks repeated local and
   remote aborts with closed output, skipped exit handlers, unsupported
   signals, invalid status storage, single reaping and ordinary exit 134.

@@ -258,6 +258,11 @@ accepted ADRs remain authoritative when details differ.
   context pointers. Only architecture code interprets register layouts. Context switching remains bounded and
   allocation-free.
 - The architected timer runs in per-CPU one-shot nearest-deadline mode.
+- `CLOCK_REALTIME` starts at the Unix epoch plus uptime. Any process can
+  replace the system-wide time until reboot. No RTC or network synchronization
+  is assumed. Picolibc `time()` and `gettimeofday()` read this same clock.
+  Raw clock IDs and sleep flags now match Picolibc; kernel and userspace
+  must be rebuilt together. See [ADR-0118](decisions/ADR-0118-realtime-clock.md).
 - The same architecture counter is the userspace `CLOCK_MONOTONIC` domain.
   Checked nanosecond conversion provides normalized observation and resolution,
   relative sleeps, and drift-free `TIMER_ABSTIME` deadlines without a second
@@ -424,7 +429,7 @@ accepted ADRs remain authoritative when details differ.
   `renameat`, `truncate`, `ftruncate`, `sync`, `umount`, `poll`, `umask`,
   `uname`, `sethostname`, `sysconf`, `pathconf`, `ttyname`, `realpath`,
   `fstat`, `fstatat`, `faccessat`, `chdir`, `getcwd`, `brk`, `fork`, `execve`, `waitpid`, `sched_setforkaffinity`,
-  `sched_getaffinity`, `clock_gettime`, `clock_getres`, `clock_nanosleep`,
+  `sched_getaffinity`, `clock_gettime`, `clock_getres`, `clock_settime`, `clock_nanosleep`,
   Linux-shaped `reboot`, `exit` and `abort`. Failures use negative errno. Restart and
   power off use PSCI on QEMU and the watchdog/firmware backend on Pi. Both
   are terminal on success and allocate nothing; all processes may

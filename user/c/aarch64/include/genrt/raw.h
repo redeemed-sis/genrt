@@ -2,9 +2,6 @@
 
 #include <stdint.h>
 
-#define GENRT_CLOCK_MONOTONIC 1
-#define GENRT_TIMER_ABSTIME 1
-
 #define SYS_READ 0
 #define SYS_WRITE 1
 #define SYS_EXIT 2
@@ -20,6 +17,7 @@
 #define SYS_SCHED_SETFORKAFFINITY 11
 #define SYS_SCHED_GETAFFINITY 12
 #define SYS_REBOOT 13
+/* Clock IDs and TIMER_ABSTIME use Picolibc <time.h> values directly. */
 #define SYS_CLOCK_GETTIME 14
 #define SYS_CLOCK_GETRES 15
 #define SYS_CLOCK_NANOSLEEP 16
@@ -56,6 +54,8 @@
 #define SYS_REALPATH 49
 /* No arguments. Aborts the calling process and never returns. */
 #define SYS_ABORT 50
+/* Only CLOCK_REALTIME is adjustable. x1 points to a timespec. */
+#define SYS_CLOCK_SETTIME 51
 
 /* SYS_WAITPID result word, distinct from all exit codes and faults. */
 #define GENRT_WAIT_ABORTED (1 << 16)

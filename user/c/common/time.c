@@ -2,6 +2,7 @@
 #include <errno.h>
 #include <stdint.h>
 #include <time.h>
+#include "abi.h"
 
 #define NANOSECONDS_PER_SECOND UINT64_C(1000000000)
 
@@ -14,6 +15,7 @@ static uint64_t clock_frequency(void) {
 
 int clock_gettime(clockid_t clockid, struct timespec *tp) {
     if (clockid != CLOCK_MONOTONIC) {
+        if (clockid == CLOCK_REALTIME) return genrt_realtime_read(tp);
         errno = EINVAL;
         return -1;
     }
@@ -42,7 +44,8 @@ int clock_gettime(clockid_t clockid, struct timespec *tp) {
 }
 
 int clock_getres(clockid_t clockid, struct timespec *res) {
-    if (clockid != CLOCK_MONOTONIC) {
+    /* Setting realtime changes its origin, not its tick frequency. */
+    if (clockid != CLOCK_MONOTONIC && clockid != CLOCK_REALTIME) {
         errno = EINVAL;
         return -1;
     }

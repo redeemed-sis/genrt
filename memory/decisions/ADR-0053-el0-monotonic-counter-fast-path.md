@@ -10,6 +10,9 @@ syscall ABI, clock domain, conversion, and blocking sleep semantics remain.
 
 Partially superseded by [ADR-0098](ADR-0098-picolibc.md) for the public clock constants and error reporting.
 
+Partially superseded by [ADR-0118](ADR-0118-realtime-clock.md) for raw
+selectors and realtime observations, not the monotonic fast path.
+
 ## Context
 
 Periodic applications observe release and execution time through the public

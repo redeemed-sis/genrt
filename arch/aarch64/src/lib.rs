@@ -456,6 +456,22 @@ pub extern "C" fn arch_counter_now() -> u64 {
     timer::counter()
 }
 
+/// Sample the physical counter inside a caller's synchronization boundary.
+/// # Returns
+/// Raw ticks, with instruction synchronization on both sides. EL1 only;
+/// no allocation, lock acquisition, IRQ changes or scheduler calls.
+#[unsafe(no_mangle)]
+pub extern "C" fn arch_counter_ordered() -> u64 {
+    let value: u64;
+    // SAFETY: EL1 owns counter access. Do not mark this asm nomem: neither
+    // the compiler nor the CPU may move the sample across the lock edges.
+    unsafe {
+        asm!("isb", "mrs {value}, CNTPCT_EL0", "isb",
+             value = out(reg) value, options(nostack, preserves_flags));
+    }
+    value
+}
+
 /// Discover storage and publish drivers through the kernel device registry.
 ///
 /// Call once on CPU0 from the ordinary kernel init thread, after runtime VM and

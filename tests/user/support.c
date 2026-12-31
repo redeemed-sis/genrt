@@ -21,9 +21,6 @@ int main(void) {
     CHECK(genrt_open_flags(O_NONBLOCK) == 04000);
     CHECK(genrt_status_flags(06002) == (O_RDWR | O_APPEND | O_NONBLOCK));
     CHECK(genrt_errno(GENRT_EAGAIN) == EAGAIN);
-    CHECK(genrt_clock_id(CLOCK_MONOTONIC) == 1 && genrt_clock_id(77) < 0);
-    CHECK(genrt_sleep_flags(0) == 0 && genrt_sleep_flags(TIMER_ABSTIME) == 1);
-    CHECK(genrt_sleep_flags(32) < 0);
     uint64_t value;
     CHECK(genrt_parse_u64_decimal("18446744073709551615", UINT64_MAX, &value) == 0);
     CHECK(value == UINT64_MAX);

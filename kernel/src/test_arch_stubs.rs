@@ -238,6 +238,10 @@ extern "C" fn arch_counter_now() -> u64 {
     COUNTER_NOW.get()
 }
 #[unsafe(no_mangle)]
+extern "C" fn arch_counter_ordered() -> u64 {
+    COUNTER_NOW.get()
+}
+#[unsafe(no_mangle)]
 extern "C" fn arch_counter_freq_hz() -> u64 {
     1_000_000
 }

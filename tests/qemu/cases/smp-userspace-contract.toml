@@ -96,6 +96,11 @@ subject = "taskset-placement"
 [[steps]]
 action = "expect_case"
 producer = "smp-api-supervisor"
+subject = "realtime-clock"
+
+[[steps]]
+action = "expect_case"
+producer = "smp-api-supervisor"
 subject = "secondary-monotonic-sleep"
 
 [[steps]]

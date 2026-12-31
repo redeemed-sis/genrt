@@ -451,14 +451,40 @@ with `-EINVAL`; a returned architecture rejection is reported as `-ENOTSUP`,
 `/bin/poweroff` use only this wrapper. The current kernel has no credentials,
 so every process may request terminal power control.
 
+## Calendar time
+
+`CLOCK_REALTIME` starts at 1970-01-01 00:00:00 UTC at kernel entry, then
+advances with uptime. It is unsynchronized: no RTC, build date, network
+time or persistent state is used. Any process under the single-identity
+policy can set it, including backward. A change affects every CPU and
+process until another update or reboot.
+
+The [raw ABI](include/genrt/raw.h) uses Picolibc values directly:
+`CLOCK_REALTIME = 1`, `CLOCK_MONOTONIC = 4`, `TIMER_ABSTIME = 4`.
+**Rebuild userspace with the kernel.** The previous raw clock ID 1 meant
+monotonic; old binaries can silently read the wrong clock.
+
+| Syscall | Arguments | Clocks |
+| --- | --- | --- |
+| `clock_gettime` (14) | ID, writable timespec | Both |
+| `clock_getres` (15) | ID, optional writable timespec | Both |
+| `clock_nanosleep` (16) | ID, flags, request, optional remainder | Monotonic only |
+| `clock_settime` (51) | ID, readable timespec | Realtime only |
+
+Setters accept seconds from 0 through `INT64_MAX` and nanoseconds from
+0 through 999999999. Invalid fields or clock IDs give `EINVAL`; bad input
+addresses give `EFAULT`. Failed calls leave the mapping unchanged. When
+elapsed time carries the result beyond signed 64-bit seconds, reads give
+`EOVERFLOW` until the clock is set back. See
+[ADR-0118](../../../memory/decisions/ADR-0118-realtime-clock.md).
+
 ## Monotonic time and sleep
 
-The raw `clock_gettime`, `clock_getres`, and `clock_nanosleep` ABI uses syscall
-numbers 14, 15, and 16. Public library observation/resolution instead reads
-CNTPCT/CNTFRQ directly at EL0 through the counter adapter; only sleep enters
-the kernel. Each runtime CPU enables read permission, not EL0 timer control.
-Only `CLOCK_MONOTONIC` is supported; its epoch is unspecified, and all
-CPUs observe the same architecture counter domain. `struct timespec`
+The library reads monotonic time and both clock resolutions directly at
+EL0 via CNTPCT/CNTFRQ. Realtime reads, updates and sleeps enter the kernel.
+Each runtime CPU enables counter reads, not EL0 timer control.
+`CLOCK_MONOTONIC` has an unspecified epoch and all CPUs observe the same
+architecture counter domain. `struct timespec`
 uses signed 64-bit `time_t`/`long` fields and successful observations are
 normalized to `0 <= tv_nsec < 1000000000`.
 
@@ -469,8 +495,7 @@ deadlines return immediately. `nanosleep` delegates to relative
 `clock_nanosleep`; `sleep` and `usleep` are userspace-only wrappers and add no
 kernel syscall.
 
-Picolibc uses 4 for both `CLOCK_MONOTONIC` and `TIMER_ABSTIME`; the
-raw ABI uses 1 for each. `clock_nanosleep` returns a positive error number.
+`clock_nanosleep` returns a positive error number.
 `nanosleep`, `clock_gettime` and `clock_getres` return -1 and set errno on
 failure. Unsupported clocks, flags and malformed durations give EINVAL;
 overflow gives EOVERFLOW. NULL gettime gives EFAULT; NULL getres is valid.

@@ -12,6 +12,9 @@ whole-second CLI restriction only.
 
 Partially superseded by [ADR-0098](ADR-0098-picolibc.md) for the public clock constants and error reporting.
 
+Partially superseded by [ADR-0118](ADR-0118-realtime-clock.md) for the
+raw clock selectors and the monotonic-only observation restriction.
+
 ## Context
 
 genrt already schedules kernel sleeps and timeouts with the AArch64 generic

@@ -275,11 +275,23 @@ Picolibc supplies getopt, string functions, double and 64-bit formatting.
 prefixes or partial consumption. It checks the caller's limit before every
 multiply and addition.
 
-[time.c](time.c) reads the physical counter and frequency at EL0; non-NULL
-outputs must be writable. Raw syscalls still validate pointers. The sleep
-adapter maps Picolibc clock and flag constants to the monotonic kernel ABI.
+[time.c](time.c) observes monotonic time and both resolutions at EL0;
+non-NULL outputs must be writable. Raw syscalls validate pointers. Clock IDs
+and sleep flags use [Picolibc values directly](../aarch64/README.md#calendar-time).
 rtbench prepares all buffers before the first observation and does not
 allocate, initialize streams or format output in the measured interval.
+
+[realtime.c](realtime.c) reads and sets the shared Unix clock. Picolibc's
+`time()` calls `gettimeofday()`, which truncates normalized nanoseconds to
+microseconds and ignores the obsolete timezone pointer without touching it.
+Supply a writable `struct timeval`; NULL returns `EFAULT`. Both APIs report
+the same epoch as `clock_gettime(CLOCK_REALTIME, ...)`. A read failure
+returns -1 and sets errno.
+
+Calendar conversion stays in Picolibc. With `TZ` unset the default is
+zero-offset GMT. `TZ=UTC0` with `tzset()` selects the UTC abbreviation
+at the same offset. `localtime`, `mktime` and `strftime` use this
+process-local setting; it never changes the kernel clock.
 
 See [ADR-0098](../../../memory/decisions/ADR-0098-picolibc.md) and
 [verification](../../../docs/testing.md).

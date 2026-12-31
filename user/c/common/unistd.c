@@ -14,13 +14,12 @@ int execve(const char *path, char *const argv[], char *const envp[]) {
 
 _Static_assert(sizeof(struct timespec) == 16 && sizeof(time_t) == 8 &&
                offsetof(struct timespec, tv_nsec) == 8, "kernel timespec ABI");
+_Static_assert(CLOCK_REALTIME == 1 && CLOCK_MONOTONIC == 4 && TIMER_ABSTIME == 4,
+               "Picolibc clock selectors must match the kernel ABI");
 
 int clock_nanosleep(clockid_t id, int flags, const struct timespec *req,
                     struct timespec *rem) {
-    int clock = genrt_clock_id(id);
-    int mode = genrt_sleep_flags(flags);
-    if (clock < 0 || mode < 0) return EINVAL;
-    long result = genrt_syscall4(SYS_CLOCK_NANOSLEEP, clock, mode, (long)req, (long)rem);
+    long result = genrt_syscall4(SYS_CLOCK_NANOSLEEP, id, flags, (long)req, (long)rem);
     return result < 0 ? genrt_errno(-result) : 0;
 }
 

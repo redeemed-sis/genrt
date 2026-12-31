@@ -19,7 +19,7 @@ const AARCH64_USER_CRT0: &str = "user/c/aarch64/crt0.S";
 const AARCH64_USER_INCLUDE_DIR: &str = "user/c/aarch64/include";
 const USER_COMMON_INCLUDE_DIR: &str = "user/c/include";
 const TLSF_SOURCE: &str = "user/c/third_party/tlsf/tlsf.c";
-const USER_SUPPORT_SOURCES: [&str; 13] = [
+const USER_SUPPORT_SOURCES: [&str; 14] = [
     "user/c/common/start.c",
     "user/c/common/parse.c",
     "user/c/common/unistd.c",
@@ -27,6 +27,7 @@ const USER_SUPPORT_SOURCES: [&str; 13] = [
     "user/c/common/identity.c",
     "user/c/common/config.c",
     "user/c/common/time.c",
+    "user/c/common/realtime.c",
     "user/c/common/path.c",
     "user/c/common/realpath.c",
     "user/c/common/temporary.c",
@@ -418,10 +419,18 @@ fn check_user_host_program(directory: &Path, name: &str, wrap_write: bool) -> Re
             "user/c/common/identity.c",
         ]);
     }
-    if matches!(name, "config" | "realpath" | "termination") {
+    if matches!(name, "config" | "realpath" | "termination" | "time") {
         // Use the target libc's selectors, limits and wait macros.
         if name == "realpath" {
             compiler.args(["-Dmalloc=test_malloc", "-Dfree=test_free"]);
+        } else if name == "time" {
+            compiler.args([
+                "-I",
+                "tests/user/time_host_include",
+                "-Dclock_settime=test_clock_settime",
+                "-Dgettimeofday=test_gettimeofday",
+                "user/c/common/realtime.c",
+            ]);
         } else if name == "termination" {
             compiler.args([
                 "-D_exit=test_exit",
@@ -448,15 +457,6 @@ fn check_user_host_program(directory: &Path, name: &str, wrap_write: bool) -> Re
             "-I",
             "tests/user/time_host_include",
         ]);
-    }
-    if name == "time" {
-        compiler.args([
-            "-I",
-            "tests/user/time_host_include",
-            "-I",
-            "tests/user/rtbench_host_include",
-        ]);
-        compiler.arg("user/c/common/time.c");
     }
     compiler.arg(format!("tests/user/{name}.c"));
     for name in USER_SUPPORT_HOST_TEST_SOURCES {
@@ -1533,10 +1533,12 @@ fn verify_user_clock_fast_path(object: &Path) -> Result<()> {
         Command::new("llvm-nm").arg("--undefined-only").arg(object),
         "failed to inspect clock dependencies",
     )?;
-    if undefined
-        .lines()
-        .any(|line| line.split_whitespace().last() != Some("errno"))
-        || !code.contains("CNTPCT_EL0")
+    if undefined.lines().any(|line| {
+        !matches!(
+            line.split_whitespace().last(),
+            Some("errno" | "genrt_realtime_read")
+        )
+    }) || !code.contains("CNTPCT_EL0")
         || !code.contains("CNTFRQ_EL0")
         || code
             .lines()

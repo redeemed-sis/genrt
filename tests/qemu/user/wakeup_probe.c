@@ -33,6 +33,31 @@ int main(void) {
         if (child < 0 || waitpid(child, &status, 0) != child
             || !WIFSIGNALED(status) || WTERMSIG(status) != SIGABRT || guard != 0x12345678)
             return 1;
+        /* CPU3 may only set the wall clock while CPU0 is asleep. Check
+         * both the original monotonic deadline and the new calendar time
+         * before entering any other blocking call. */
+        struct timespec deadline, actual, wall;
+        const struct timespec jump = {.tv_sec = 1700000000};
+        if (sched_setforkaffinity(3) || clock_gettime(CLOCK_MONOTONIC, &deadline)) return 1;
+        deadline.tv_nsec += 500000000;
+        if (deadline.tv_nsec >= 1000000000) {
+            deadline.tv_sec++;
+            deadline.tv_nsec -= 1000000000;
+        }
+        child = fork();
+        if (child == 0) {
+            return clock_settime(CLOCK_REALTIME, &jump)
+                || clock_gettime(CLOCK_MONOTONIC, &actual)
+                || actual.tv_sec > deadline.tv_sec
+                || (actual.tv_sec == deadline.tv_sec && actual.tv_nsec >= deadline.tv_nsec);
+        }
+        if (child < 0 || clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &deadline, NULL)
+            || clock_gettime(CLOCK_MONOTONIC, &actual)
+            || actual.tv_sec < deadline.tv_sec
+            || (actual.tv_sec == deadline.tv_sec && actual.tv_nsec < deadline.tv_nsec)
+            || clock_gettime(CLOCK_REALTIME, &wall) || wall.tv_sec < jump.tv_sec
+            || waitpid(child, &status, 0) != child || status != 0)
+            return 1;
         /* The kernel fixture delays this wait(NULL) until CPU3 has exited. */
         if (sched_setforkaffinity(3)) return 1;
         child = fork();
@@ -42,7 +67,7 @@ int main(void) {
     const struct timespec duration = {.tv_sec = 0, .tv_nsec = 1000000};
     for (unsigned i = 0; i < 32; i++) {
         struct timespec before, after;
-        if (genrt_syscall2(SYS_CLOCK_GETTIME, GENRT_CLOCK_MONOTONIC, (long)&before) != 0
+        if (genrt_syscall2(SYS_CLOCK_GETTIME, CLOCK_MONOTONIC, (long)&before) != 0
             || nanosleep(&duration, 0) != 0
             || clock_gettime(CLOCK_MONOTONIC, &after) != 0
             || after.tv_sec < before.tv_sec

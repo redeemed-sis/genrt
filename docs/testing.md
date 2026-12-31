@@ -361,9 +361,24 @@ The public monotonic clock reads CNTPCT at EL0, without a syscall. Tests bracket
 raw clock observations with fast readings on CPU0 and CPU2, compare resolution,
 check normalized monotonic values, and isolate an invalid non-NULL fast-output
 pointer in a child. Raw clock syscall tests still require EFAULT for invalid
-buffers. Clock host tests substitute counter/frequency values; guest build
-checks require counter instructions, forbid SVC and allow only the external
-`errno` data symbol in the clock object.
+buffers. Guest build checks require counter instructions and forbid SVC in
+the EL0 clock object. Its only allowed external references are `errno` and
+the separate `genrt_realtime_read` adapter.
+
+The [calendar clock](../user/c/aarch64/README.md#calendar-time) is tested
+without an RTC or the host's current date:
+
+- `cargo test -p kernel --lib --locked` advances a controlled counter across
+  two settings and checks second carry, overflow and unchanged timer programming.
+  `cargo xtask check` covers Picolibc selectors, microsecond truncation and
+  syscall errors in the [host adapter test](../tests/user/time.c).
+- `smp-userspace-contract` checks `time`, `gettimeofday` and `clock_gettime`
+  after 2038, the UTC year-2000 boundary and invalid updates. CPUs 0 and 1
+  acknowledge 128 pairs of forward and backward changes and bound each
+  timestamp against elapsed monotonic time.
+- `smp-boot` gates the CPU3 setter on CPU0 blocking in `clock_nanosleep`.
+  The child verifies it changed wall time before the original absolute
+  deadline. The parent verifies it did not wake early and sees the change.
 
 `kernel-contract` runs a sole EL0 probe with 32 sleeps per process lifetime.
 Test-only counters require 32 direct idle handoffs and exactly two hardware

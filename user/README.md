@@ -317,11 +317,11 @@ does not set the userspace PC.
 - `<genrt/affinity.h>` exposes fixed CPU sets and immutable process-affinity queries.
 - `<sys/reboot.h>` exposes Linux-compatible restart and power-off operations;
   the wrapper hides raw reboot magic values.
-- `<time.h>` and `<unistd.h>` expose monotonic clock observation, relative and
-  absolute sleeps, and conventional `sleep`/`usleep` wrappers.
-  Public `clock_gettime`/`clock_getres` read the physical counter at EL0 without
-  SVC. Non-NULL outputs must be writable C objects; raw clock syscalls retain
-  kernel pointer validation and EFAULT. Sleep still enters the kernel.
+- `<time.h>` and `<unistd.h>` expose monotonic observation at EL0, relative
+  and absolute monotonic sleeps, and `sleep`/`usleep` wrappers. The separate
+  [calendar clock](c/aarch64/README.md#calendar-time) supports `clock_settime`,
+  `time` and `gettimeofday` (`<sys/time.h>`). It starts at the Unix epoch
+  on every boot and is not synchronized to an RTC.
 - Shell line editing and command policy are userspace responsibilities.
 
 Do not assume unimplemented OS services or raw flat-binary loading paths. Syscall changes

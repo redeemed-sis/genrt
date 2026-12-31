@@ -788,11 +788,25 @@ pub(crate) fn gate_child_exit() {
     }
 }
 
+/// Hold the CPU3 clock setter until CPU0 commits its absolute sleep.
+/// # Returns
+/// After bounded test-only task sleeps, without allocation or nested locks.
+/// # Panics
+/// If the parent is missing or never blocks before the test deadline.
+pub(crate) fn gate_clock_update() {
+    let parent = crate::process::parent_thread_for_test().expect("clock probe parent");
+    let limit = time::uptime_ms() + WORKER_TIMEOUT_MS;
+    while !sched::blocked_for_test(parent) {
+        assert!(time::uptime_ms() < limit, "parent did not sleep");
+        sched::msleep(1);
+    }
+}
+
 fn preemptible_waitpid() -> ScenarioResult {
     let pid = crate::process::spawn_first_user_process().map_err(|_| "SPAWN_PARENT")?;
     if crate::process::process_join(pid) != Ok(crate::process::ProcessExitStatus::Exited(0))
-        // Wait-any, exact join, ECHILD, exact abort, already-exited child.
-        || WAITPID_ENTRIES.load(Ordering::Relaxed) != 5
+        // Wait-any, exact join, ECHILD, abort, clock setter, already-exited child.
+        || WAITPID_ENTRIES.load(Ordering::Relaxed) != 6
     {
         return Err("WAITPID_RESUME");
     }

@@ -1,4 +1,5 @@
 mod poll;
+pub(crate) mod realtime;
 pub use poll::{Deadline, PollClock};
 
 use crate::{
@@ -14,6 +15,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 unsafe extern "C" {
     fn arch_counter_now() -> u64;
+    fn arch_counter_ordered() -> u64;
     fn arch_counter_freq_hz() -> u64;
     fn arch_timer_arm_deadline(deadline: u64);
     fn arch_timer_disarm();
@@ -81,15 +83,14 @@ pub(crate) enum TimeInitError {
 pub(crate) enum TimeConversionError {
     /// The architecture reported a zero counter frequency.
     InvalidFrequency,
-    /// The requested duration or absolute timestamp does not fit in `u64`
-    /// counter units.
+    /// The requested duration or timestamp exceeds the destination range.
     Overflow,
 }
 
-/// Normalized monotonic timestamp used at the syscall boundary.
+/// Normalized nonnegative time, in the epoch of the requested clock.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub(crate) struct MonotonicTime {
-    /// Whole seconds since the unspecified monotonic epoch.
+pub(crate) struct ClockTime {
+    /// Whole seconds since the clock's epoch.
     pub(crate) seconds: u64,
     /// Fractional nanoseconds in the range `0..1_000_000_000`.
     pub(crate) nanoseconds: u32,
@@ -479,6 +480,13 @@ pub fn now_counter() -> u64 {
 }
 
 #[inline(always)]
+fn ordered_counter() -> u64 {
+    // SAFETY: the architecture orders this observation against the
+    // caller's lock acquisition and release on a runtime CPU.
+    unsafe { arch_counter_ordered() }
+}
+
+#[inline(always)]
 pub fn counter_freq_hz() -> u64 {
     // SAFETY: the architecture layer exposes the architected timer frequency.
     unsafe { arch_counter_freq_hz() }
@@ -499,9 +507,7 @@ pub fn counter_freq_hz() -> u64 {
 ///
 /// Returns [`TimeConversionError::InvalidFrequency`] if the architecture
 /// reports a zero frequency.
-pub(crate) fn counter_to_monotonic_time(
-    counter: u64,
-) -> Result<MonotonicTime, TimeConversionError> {
+pub(crate) fn counter_to_monotonic_time(counter: u64) -> Result<ClockTime, TimeConversionError> {
     counter_to_monotonic_time_at_frequency(counter, counter_freq_hz())
 }
 
@@ -571,13 +577,13 @@ pub(crate) fn monotonic_duration_to_counts(
 ///
 /// Returns [`TimeConversionError::InvalidFrequency`] if the architecture
 /// reports a zero frequency.
-pub(crate) fn monotonic_resolution() -> Result<MonotonicTime, TimeConversionError> {
+pub(crate) fn monotonic_resolution() -> Result<ClockTime, TimeConversionError> {
     let frequency = counter_freq_hz();
     if frequency == 0 {
         return Err(TimeConversionError::InvalidFrequency);
     }
     let nanoseconds = div_ceil(1_000_000_000u128, frequency as u128).max(1);
-    Ok(MonotonicTime {
+    Ok(ClockTime {
         seconds: (nanoseconds / 1_000_000_000) as u64,
         nanoseconds: (nanoseconds % 1_000_000_000) as u32,
     })
@@ -615,7 +621,7 @@ pub(crate) fn mark_boot() {
 /// # Returns
 /// A normalized duration, or none before publication or with an invalid
 /// counter frequency. No allocation, locks, or scheduler calls.
-pub(crate) fn since_boot() -> Option<MonotonicTime> {
+pub(crate) fn since_boot() -> Option<ClockTime> {
     let start = *BOOT_COUNTER.get()?;
     counter_to_monotonic_time(now_counter().wrapping_sub(start)).ok()
 }
@@ -947,14 +953,14 @@ fn scale_to_counts(units: u64, denom_per_second: u64) -> u64 {
 fn counter_to_monotonic_time_at_frequency(
     counter: u64,
     frequency: u64,
-) -> Result<MonotonicTime, TimeConversionError> {
+) -> Result<ClockTime, TimeConversionError> {
     if frequency == 0 {
         return Err(TimeConversionError::InvalidFrequency);
     }
     let seconds = counter / frequency;
     let remainder = counter % frequency;
     let nanoseconds = ((remainder as u128) * 1_000_000_000u128 / frequency as u128) as u32;
-    Ok(MonotonicTime {
+    Ok(ClockTime {
         seconds,
         nanoseconds,
     })
@@ -1142,7 +1148,7 @@ mod tests {
     fn counter_time_conversion_is_normalized_and_rounds_deadlines_up() {
         assert_eq!(
             counter_to_monotonic_time_at_frequency(1_500_001, 1_000_000),
-            Ok(MonotonicTime {
+            Ok(ClockTime {
                 seconds: 1,
                 nanoseconds: 500_001_000,
             })

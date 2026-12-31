@@ -364,6 +364,8 @@ static void taskset_placement(void) {
     gtrt_pass(producer, name);
 }
 
+#include "realtime.h"
+
 static void secondary_monotonic_sleep(void) {
     const char *name = "secondary-monotonic-sleep";
     struct timespec parent_before;
@@ -385,7 +387,7 @@ static void secondary_monotonic_sleep(void) {
         if (!gtrt_affinity_is_only(0, 2)
             || clock_gettime(CLOCK_MONOTONIC, &deadline) != 0
             || timespec_before(&deadline, &parent_before)
-            || genrt_syscall2(SYS_CLOCK_GETTIME, GENRT_CLOCK_MONOTONIC, (long)&raw) != 0
+            || genrt_syscall2(SYS_CLOCK_GETTIME, CLOCK_MONOTONIC, (long)&raw) != 0
             || clock_gettime(CLOCK_MONOTONIC, &actual) != 0
             || timespec_before(&raw, &deadline) || timespec_before(&actual, &raw)) {
             exit(80);
@@ -528,6 +530,7 @@ int main(int argc, char **argv) {
     remote_fault_reap();
     affinity_validation();
     taskset_placement();
+    realtime_clock();
     secondary_monotonic_sleep();
     secondary_rtbench();
     gtrt_done(producer, "smp-userspace-contract");

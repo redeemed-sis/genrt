@@ -37,8 +37,8 @@ a production-ready or latency-certified operating system.
 - Freestanding C shell with UART input, line editing, tab completion and stdout
   redirection. [Send and receive binary files](docs/uart-transfer.md) over the
   same UART using YMODEM. The [program manifest](user/c/programs.toml) lists the shipped tools.
-- POSIX-like monotonic clock observation and relative/absolute sleep APIs,
-  including `/bin/sleep`.
+- Monotonic time and relative/absolute sleep, including `/bin/sleep`, plus
+  an [adjustable calendar clock](user/c/aarch64/README.md#calendar-time).
 - Linux-shaped system restart and power off through architecture-owned backends.
 - Declarative QEMU contracts using a test-only machine protocol rather than
   human log matching.

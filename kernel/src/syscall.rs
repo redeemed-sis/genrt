@@ -89,9 +89,13 @@ pub const SYS_TTYNAME: usize = 48;
 pub const SYS_REALPATH: usize = 49;
 /// Terminate only the calling process with an explicit abort cause.
 pub const SYS_ABORT: usize = 50;
+/// Set the shared Unix calendar clock from a normalized timespec.
+pub const SYS_CLOCK_SETTIME: usize = 51;
 
-const CLOCK_MONOTONIC: isize = 1;
-const TIMER_ABSTIME: usize = 1;
+// Picolibc <time.h> values are passed through unchanged.
+const CLOCK_REALTIME: isize = 1;
+const CLOCK_MONOTONIC: isize = 4;
+const TIMER_ABSTIME: usize = 4;
 const NANOSECONDS_PER_SECOND: i64 = 1_000_000_000;
 const USER_TIMESPEC_FIELD_SIZE: usize = core::mem::size_of::<i64>();
 const USER_TIMESPEC_SIZE: usize = USER_TIMESPEC_FIELD_SIZE * 2;
@@ -255,6 +259,10 @@ fn dispatch_other(
             sys_clock_getres(context, request);
             Ok(())
         }
+        SYS_CLOCK_SETTIME => {
+            context.set_syscall_result(errno::syscall_ret(sys_clock_settime(request)));
+            Ok(())
+        }
         SYS_PROFILE_CONTROL | SYS_PROFILE_READ => {
             #[cfg(feature = "wake-profile")]
             sys_profile(context, request);
@@ -342,8 +350,12 @@ fn sys_reboot(context: &mut ActiveContext<'_>, request: SyscallRequest) {
 
 fn sys_clock_gettime(context: &mut ActiveContext<'_>, request: SyscallRequest) {
     let result = (|| {
-        validate_clock_id(request.arg(0) as isize)?;
-        let now = time::counter_to_monotonic_time(time::now_counter()).map_err(time_errno)?;
+        let now = match request.arg(0) as isize {
+            CLOCK_MONOTONIC => time::counter_to_monotonic_time(time::now_counter()),
+            CLOCK_REALTIME => time::realtime::get(),
+            _ => return Err(errno::EINVAL),
+        }
+        .map_err(time_errno)?;
         copy_timespec_to_user(request.arg(1), now)?;
         Ok(0)
     })();
@@ -352,7 +364,9 @@ fn sys_clock_gettime(context: &mut ActiveContext<'_>, request: SyscallRequest) {
 
 fn sys_clock_getres(context: &mut ActiveContext<'_>, request: SyscallRequest) {
     let result = (|| {
-        validate_clock_id(request.arg(0) as isize)?;
+        if !matches!(request.arg(0) as isize, CLOCK_MONOTONIC | CLOCK_REALTIME) {
+            return Err(errno::EINVAL);
+        }
         let result_ptr = request.arg(1);
         if result_ptr != 0 {
             let resolution = time::monotonic_resolution().map_err(time_errno)?;
@@ -363,24 +377,38 @@ fn sys_clock_getres(context: &mut ActiveContext<'_>, request: SyscallRequest) {
     context.set_syscall_result(errno::syscall_ret(result));
 }
 
+fn sys_clock_settime(request: SyscallRequest) -> Result<usize, errno::Errno> {
+    if request.arg(0) as isize != CLOCK_REALTIME {
+        return Err(errno::EINVAL);
+    }
+    let unix = {
+        let _copy = crate::sync::preempt::PreemptGuard::enter();
+        copy_timespec_from_user(request.arg(1))?
+    };
+    #[cfg(feature = "qemu-test-smp-boot")]
+    crate::test_support::smp_boot::gate_clock_update();
+    time::realtime::set(unix);
+    Ok(0)
+}
+
 fn sys_clock_nanosleep(context: &mut ActiveContext<'_>, request: SyscallRequest) {
     // `rem` stays in the ABI for future signal interruption. Without signals,
     // successful sleeps cannot report a remainder, so the pointer is neither
     // read nor validated yet.
     let _remaining_ptr = request.arg(3);
     let result = (|| {
-        validate_clock_id(request.arg(0) as isize)?;
+        if request.arg(0) as isize != CLOCK_MONOTONIC {
+            return Err(errno::EINVAL);
+        }
         let flags = request.arg(1);
         if flags & !TIMER_ABSTIME != 0 {
             return Err(errno::EINVAL);
         }
 
-        let requested = copy_timespec_from_user(request.arg(2))?;
-        let seconds = u64::try_from(requested.seconds).map_err(|_| errno::EINVAL)?;
-        let nanoseconds = u32::try_from(requested.nanoseconds).map_err(|_| errno::EINVAL)?;
-        if requested.nanoseconds >= NANOSECONDS_PER_SECOND {
-            return Err(errno::EINVAL);
-        }
+        let time::ClockTime {
+            seconds,
+            nanoseconds,
+        } = copy_timespec_from_user(request.arg(2))?;
 
         let deadline = if flags == TIMER_ABSTIME {
             time::monotonic_time_to_counter(seconds, nanoseconds).map_err(time_errno)?
@@ -459,34 +487,23 @@ fn sys_profile(context: &mut ActiveContext<'_>, request: SyscallRequest) {
     context.set_syscall_result(errno::syscall_ret(result));
 }
 
-#[derive(Copy, Clone)]
-struct UserTimespec {
-    seconds: i64,
-    nanoseconds: i64,
-}
-
-fn validate_clock_id(clock_id: isize) -> Result<(), errno::Errno> {
-    if clock_id == CLOCK_MONOTONIC {
-        Ok(())
-    } else {
-        Err(errno::EINVAL)
-    }
-}
-
-fn copy_timespec_from_user(ptr: usize) -> Result<UserTimespec, errno::Errno> {
+fn copy_timespec_from_user(ptr: usize) -> Result<time::ClockTime, errno::Errno> {
     let mut bytes = [0u8; USER_TIMESPEC_SIZE];
     user::copy_from_user(&mut bytes, ptr).map_err(user_copy_errno)?;
     let seconds = i64::from_ne_bytes(core::array::from_fn(|index| bytes[index]));
     let nanoseconds = i64::from_ne_bytes(core::array::from_fn(|index| {
         bytes[USER_TIMESPEC_FIELD_SIZE + index]
     }));
-    Ok(UserTimespec {
-        seconds,
-        nanoseconds,
+    if seconds < 0 || !(0..NANOSECONDS_PER_SECOND).contains(&nanoseconds) {
+        return Err(errno::EINVAL);
+    }
+    Ok(time::ClockTime {
+        seconds: seconds as u64,
+        nanoseconds: nanoseconds as u32,
     })
 }
 
-fn copy_timespec_to_user(ptr: usize, value: time::MonotonicTime) -> Result<(), errno::Errno> {
+fn copy_timespec_to_user(ptr: usize, value: time::ClockTime) -> Result<(), errno::Errno> {
     let seconds = i64::try_from(value.seconds).map_err(|_| errno::EOVERFLOW)?;
     let mut bytes = [0u8; USER_TIMESPEC_SIZE];
     bytes[..USER_TIMESPEC_FIELD_SIZE].copy_from_slice(&seconds.to_ne_bytes());

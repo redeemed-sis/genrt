@@ -6,6 +6,9 @@ Accepted. Partially supersedes ADR-0045 and ADR-0053 (public constants and
 errors), ADR-0046 (standard C library), and ADR-0086 (public brk errors).
 The syscall ABI, TLSF ownership and entry stack do not change.
 
+Partially superseded by [ADR-0118](ADR-0118-realtime-clock.md) for raw
+clock IDs and sleep flags, which now match Picolibc directly.
+
 ## Context
 
 genrt's private headers and formatting routines require every C program to

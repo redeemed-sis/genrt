@@ -449,7 +449,11 @@ Changes that invalidate one require architecture review and an ADR.
 - Linux-shaped reboot validation precedes one allocation-free terminal power
   hook. PSCI and HVC remain architecture-owned; success never returns, and
   current policy permits requests from every process.
-- POSIX-like time ABI exposes only `CLOCK_MONOTONIC`; `sleep` and `usleep` are
+- Raw clock selectors and sleep flags match Picolibc. Only `CLOCK_REALTIME`
+  is adjustable. Readers observe a consistent system-wide calendar anchor
+  and counter sample. Usercopy and conversion stay outside the anchor lock.
+  Changing wall time cannot move deadlines or reprogram timers.
+- Sleeps use only `CLOCK_MONOTONIC`; `sleep` and `usleep` are
   userspace wrappers, and the nullable remaining-time ABI stays reserved until
   userspace signal interruption exists.
 - Kernel code never directly trusts a user pointer; access goes through the

@@ -200,8 +200,11 @@ All of these hooks compile out in normal builds. See the
 [phase profiling guide](../../docs/wake-profiling.md).
 
 Every CPU's timer initialization enables only `CNTKCTL_EL1.EL0PCTEN`, permitting
-EL0 physical-counter and frequency reads. Public library `clock_gettime` and
-`clock_getres` use that same kernel monotonic domain without SVC. Virtual reads,
+EL0 physical-counter and frequency reads. The library reads monotonic time
+and both clock resolutions without SVC. Calendar observations and updates
+use `arch_counter_ordered` in EL1: ISBs keep the counter sample inside the
+[calendar lock](../../kernel/src/time/realtime.rs) without changing the
+ordinary counter path used by timing and profiling. Virtual reads,
 event streams, and EL0 timer programming remain disabled; raw clock syscalls
 remain available with kernel pointer validation. See
 [ADR-0053](../../memory/decisions/ADR-0053-el0-monotonic-counter-fast-path.md).

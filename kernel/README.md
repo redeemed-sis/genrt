@@ -13,7 +13,7 @@ hooks.
 | `dtb` | Shared borrowed runtime firmware reader, checked MMIO translation and generic boot-memory interpretation |
 | `cpu` | Typed logical CPU identity and bounded boot hardware registry |
 | `sched` | Per-CPU thread states, controlled scheduler calls, preemption, typed waits, and lifecycle |
-| `time` | Monotonic counter conversion and one-shot timed events |
+| `time` | Monotonic counter conversion, adjustable calendar clock and one-shot timed events |
 | `profile` (optional) | [Bounded sleep/wakeup sessions](src/profile/README.md); rtbench reads frozen records and prints a console report |
 | `ipc` | Bounded mailbox buffers, wait queues, and timeout integration |
 | `process` | [Bounded process table and lifecycle](src/process/README.md), address-space/image ownership, fork/exec/wait, cwd/FD access |
@@ -166,11 +166,17 @@ acquires no locks, and is valid on any online CPU. A successful backend call is
 terminal; a returned rejection becomes a syscall errno. Until genrt gains
 credentials, this operation is intentionally available to every process.
 
-`SYS_CLOCK_GETTIME`, `SYS_CLOCK_GETRES`, and `SYS_CLOCK_NANOSLEEP` expose only
-`CLOCK_MONOTONIC`. Checked conversion keeps observations and absolute deadlines
-in the architecture counter domain, rounds sleep deadlines upward, and reports
-overflow instead of saturating. Relative and absolute sleeps block through the
-existing owner-local scheduler deadline path.
+`SYS_CLOCK_GETTIME` and `SYS_CLOCK_GETRES` support `CLOCK_MONOTONIC` and
+`CLOCK_REALTIME`. [Realtime](src/time/realtime.rs) starts at Unix epoch on
+each boot. `SYS_CLOCK_SETTIME` replaces the shared calendar timestamp and
+corresponding counter sample under a task-side lock. Readers pair the anchor
+with an ordered counter sample under that lock and convert after releasing it.
+No usercopy or timer programming occurs under the lock.
+
+`SYS_CLOCK_NANOSLEEP` accepts only monotonic deadlines. Checked conversion
+rounds deadlines upward and reports overflow instead of saturating. Neither
+relative nor absolute sleeps consult the calendar mapping. See
+[ADR-0118](../memory/decisions/ADR-0118-realtime-clock.md).
 
 For active capabilities and limitations, see
 [`memory/current-state.md`](../memory/current-state.md). Kernel changes must

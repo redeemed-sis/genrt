@@ -17,6 +17,18 @@ use super::{
 static CHILD_EXIT: [WaitQueue; MAX_PROCESSES] = [const { WaitQueue::new() }; MAX_PROCESSES];
 
 #[cfg(feature = "qemu-test-smp-boot")]
+/// Identify the parent running the SMP absolute-sleep probe.
+/// # Returns
+/// The parent's generation-bearing main thread, or none if no parent is
+/// present. Bounded table lookup, without allocation or blocking.
+pub(crate) fn parent_thread_for_test() -> Option<sched::ThreadId> {
+    let pid = current_process_id()?;
+    let table = table_mut();
+    let parent = table.slot(pid)?.process.parent?;
+    table.slot(parent)?.process.main_thread
+}
+
+#[cfg(feature = "qemu-test-smp-boot")]
 /// Observe the parent's wait-any subscription in the SMP fixture.
 /// # Returns
 /// True for a committed block. Bounded, no allocation or nested locks.

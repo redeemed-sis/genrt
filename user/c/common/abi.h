@@ -48,10 +48,5 @@ static inline int genrt_status_flags(int raw) {
     return flags;
 }
 
-static inline int genrt_clock_id(clockid_t id) {
-    return id == CLOCK_MONOTONIC ? 1 : -GENRT_EINVAL;
-}
-
-static inline int genrt_sleep_flags(int flags) {
-    return flags == 0 ? 0 : flags == TIMER_ABSTIME ? 1 : -GENRT_EINVAL;
-}
+/* Only calendar reads cross into the kernel. Sleep remains monotonic. */
+int genrt_realtime_read(struct timespec *tp);

@@ -143,7 +143,7 @@ inspects the final disassembly for FP/AdvSIMD register operands outside
 `arch_user_registers_save` and `arch_user_registers_restore` and requires
 both transfers to be present. The Rust kernel target remains soft-float.
 
-The host support test checks flag, clock and errno conversions and decimal
+The host support test checks flag and errno conversions and decimal
 parsing. Guest tests exercise Picolibc with the real genrt syscall adapters.
 The same host check builds the shell-private input/parser tests without write
 interposition. `tests/user/shell.c` additionally executes the production command
@@ -162,11 +162,12 @@ observations and sleep mocks. Host printf and dprintf wrappers use vsnprintf
 and the same injected partial-write sink as direct writes.
 No test adapter path or production test conditional enters guest builds.
 
-`tests/user/time.c` substitutes only the architecture counter adapter to test
-public clock conversion, rounding, normalization, and error limits. Guest
-builds instead disassemble the complete clock object, require physical counter
-and frequency reads, reject SVC, and reject undefined helper dependencies.
-This verifies the supported clock path at both debug and release optimization.
+`tests/user/time.c` uses the pinned Picolibc headers with a controlled
+counter and stubbed realtime syscalls to test rounding, normalization,
+microsecond conversion and errors. Guest builds disassemble the EL0 clock
+object, require physical counter and frequency reads and reject SVC.
+The only allowed external symbols are `errno` and `genrt_realtime_read`;
+the latter lives in the separate realtime syscall adapter.
 
 Linked kernels are checked separately: disassembly must contain no SVC
 instruction and no FP/AdvSIMD access outside the user-bank transfer routines.

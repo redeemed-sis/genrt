@@ -451,14 +451,14 @@ static int syscall_boundaries(void) {
     static const unsigned char readonly[16] = {0};
     /* A read-only input is valid; hardware permission checks must not require
      * write permission. Unmapped addresses inside the user interval still fail. */
-    if (genrt_syscall4(SYS_CLOCK_NANOSLEEP, GENRT_CLOCK_MONOTONIC, GENRT_TIMER_ABSTIME,
+    if (genrt_syscall4(SYS_CLOCK_NANOSLEEP, CLOCK_MONOTONIC, TIMER_ABSTIME,
                       (long)readonly, 0) != 0
-        || genrt_syscall4(SYS_CLOCK_NANOSLEEP, GENRT_CLOCK_MONOTONIC, 0,
+        || genrt_syscall4(SYS_CLOCK_NANOSLEEP, CLOCK_MONOTONIC, 0,
                          0x0000006000000000L, 0) != -GTRT_EFAULT) return 11;
     const size_t mask_size = sizeof(cpu_set_t);
     for (size_t alignment = 0; alignment < sizeof(unsigned long); alignment++) {
         memset(pages + 128 + alignment, 0, sizeof(struct timespec));
-        if (genrt_syscall4(SYS_CLOCK_NANOSLEEP, GENRT_CLOCK_MONOTONIC, GENRT_TIMER_ABSTIME,
+        if (genrt_syscall4(SYS_CLOCK_NANOSLEEP, CLOCK_MONOTONIC, TIMER_ABSTIME,
                           (long)(pages + 128 + alignment), 0) != 0) return 12;
         size_t start = 4096 - mask_size / 2 + alignment;
         memset(pages, 0xa5, sizeof(pages));
@@ -479,7 +479,7 @@ static int syscall_boundaries(void) {
         start = 4096 - sizeof(struct timespec) / 2 + alignment;
         memset(pages, 0xa5, sizeof(pages));
         memset(pages + start, 0, sizeof(struct timespec));
-        if (genrt_syscall4(SYS_CLOCK_NANOSLEEP, GENRT_CLOCK_MONOTONIC, 0,
+        if (genrt_syscall4(SYS_CLOCK_NANOSLEEP, CLOCK_MONOTONIC, 0,
                            (long)(pages + start), 0) != 0) {
             return 3;
         }
@@ -493,7 +493,7 @@ static int syscall_boundaries(void) {
         }
     }
 
-    if (genrt_syscall2(SYS_CLOCK_GETTIME, GENRT_CLOCK_MONOTONIC, (long)readonly)
+    if (genrt_syscall2(SYS_CLOCK_GETTIME, CLOCK_MONOTONIC, (long)readonly)
         != -GTRT_EFAULT) {
         return 5;
     }
@@ -506,8 +506,8 @@ static int syscall_boundaries(void) {
         saved[index] = edge[index];
         edge[index] = 0xa5;
     }
-    long output = genrt_syscall2(SYS_CLOCK_GETTIME, GENRT_CLOCK_MONOTONIC, (long)edge);
-    long input = genrt_syscall4(SYS_CLOCK_NANOSLEEP, GENRT_CLOCK_MONOTONIC, 0,
+    long output = genrt_syscall2(SYS_CLOCK_GETTIME, CLOCK_MONOTONIC, (long)edge);
+    long input = genrt_syscall4(SYS_CLOCK_NANOSLEEP, CLOCK_MONOTONIC, 0,
                                 (long)edge, 0);
     int unchanged = 1;
     for (size_t index = 0; index < sizeof(saved); index++) {
@@ -689,7 +689,7 @@ static int time_api(void) {
     }
     if (clock_getres(CLOCK_MONOTONIC, NULL) != 0
         || !(clock_getres(77, &resolution) == -1 && errno == EINVAL)
-        || genrt_syscall2(SYS_CLOCK_GETRES, GENRT_CLOCK_MONOTONIC, 1)
+        || genrt_syscall2(SYS_CLOCK_GETRES, CLOCK_MONOTONIC, 1)
                != -GTRT_EFAULT) {
         return 2;
     }
@@ -698,7 +698,7 @@ static int time_api(void) {
         || timespec_before(&end, &start) || start.tv_nsec < 0
         || start.tv_nsec >= 1000000000L
         || !(clock_gettime(77, &end) == -1 && errno == EINVAL)
-        || genrt_syscall2(SYS_CLOCK_GETTIME, GENRT_CLOCK_MONOTONIC, 1)
+        || genrt_syscall2(SYS_CLOCK_GETTIME, CLOCK_MONOTONIC, 1)
                != -GTRT_EFAULT) {
         return 3;
     }
@@ -707,13 +707,13 @@ static int time_api(void) {
     for (int iteration = 0; iteration < 100; iteration++) {
         struct timespec raw;
         if (clock_gettime(CLOCK_MONOTONIC, &start) != 0
-            || genrt_syscall2(SYS_CLOCK_GETTIME, GENRT_CLOCK_MONOTONIC, (long)&raw) != 0
+            || genrt_syscall2(SYS_CLOCK_GETTIME, CLOCK_MONOTONIC, (long)&raw) != 0
             || clock_gettime(CLOCK_MONOTONIC, &end) != 0
             || timespec_before(&raw, &start) || timespec_before(&end, &raw)
             || raw.tv_nsec < 0 || raw.tv_nsec >= 1000000000L) return 14;
     }
     struct timespec raw_resolution;
-    if (genrt_syscall2(SYS_CLOCK_GETRES, GENRT_CLOCK_MONOTONIC,
+    if (genrt_syscall2(SYS_CLOCK_GETRES, CLOCK_MONOTONIC,
                        (long)&raw_resolution) != 0
         || raw_resolution.tv_sec != resolution.tv_sec
         || raw_resolution.tv_nsec != resolution.tv_nsec
