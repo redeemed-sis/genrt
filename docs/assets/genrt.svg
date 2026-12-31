@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="560" height="156" viewBox="0 0 560 156" role="img" aria-labelledby="name">
+  <title id="name">genrt</title>
+  <style>
+    .type { fill: #171d22; }
+    @media (prefers-color-scheme: dark) {
+      .type { fill: #f0f4f6; }
+    }
+  </style>
+  <g class="type" transform="translate(30 0) skewX(-12)">
+    <path fill-rule="evenodd" d="M56 34h23v73c0 25-13 37-39 37H4v-19h34c12 0 17-5 17-16v-6c-6 6-13 9-24 9C10 112 0 98 0 72s12-40 32-40c11 0 19 4 24 11z
+      M40 52c-12 0-16 6-16 20s4 20 16 20 16-6 16-20-4-20-16-20z"/>
+    <path fill-rule="evenodd" d="M125 32c25 0 38 13 38 38v10h-52c1 9 6 12 18 12h30v18h-32c-28 0-40-12-40-39 0-25 13-39 38-39z
+      M111 65h29c0-10-5-15-14-15-10 0-14 4-15 15z"/>
+    <path d="M171 34h23v10c6-8 14-12 26-12 18 0 28 11 28 31v47h-24V67c0-10-4-14-13-14-10 0-16 6-16 17v40h-24z"/>
+    <path d="M258 34h23v13c5-9 13-13 25-13h8v22h-12c-14 0-20 7-20 21v33h-24z"/>
+    <path d="M324 12h24v22h24v20h-24v25c0 8 3 11 11 11h22v20h-27c-21 0-30-9-30-30z"/>
+  </g>
+  <path fill="#ed5423" d="M390 90h40V34h76v56h46v20h-66V54h-36v56h-64z"/>
+</svg>

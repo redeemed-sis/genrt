@@ -837,6 +837,10 @@ downloads and offline FAT contents through 262,161 bytes.
 
 ### Terminal identification on Raspberry Pi 3B+
 
+The hardware results below describe the images tested at the time. For a
+read-only file on current images, use `/etc/hostname` instead of the former
+`/etc/banner`. The [UART demo](demo.md) shows the current shell.
+
 On 2026-12-30 the physical board booted the production FIT from RAM via
 TFTP before and after the TTY became the transport client. The final FIT
 had SHA-256 `d784d6be918cf580f8701aaadba1b9bedd001fe0f440ec2c72ef55164419f642`.

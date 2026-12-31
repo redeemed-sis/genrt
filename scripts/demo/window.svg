@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1084" height="720" viewBox="0 0 1084 720">
+  <title>Alacritty serial terminal</title>
+  <!-- Leave an 80-by-24 terminal at (22,48), with 13-by-26 pixel cells. -->
+  <path fill="#aaa" fill-rule="evenodd"
+        d="M28 21H1056A7 7 0 0 1 1063 28V699H21V28A7 7 0 0 1 28 21Z M22 48H1062V672H22Z"/>
+  <path fill="#e1dedb" d="M28 22H1056A6 6 0 0 1 1062 28V48H22V28A6 6 0 0 1 28 22Z"/>
+  <rect x="24" y="25" width="21" height="20" rx="1" fill="#666"/>
+  <path fill="#172430" d="M25 27H44V44H25Z"/>
+  <path fill="#ff5800" d="M28 41L33 29H36L41 41H38L34.5 32L31 41Z"/>
+  <path fill="#ffb400" d="M33 40L34.5 35L36 40Z"/>
+  <text x="542" y="39" text-anchor="middle" font-family="Nimbus Sans, sans-serif"
+        font-size="19" font-weight="bold">Alacritty</text>
+  <path d="M994 36H1000V38H994Z M1020 32H1026V38H1020Z M1021 34V37H1025V34Z"/>
+  <path stroke="black" stroke-width="2" d="M1046.5 32.5L1051.5 37.5M1051.5 32.5L1046.5 37.5"/>
+  <rect x="22" y="672" width="1040" height="26" fill="#9acd32"/>
+  <g font-family="Nimbus Mono PS, monospace" font-size="21.5">
+    <text x="22" y="690">[0] 0:serial*</text>
+    <text x="1062" y="690" text-anchor="end">/dev/ttyUSB0 115200 8N1</text>
+  </g>
+</svg>

@@ -4,6 +4,7 @@ Use the narrowest document that owns the question:
 
 | Topic | Owner |
 | --- | --- |
+| Replay or record the Raspberry Pi UART session | [Hardware demo](demo.md) |
 | Upload/download files over the running UART | [Host workflow](uart-transfer.md) |
 | Unix commands, compatibility report and footprint | [sbase](sbase.md) |
 | Project landing page and quick start | [`README.md`](../README.md) |
