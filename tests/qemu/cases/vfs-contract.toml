@@ -88,4 +88,19 @@ subject = "links-and-nodes"
 [[steps]]
 action = "expect_case"
 producer = "vfs-supervisor"
+subject = "sbase-copy"
+
+[[steps]]
+action = "expect_case"
+producer = "vfs-supervisor"
+subject = "sbase-links"
+
+[[steps]]
+action = "expect_case"
+producer = "vfs-supervisor"
+subject = "sbase-depth"
+
+[[steps]]
+action = "expect_case"
+producer = "vfs-supervisor"
 subject = "unmount-rollback"

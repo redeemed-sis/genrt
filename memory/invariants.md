@@ -490,6 +490,10 @@ Changes that invalidate one require architecture review and an ADR.
   text, boot prose, or production directory listings. Terminal contracts also
   verify the QEMU lifecycle; storage contracts verify host-visible disk state.
 - Contract QEMU processes are bounded by deadlines and reaped on exit or failure.
+- One program registry binds each production name to a provider, source,
+  install path and invocation. A successful link is not runtime coverage.
+  Verify the pinned upstream input and record local patch digests; never
+  substitute a native implementation for an sbase command.
 - The QEMU release kernel and all released userspace executables are the exact
   artifacts exercised by their contracts; packaging does not rebuild them.
   Pi uses a separately built, structurally verified platform kernel and the

@@ -354,7 +354,7 @@ run/debug/release composition remains diskless. The standalone release launcher
 does not attach disks.
 
 Use `ls -l /mnt/disk` to see permissions, logical sizes and UTC modification
-times. A dash means no usable timestamp. The FAT epoch (1980-01-01) is
+times, or `ls -n` for numeric owner and group IDs. The FAT epoch (1980-01-01) is
 a valid timestamp, also used for ordinary writes until the clock is set.
 Explicit timestamp requests outside 1980 through 2107 fail with EOVERFLOW;
 access dates round down to a UTC day and modification times to two seconds.

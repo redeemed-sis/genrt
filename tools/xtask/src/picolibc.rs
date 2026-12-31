@@ -33,7 +33,13 @@ fn output(cmd: &mut Command) -> Result<String> {
 
 // Include header names as well as contents: a missing header could silently
 // fall back to another search path.
-fn fingerprint(path: &Path, hash: &mut Sha256) -> Result<()> {
+/// Add a sorted tree of file names and contents to a build fingerprint.
+/// # Arguments
+/// * `path` - File or directory containing build inputs.
+/// * `hash` - Digest to extend in traversal order.
+/// # Errors
+/// Returns an error when an input cannot be enumerated or read.
+pub(crate) fn fingerprint(path: &Path, hash: &mut Sha256) -> Result<()> {
     if path.is_dir() {
         let mut files = fs::read_dir(path)?.collect::<std::io::Result<Vec<_>>>()?;
         files.sort_by_key(|entry| entry.file_name());

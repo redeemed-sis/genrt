@@ -1,3 +1,6 @@
+#[path = "sbase.rs"]
+pub(crate) mod sbase;
+
 use std::{
     collections::BTreeSet,
     env, fs,
@@ -19,8 +22,9 @@ const AARCH64_USER_CRT0: &str = "user/c/aarch64/crt0.S";
 const AARCH64_USER_INCLUDE_DIR: &str = "user/c/aarch64/include";
 const USER_COMMON_INCLUDE_DIR: &str = "user/c/include";
 const TLSF_SOURCE: &str = "user/c/third_party/tlsf/tlsf.c";
-const USER_SUPPORT_SOURCES: [&str; 14] = [
+const USER_SUPPORT_SOURCES: [&str; 15] = [
     "user/c/common/start.c",
+    "user/c/common/exec.c",
     "user/c/common/parse.c",
     "user/c/common/unistd.c",
     "user/c/common/termination.c",
@@ -61,6 +65,7 @@ pub(crate) fn dispatch(cli: Cli) -> Result<()> {
             dma_test,
         } => crate::hardware::build(wake_profile, dma_test),
         Commands::Check => check(),
+        Commands::SbaseCheck => sbase::check(),
         Commands::TestAarch64 {
             case,
             list,
@@ -829,7 +834,7 @@ impl BuiltProductionProgram {
         self.metadata.install()
     }
 
-    /// Return the dynamic contract role or `structural`.
+    /// Return the supervisor role exercising the deployed executable.
     pub(crate) fn contract(&self) -> &str {
         self.metadata.contract()
     }
@@ -870,18 +875,23 @@ pub(crate) fn build_production_user_artifacts(
     warnings_as_errors: bool,
 ) -> Result<ProductionUserArtifacts> {
     let metadata = product::load()?;
+    let suite = sbase::Build::prepare(profile)?;
     let mut programs = Vec::new();
     programs.try_reserve_exact(metadata.len())?;
     for program in metadata {
-        let elf = build_aarch64_user_elf(
-            profile,
-            program.name(),
-            program.source(),
-            Aarch64Artifacts::new(profile).user_elf(program.name()),
-            warnings_as_errors,
-            &[],
-            false,
-        )?;
+        let elf = if program.is_sbase() {
+            suite.install(program.name())?
+        } else {
+            build_aarch64_user_elf(
+                profile,
+                program.name(),
+                program.source(),
+                Aarch64Artifacts::new(profile).user_elf(program.name()),
+                warnings_as_errors,
+                &[],
+                false,
+            )?
+        };
         programs.push(BuiltProductionProgram {
             metadata: program,
             elf,
@@ -1279,6 +1289,9 @@ pub(crate) fn build_user_program(
         .into_iter()
         .find(|program| program.name() == name)
     {
+        if program.is_sbase() {
+            return sbase::Build::prepare(profile)?.install(name);
+        }
         return build_aarch64_user_elf(
             profile,
             program.name(),
@@ -1374,6 +1387,7 @@ fn build_aarch64_user_elf(
     }
     let contract_role = match name {
         "test_api_supervisor" => Some("userspace"),
+        "test_storage_supervisor" => Some("storage"),
         "test_shell_supervisor" => Some("shell"),
         "test_reboot_supervisor" | "test_smp_reboot_supervisor" => Some("reboot"),
         "test_poweroff_supervisor" => Some("poweroff"),
@@ -1416,25 +1430,7 @@ fn build_aarch64_user_elf(
             _ => {}
         }
     }
-    let status = linker
-        .args([
-            "-T",
-            "user/c/linker.ld",
-            "--build-id=none",
-            "-z",
-            "max-page-size=0x1000",
-            "-z",
-            "common-page-size=0x1000",
-            "-o",
-        ])
-        .arg(&elf)
-        .arg(&crt_obj)
-        .arg(&obj)
-        .args(["--gc-sections", "--whole-archive"])
-        .arg(&support)
-        .arg("--no-whole-archive")
-        .arg(&sysroot.libc)
-        .arg(&sysroot.builtins)
+    let status = user_linker(&mut linker, &elf, &crt_obj, &obj, &[], &support, sysroot)
         .status()
         .with_context(|| format!("failed to invoke ld.lld for AArch64 user program {name}"))?;
     if !status.success() {
@@ -1445,6 +1441,37 @@ fn build_aarch64_user_elf(
 
     println!("built {} ({} bytes)", elf.display(), size);
     Ok(elf)
+}
+
+fn user_linker<'a>(
+    linker: &'a mut Command,
+    elf: &Path,
+    crt_obj: &Path,
+    obj: &Path,
+    libraries: &[PathBuf],
+    support: &Path,
+    sysroot: &crate::picolibc::Sysroot,
+) -> &'a mut Command {
+    linker
+        .args([
+            "-T",
+            "user/c/linker.ld",
+            "--build-id=none",
+            "-z",
+            "max-page-size=0x1000",
+            "-z",
+            "common-page-size=0x1000",
+            "-o",
+        ])
+        .arg(elf)
+        .arg(crt_obj)
+        .arg(obj)
+        .args(libraries)
+        .args(["--gc-sections", "--whole-archive"])
+        .arg(support)
+        .arg("--no-whole-archive")
+        .arg(&sysroot.libc)
+        .arg(&sysroot.builtins)
 }
 
 fn validate_user_elf_payload(path: &Path) -> Result<u64> {

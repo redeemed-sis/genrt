@@ -83,9 +83,13 @@ AArch64 artifacts live below
 - QEMU result logs below `target/test-results/`;
 - verified release bundles in the requested output directory.
 
-Product source paths are canonicalized and must stay below `user/c`. Production
-program identity, install path, contract role, and exact invocation coverage are
-manifest-driven.
+Native product sources must resolve below `user/c`. [sbase](../../docs/sbase.md)
+sources come from the digest-verified upstream release, not local substitutes.
+The same registry specifies installation, role and verification for both.
+`cargo xtask sbase-check` probes the complete upstream inventory, runs
+the production selection in release QEMU and writes `target/sbase-check.json`.
+Extracted sources and content-keyed libraries and ELFs are isolated in
+`user/sbase/` below each profile's artifact directory.
 
 [Picolibc](../../user/c/third_party/README.md) builds offline with Clang,
 CMake, Ninja, patch and llvm-objcopy under `target/picolibc/<key>/build`. The source digest

@@ -133,7 +133,12 @@ remain uninstrumented and reject diagnostic kernel markers.
   device creation on FAT32 without leaving a directory entry.
   The long-listings case runs production /bin/ls on /, /bin, FAT,
   regular files and mixed operands. It checks bounded stdout/stderr captures,
-  UTC formatting and exit status, without interpreting serial output.
+  type, mode, ownership, size and exit status without fixing column spacing.
+  [sbase.h](user/sbase.h) runs generated smoke invocations on both FAT boots,
+  then groups stream, environment, argument batching, filesystem and clock
+  checks. The init input exercises `printenv` through the real shell.
+  [sbase_copy.h](user/sbase_copy.h) uses VFS fixtures for link policies,
+  copy errors and deep directories across writable filesystems.
   A synced production ELF copy executes from FAT on both boots, while a
   truncated ELF returns into the old process.
   Production mkdir/rm/rmdir run on FAT; the second boot checks persisted
@@ -298,9 +303,11 @@ cannot satisfy poweroff and an exit cannot satisfy reboot.
 
 Case TOML declares suite/supervisor, CPU count, expected structured events,
 bounded host actions, and timeout. CPU count defaults to one and cannot exceed
-the kernel's fixed topology capacity. `tests/qemu/program-contracts.toml` maps every dynamic
-production product to one exact executable path, argv, expected status, and
-case. `xtask` generates supervisor invocation tables from that plan.
+the kernel's fixed topology capacity. [programs.toml](../../user/c/programs.toml)
+supplies the provider, install path, argv, input and expected outcome.
+xtask expands the corresponding case records and generates the supervisor
+tables from the same entries. The storage supervisor passes literal arguments
+directly, including `;` for `find` and quoted stdin for `xargs`.
 
 Filesystem tests use `tests/qemu/fixtures/initramfs/`, not mutable production
 sample contents. The userspace contract also stages the stock `/etc/passwd`

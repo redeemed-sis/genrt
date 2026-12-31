@@ -1,0 +1,78 @@
+--- a/sleep.c
++++ b/sleep.c
+@@ -1,30 +1,45 @@
+-/* See LICENSE file for copyright and license details. */
+-#include <unistd.h>
+-
+-#include "util.h"
+-
+-static void
+-usage(void)
+-{
+-	eprintf("usage: %s num\n", argv0);
+-}
+-
+-int
+-main(int argc, char *argv[])
+-{
+-	unsigned seconds;
+-
+-	ARGBEGIN {
+-	default:
+-		usage();
+-	} ARGEND
+-
+-	if (argc != 1)
+-		usage();
+-
+-	seconds = estrtonum(argv[0], 0, UINT_MAX);
+-	while ((seconds = sleep(seconds)) > 0)
+-		;
+-
+-	return 0;
+-}
++/* See LICENSE file for copyright and license details. */
++#include <stdint.h>
++#include <time.h>
++
++#include "util.h"
++
++static void
++usage(void)
++{
++	enprintf(2, "usage: %s seconds[.fraction]\n", argv0);
++}
++
++int
++main(int argc, char *argv[])
++{
++	struct timespec duration = {0};
++	uint64_t seconds = 0;
++	long scale = 100000000;
++	char *p;
++
++	ARGBEGIN {
++	default:
++		usage();
++	} ARGEND
++
++	if (argc != 1 || !*argv[0])
++		usage();
++	for (p = argv[0]; *p >= '0' && *p <= '9'; p++) {
++		seconds = seconds * 10 + (*p - '0');
++		if (seconds > UINT32_MAX)
++			usage();
++	}
++	if (*p == '.') {
++		if (*++p < '0' || *p > '9')
++			usage();
++		for (; scale && *p >= '0' && *p <= '9'; p++, scale /= 10)
++			duration.tv_nsec += (*p - '0') * scale;
++	}
++	if (*p || (seconds == UINT32_MAX && duration.tv_nsec))
++		usage();
++	duration.tv_sec = seconds;
++	if (nanosleep(&duration, NULL) < 0)
++		eprintf("nanosleep:");
++	return 0;
++}

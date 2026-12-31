@@ -511,7 +511,7 @@ subject = "tab-builtin"
 action = "send_line"
 # Complete to "exit ". The supervisor checks shell exit status and emits
 # PASS shell-exit followed by terminal DONE PASS; prompt text is not asserted.
-value = "ex\t"
+value = "exi\t"
 
 [[steps]]
 action = "expect"

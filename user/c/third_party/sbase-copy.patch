@@ -1,0 +1,270 @@
+--- a/libutil/concat.c
++++ b/libutil/concat.c
+@@ -10,7 +10,7 @@
+ 	ssize_t n;
+ 
+ 	while ((n = read(f1, buf, sizeof(buf))) > 0) {
+-		if (writeall(f2, buf, n) < 0) {
++		if (writeall(f2, buf, n) != n) {
+ 			weprintf("write %s:", s2);
+ 			return -2;
+ 		}
+--- a/libutil/cp.c
++++ b/libutil/cp.c
+@@ -22,16 +22,25 @@
+ int cp_status = 0;
+ int cp_follow;
+ 
+-int
+-cp(const char *s1, const char *s2, int depth)
++/* Leave room for stdio and both files in genrt's 32 descriptor table.
++ * Keep PATH_MAX buffers out of every recursive frame on the 64 KiB stack. */
++enum { MAXDIRS = 24 };
++struct walk {
++	char src[PATH_MAX], dst[PATH_MAX], target[PATH_MAX];
++	struct { dev_t dev; ino_t ino; } dirs[MAXDIRS], out;
++};
++
++static int
++copy(struct walk *w, int depth)
+ {
+ 	DIR *dp;
+-	int f1, f2, flags = 0;
++	int f1, f2, i, flags = 0;
+ 	struct dirent *d;
+-	struct stat st;
++	struct stat st, dst;
+ 	struct timespec times[2];
+ 	ssize_t r;
+-	char target[PATH_MAX], ns1[PATH_MAX], ns2[PATH_MAX];
++	size_t n1, n2;
++	char *s1 = w->src, *s2 = w->dst, *target = w->target;
+ 
+ 	if (cp_follow == 'P' || (cp_follow == 'H' && depth))
+ 		flags |= AT_SYMLINK_NOFOLLOW;
+@@ -46,17 +55,23 @@
+ 		printf("%s -> %s\n", s1, s2);
+ 
+ 	if (S_ISLNK(st.st_mode)) {
+-		if ((r = readlink(s1, target, sizeof(target) - 1)) >= 0) {
+-			target[r] = '\0';
+-			if (cp_fflag && unlink(s2) < 0 && errno != ENOENT) {
+-				weprintf("unlink %s:", s2);
+-				cp_status = 1;
+-				return 0;
+-			} else if (symlink(target, s2) < 0) {
+-				weprintf("symlink %s -> %s:", s2, target);
+-				cp_status = 1;
+-				return 0;
+-			}
++		r = readlink(s1, target, sizeof(w->target));
++		if (r < 0 || r == sizeof(w->target)) {
++			if (r >= 0)
++				errno = ENAMETOOLONG;
++			weprintf("readlink %s:", s1);
++			cp_status = 1;
++			return 0;
++		}
++		target[r] = '\0';
++		if (cp_fflag && unlink(s2) < 0 && errno != ENOENT) {
++			weprintf("unlink %s:", s2);
++			cp_status = 1;
++			return 0;
++		} else if (symlink(target, s2) < 0) {
++			weprintf("symlink %s -> %s:", s2, target);
++			cp_status = 1;
++			return 0;
+ 		}
+ 	} else if (S_ISDIR(st.st_mode)) {
+ 		if (!cp_rflag) {
+@@ -64,6 +79,17 @@
+ 			cp_status = 1;
+ 			return 0;
+ 		}
++		for (i = 0; i < depth; i++)
++			if (st.st_dev == w->dirs[i].dev && st.st_ino == w->dirs[i].ino)
++				break;
++		if (depth >= MAXDIRS || i != depth ||
++		    (depth && st.st_dev == w->out.dev && st.st_ino == w->out.ino)) {
++			weprintf("%s: directory cycle or too deep\n", s1);
++			cp_status = 1;
++			return 0;
++		}
++		w->dirs[depth].dev = st.st_dev;
++		w->dirs[depth].ino = st.st_ino;
+ 		if (!(dp = opendir(s1))) {
+ 			weprintf("opendir %s:", s1);
+ 			cp_status = 1;
+@@ -76,24 +102,40 @@
+ 			return 0;
+ 		}
+ 
+-		while ((d = readdir(dp))) {
++		if (lstat(s2, &dst) < 0 || !S_ISDIR(dst.st_mode) ||
++		    (st.st_dev == dst.st_dev && st.st_ino == dst.st_ino)) {
++			weprintf("%s: invalid destination directory\n", s2);
++			cp_status = 1;
++			closedir(dp);
++			return 0;
++		}
++		if (!depth) {
++			w->out.dev = dst.st_dev;
++			w->out.ino = dst.st_ino;
++		}
++		n1 = strlen(s1);
++		n2 = strlen(s2);
++		while (errno = 0, (d = readdir(dp))) {
+ 			if (!strcmp(d->d_name, ".") || !strcmp(d->d_name, ".."))
+ 				continue;
+ 
+-			estrlcpy(ns1, s1, sizeof(ns1));
+-			if (s1[strlen(s1) - 1] != '/')
+-				estrlcat(ns1, "/", sizeof(ns1));
+-			estrlcat(ns1, d->d_name, sizeof(ns1));
+-
+-			estrlcpy(ns2, s2, sizeof(ns2));
+-			if (s2[strlen(s2) - 1] != '/')
+-				estrlcat(ns2, "/", sizeof(ns2));
+-			estrlcat(ns2, d->d_name, sizeof(ns2));
+-
+-			fnck(ns1, ns2, cp, depth + 1);
++			if (s1[n1 - 1] != '/')
++				estrlcat(s1, "/", PATH_MAX);
++			estrlcat(s1, d->d_name, PATH_MAX);
++			if (s2[n2 - 1] != '/')
++				estrlcat(s2, "/", PATH_MAX);
++			estrlcat(s2, d->d_name, PATH_MAX);
++			copy(w, depth + 1);
++			s1[n1] = s2[n2] = '\0';
++		}
++		if (errno) {
++			weprintf("readdir %s:", s1);
++			cp_status = 1;
++		}
++		if (closedir(dp) < 0) {
++			weprintf("closedir %s:", s1);
++			cp_status = 1;
+ 		}
+-
+-		closedir(dp);
+ 	} else if (cp_aflag && (S_ISBLK(st.st_mode) || S_ISCHR(st.st_mode) ||
+ 	           S_ISSOCK(st.st_mode) || S_ISFIFO(st.st_mode))) {
+ 		if (cp_fflag && unlink(s2) < 0 && errno != ENOENT) {
+@@ -106,19 +148,35 @@
+ 			return 0;
+ 		}
+ 	} else {
++		/* In particular, never move through a link back into the source. */
++		if (!fstatat(AT_FDCWD, s2, &dst, cp_aflag ? AT_SYMLINK_NOFOLLOW : 0)) {
++			if (S_ISLNK(dst.st_mode) ||
++			    (st.st_dev == dst.st_dev && st.st_ino == dst.st_ino)) {
++				weprintf("%s: unsafe copy destination\n", s2);
++				cp_status = 1;
++				return 0;
++			}
++		} else if (errno != ENOENT) {
++			weprintf("stat %s:", s2);
++			cp_status = 1;
++			return 0;
++		}
+ 		if ((f1 = open(s1, O_RDONLY)) < 0) {
+ 			weprintf("open %s:", s1);
+ 			cp_status = 1;
+ 			return 0;
+ 		}
+-		if ((f2 = creat(s2, st.st_mode)) < 0 && cp_fflag) {
++		flags = O_WRONLY | O_CREAT | O_TRUNC;
++		if (cp_aflag)
++			flags |= O_NOFOLLOW;
++		if ((f2 = open(s2, flags, st.st_mode)) < 0 && cp_fflag) {
+ 			if (unlink(s2) < 0 && errno != ENOENT) {
+ 				weprintf("unlink %s:", s2);
+ 				cp_status = 1;
+ 				close(f1);
+ 				return 0;
+ 			}
+-			f2 = creat(s2, st.st_mode);
++			f2 = open(s2, flags, st.st_mode);
+ 		}
+ 		if (f2 < 0) {
+ 			weprintf("creat %s:", s2);
+@@ -126,15 +184,19 @@
+ 			close(f1);
+ 			return 0;
+ 		}
+-		if (concat(f1, s1, f2, s2) < 0) {
++		i = concat(f1, s1, f2, s2);
++		if (close(f1) < 0) {
++			weprintf("close %s:", s1);
++			i = -1;
++		}
++		if (close(f2) < 0) {
++			weprintf("close %s:", s2);
++			i = -1;
++		}
++		if (i < 0) {
+ 			cp_status = 1;
+-			close(f1);
+-			close(f2);
+ 			return 0;
+ 		}
+-
+-		close(f1);
+-		close(f2);
+ 	}
+ 
+ 	if (cp_aflag || cp_pflag) {
+@@ -163,8 +225,25 @@
+ 				cp_status = 1;
+ 				return 0;
+ 			}
++			if ((st.st_mode & 0777) != 0777 &&
++			    fchmodat(AT_FDCWD, s2, st.st_mode, AT_SYMLINK_NOFOLLOW) < 0) {
++				weprintf("fchmodat %s:", s2);
++				cp_status = 1;
++			}
+ 		}
+ 	}
+ 
+ 	return 0;
+ }
++
++int
++cp(const char *s1, const char *s2, int depth)
++{
++	struct walk *w = emalloc(sizeof(*w));
++
++	estrlcpy(w->src, s1, PATH_MAX);
++	estrlcpy(w->dst, s2, PATH_MAX);
++	copy(w, depth);
++	free(w);
++	return 0;
++}
+--- a/libutil/fnck.c
++++ b/libutil/fnck.c
+@@ -13,8 +13,7 @@
+ 	    && !stat(b, &stb)
+ 	    && sta.st_dev == stb.st_dev
+ 	    && sta.st_ino == stb.st_ino) {
+-		weprintf("%s -> %s: same file\n", a, b);
+-		return;
++		eprintf("%s -> %s: same file\n", a, b);
+ 	}
+ 
+ 	if (fn(a, b, depth) < 0)
+--- a/mv.c
++++ b/mv.c
+@@ -21,11 +21,11 @@
+ 		cp_aflag = cp_rflag = cp_pflag = 1;
+ 		cp_follow = 'P';
+ 		cp_status = 0;
+-		rm_status = 0;
++		rm_status = recurse_status = 0;
+ 		cp(s1, s2, depth);
+ 		if (cp_status == 0)
+ 			recurse(AT_FDCWD, s1, NULL, &r);
+-		if (cp_status || rm_status)
++		if (cp_status || rm_status || recurse_status)
+ 			mv_status = 1;
+ 	} else {
+ 		weprintf("%s -> %s:", s1, s2);

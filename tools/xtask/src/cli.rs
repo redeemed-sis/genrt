@@ -19,6 +19,8 @@ pub(crate) struct Cli {
 pub(crate) enum Commands {
     Doctor,
     Check,
+    /// Probe all utilities against the target runtime and report compatibility.
+    SbaseCheck,
     TestAarch64 {
         #[arg(long)]
         case: Option<String>,

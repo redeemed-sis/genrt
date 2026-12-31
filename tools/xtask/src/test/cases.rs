@@ -3,7 +3,7 @@ use std::{fs, path::Path};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
-use crate::artifacts::Profile;
+use crate::{artifacts::Profile, product_contract::Plan};
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
@@ -110,15 +110,17 @@ pub(super) fn load_all(root: &Path) -> Result<Vec<Case>> {
     paths.retain(|path| path.extension().is_some_and(|ext| ext == "toml"));
     paths.sort();
 
+    let plan = Plan::load()?;
     let mut cases = Vec::new();
     for path in paths {
         let source = fs::read_to_string(&path)
             .with_context(|| format!("failed to read {}", path.display()))?;
-        let case: Case = toml::from_str(&source)
+        let mut case: Case = toml::from_str(&source)
             .with_context(|| format!("failed to parse {}", path.display()))?;
         validate_cpu_count(&case)?;
         validate_vfs_fixture(&case)?;
         validate_storage_fixture(&case)?;
+        insert_program_steps(&mut case, &plan)?;
         if cases
             .iter()
             .any(|existing: &Case| existing.name == case.name)
@@ -131,6 +133,32 @@ pub(super) fn load_all(root: &Path) -> Result<Vec<Case>> {
         bail!("no QEMU cases found in {}", root.display());
     }
     Ok(cases)
+}
+
+// Mirror the two supervisor loops. Interactive shell and machine power
+// transitions keep their own trigger and lifecycle records.
+fn insert_program_steps(case: &mut Case, plan: &Plan) -> Result<()> {
+    let (role, position) = match case.init {
+        InitImage::UserspaceContract => ("userspace", case.steps.len()),
+        InitImage::StorageWrite => {
+            let index = case
+                .steps
+                .iter()
+                .position(|step| {
+                    matches!(step, Step::ExpectCase { producer, subject }
+                    if producer == &case.supervisor && subject == "temporary-creation")
+                })
+                .context("storage-contract requires temporary-creation before program checks")?;
+            ("storage", index + 1)
+        }
+        _ => return Ok(()),
+    };
+    let checks = plan.for_contract(role).map(|invocation| Step::ExpectCase {
+        producer: case.supervisor.clone(),
+        subject: invocation.case().to_owned(),
+    });
+    case.steps.splice(position..position, checks);
+    Ok(())
 }
 
 fn validate_cpu_count(case: &Case) -> Result<()> {
@@ -177,6 +205,49 @@ fn validate_storage_fixture(case: &Case) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn program_steps_follow_supervisor_order() {
+        let plan = Plan::load().unwrap();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/qemu/cases");
+        let cases = load_all(&root).unwrap();
+        for (role, anchor, following) in [
+            ("userspace", "rtbench-cli-validation", &[][..]),
+            (
+                "storage",
+                "temporary-creation",
+                &[
+                    "sbase-files",
+                    "sbase-processes",
+                    "sbase-clocks",
+                    "uname-cli",
+                ][..],
+            ),
+        ] {
+            let case = cases
+                .iter()
+                .find(|case| case.name == format!("{role}-contract"))
+                .unwrap();
+            let mut steps = case.steps.iter().skip_while(
+                |step| !matches!(step, Step::ExpectCase { subject, .. } if subject == anchor),
+            );
+            assert!(steps.next().is_some());
+            for expected in plan
+                .for_contract(role)
+                .map(|inv| inv.case())
+                .chain(following.iter().copied())
+            {
+                assert!(
+                    matches!(steps.next(), Some(Step::ExpectCase { producer, subject })
+                    if producer == &case.supervisor && subject == expected),
+                    "missing {expected}"
+                );
+            }
+            if role == "userspace" {
+                assert!(steps.next().is_none());
+            }
+        }
+    }
 
     #[test]
     fn storage_fixture_requires_controlled_two_boot_lifecycle() {

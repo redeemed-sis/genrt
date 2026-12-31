@@ -22,6 +22,13 @@ output before forking when needed, pass `environ` to inherit the environment
 on exec, and use `_exit` on a failed child exec to avoid duplicate output.
 Successful exec starts a fresh runtime; it does not flush the old one.
 
+`/init` supplies `PATH=/bin`, `HOME=/`, `USER=root` and `LOGNAME=root`
+when absent. Picolibc's `execvp` delegates the search to [execvpe](exec.c).
+It uses the caller's `PATH` (default `/bin`), treats empty components as
+the current directory and passes the supplied environment to the new
+image. Paths containing a slash go directly to `execve`. The port also
+supplies `execlp`. There is no implicit interpreter for non-ELF files.
+
 ### Abnormal termination
 
 Picolibc's `abort()` and `raise(SIGABRT)` terminate only the calling

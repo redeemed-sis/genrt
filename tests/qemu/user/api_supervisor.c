@@ -118,6 +118,7 @@ static void taskset_cli_validation(void) {
 static void sleep_cli_validation(void) {
     const char *name = "sleep-cli-validation";
     char *zero[] = {"sleep", "0", NULL};
+    char *millisecond[] = {"sleep", ".001", NULL};
     char *fractional[] = {"sleep", "1.125", NULL};
     char *missing[] = {"sleep", NULL};
     char *extra[] = {"sleep", "0", "extra", NULL};
@@ -126,6 +127,7 @@ static void sleep_cli_validation(void) {
     char *too_precise[] = {"sleep", "0.0000000001", NULL};
     char *non_decimal[] = {"sleep", "one", NULL};
     char *overflow[] = {"sleep", "4294967296", NULL};
+    char *fraction_overflow[] = {"sleep", "4294967295.000000001", NULL};
 
     gtrt_case_start(producer, name);
     struct timespec start, end;
@@ -137,13 +139,15 @@ static void sleep_cli_validation(void) {
         gtrt_fail(producer, name, "FRACTIONAL_SLEEP");
     }
     if (!exec_and_wait("/bin/sleep", zero, 0)
+        || !exec_and_wait("/bin/sleep", millisecond, 0)
         || !exec_and_wait("/bin/sleep", missing, 2)
         || !exec_and_wait("/bin/sleep", extra, 2)
         || !exec_and_wait("/bin/sleep", negative, 2)
         || !exec_and_wait("/bin/sleep", malformed, 2)
         || !exec_and_wait("/bin/sleep", too_precise, 2)
         || !exec_and_wait("/bin/sleep", non_decimal, 2)
-        || !exec_and_wait("/bin/sleep", overflow, 2)) {
+        || !exec_and_wait("/bin/sleep", overflow, 2)
+        || !exec_and_wait("/bin/sleep", fraction_overflow, 2)) {
         gtrt_fail(producer, name, "RESULT");
     }
     gtrt_pass(producer, name);

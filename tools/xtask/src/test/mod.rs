@@ -88,6 +88,45 @@ struct Summary {
 /// Returns an error for invalid case files/selections, build failures, QEMU
 /// spawn or timeout failures, forbidden/missing markers, or result I/O errors.
 pub(crate) fn run(options: Options) -> Result<()> {
+    run_suite(options, None, |_, _| {})
+}
+
+/// Exercise both FAT boots with the caller's exact production executables.
+/// # Arguments
+/// * `profile` - Profile shared by userspace, kernel and supervisor.
+/// * `users` - Previously built programs, not rebuilt during this test.
+/// * `on_failure` - Receives the failed protocol subject and diagnostic, if any.
+/// # Returns
+/// The first boot's archive manifest for release identity checks.
+/// # Errors
+/// Returns setup, boot, protocol, or filesystem validation failures.
+pub(crate) fn storage_contract(
+    profile: Profile,
+    users: &workflow::ProductionUserArtifacts,
+    on_failure: impl FnMut(&str, &str),
+) -> Result<PathBuf> {
+    run_suite(
+        Options {
+            case: Some("storage-contract".into()),
+            profile: Some(profile),
+            artifacts_dir: PathBuf::from("target/production-contracts"),
+            ..Options::ci_default()
+        },
+        Some(users),
+        on_failure,
+    )?;
+    Ok(crate::initramfs::manifest_path(
+        &Aarch64Artifacts::new(profile)
+            .root()
+            .join("storage-contract.initramfs.cpio"),
+    ))
+}
+
+fn run_suite(
+    options: Options,
+    supplied: Option<&workflow::ProductionUserArtifacts>,
+    mut on_failure: impl FnMut(&str, &str),
+) -> Result<()> {
     let all = cases::load_all(PathBuf::from("tests/qemu/cases").as_path())?;
     if options.list {
         for case in &all {
@@ -137,7 +176,9 @@ pub(crate) fn run(options: Options) -> Result<()> {
         }
         let profile = options.profile.unwrap_or(case.profile);
         case.profile = profile;
-        let users = if options.prepared.is_none() {
+        let users = if supplied.is_some() {
+            supplied
+        } else if options.prepared.is_none() {
             let index = match production_users
                 .iter()
                 .position(|(existing, _)| *existing == profile)
@@ -262,6 +303,13 @@ pub(crate) fn run(options: Options) -> Result<()> {
         suite_runtime_used = suite_runtime_used.saturating_add(Duration::from_millis(result_ms));
         runner::write_result(case_dir.join("result.json"), &result)?;
         if runner::report_failure(&result, &case_dir).is_err() {
+            if let Some(cases::Step::ExpectCase { subject, .. }) = result
+                .failed_step
+                .and_then(|n| n.checked_sub(1))
+                .and_then(|i| case.steps.get(i))
+            {
+                on_failure(subject, &result.exit_reason);
+            }
             failed = true;
         } else {
             println!("PASS {} ({} ms)", result.name, result.duration_ms);
@@ -349,14 +397,30 @@ fn prepare_test_initramfs(
     let test_namespace = root.join(".__genrt_test__");
     let mut provenance = crate::initramfs::Provenance::default();
     provenance.mark_prefix(".__genrt_test__", crate::initramfs::Origin::TestFixture)?;
+    if matches!(
+        image,
+        cases::InitImage::UserspaceContract
+            | cases::InitImage::StorageWrite
+            | cases::InitImage::StorageVerify
+    ) {
+        fs::create_dir_all(root.join("etc"))?;
+        for path in ["etc/passwd", "etc/group"] {
+            fs::copy(
+                PathBuf::from(workflow::DEFAULT_INITRAMFS_ROOT).join(path),
+                root.join(path),
+            )?;
+        }
+    }
 
     let init = match image {
         cases::InitImage::StorageWrite | cases::InitImage::StorageVerify => {
             fs::create_dir_all(&test_namespace)?;
             fs::create_dir_all(test_namespace.join("bin"))?;
             fs::copy(users.init(), test_namespace.join("bin/init"))?;
-            fs::write(test_namespace.join("init-input"), b"exit\n")?;
-            fs::create_dir_all(root.join("etc"))?;
+            fs::write(
+                test_namespace.join("init-input"),
+                b"printenv PATH HOME USER LOGNAME > /mnt/disk/BOOTENV.TXT\nexit\n",
+            )?;
             let mut fstab = String::from("/dev/disk0p1 /mnt/disk vfat defaults 0 0\n");
             if matches!(image, cases::InitImage::StorageVerify) {
                 // Both init and mount -a must continue past this missing disk.
@@ -415,13 +479,6 @@ fn prepare_test_initramfs(
             fs::write(test_namespace.join("init-input"), b"exit\n")?;
             // This diskless contract must still reach the production shell
             // after both explicit mount requests fail.
-            fs::create_dir_all(root.join("etc"))?;
-            for path in ["etc/passwd", "etc/group"] {
-                fs::copy(
-                    PathBuf::from(workflow::DEFAULT_INITRAMFS_ROOT).join(path),
-                    root.join(path),
-                )?;
-            }
             fs::write(
                 root.join("etc/fstab"),
                 b"/dev/disk0p1 /mnt/disk vfat defaults 0 0\n\
@@ -626,8 +683,8 @@ pub(crate) fn prepare_poweroff_contract_initramfs(
 ///
 /// # Returns
 ///
-/// Returns success when each non-structural program has a matching ordered
-/// case assertion in the corresponding QEMU case file.
+/// Returns success when each program has a matching ordered case assertion
+/// in its generated or dedicated QEMU scenario.
 ///
 /// # Errors
 ///
@@ -639,9 +696,6 @@ pub(crate) fn verify_product_contract_coverage(
     let cases = cases::load_all(PathBuf::from("tests/qemu/cases").as_path())?;
     let invocation_plan = crate::product_contract::Plan::load()?;
     for program in users.programs() {
-        if program.contract() == "structural" {
-            continue;
-        }
         let case_name = format!("{}-contract", program.contract());
         let case = cases
             .iter()
@@ -656,27 +710,26 @@ pub(crate) fn verify_product_contract_coverage(
         {
             bail!("invocation plan does not match product {}", program.name());
         }
-        let outcome_matches = matches!(
-            (invocation.terminal(), case.termination),
-            (None, cases::Termination::Protocol)
-                | (
-                    Some(crate::product_contract::TerminalOutcome::Poweroff),
-                    cases::Termination::Poweroff,
-                )
-                | (
-                    Some(crate::product_contract::TerminalOutcome::Reboot),
-                    cases::Termination::Reboot,
-                )
-        );
+        let outcome_matches = (program.contract() == "storage"
+            && invocation.terminal().is_none()
+            && case.termination == cases::Termination::Poweroff)
+            || matches!(
+                (invocation.terminal(), case.termination),
+                (None, cases::Termination::Protocol)
+                    | (
+                        Some(crate::product_contract::TerminalOutcome::Poweroff),
+                        cases::Termination::Poweroff,
+                    )
+                    | (
+                        Some(crate::product_contract::TerminalOutcome::Reboot),
+                        cases::Termination::Reboot,
+                    )
+            );
         if !outcome_matches {
             bail!("invocation outcome does not match case {}", case.name);
         }
         let subject = invocation.case();
-        if !steps_cover_case(
-            &case.steps,
-            subject,
-            case.termination != cases::Termination::Protocol,
-        ) {
+        if !steps_cover_case(&case.steps, subject, invocation.terminal().is_some()) {
             bail!(
                 "product program {} is not covered by {} in {}",
                 program.name(),

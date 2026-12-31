@@ -60,6 +60,12 @@ static int mount_filesystems(void) {
 }
 
 int main(void) {
+    /* Supply boot defaults here, not in CRT startup: env -i must stay empty. */
+    if (setenv("PATH", "/bin", 0) || setenv("HOME", "/", 0) ||
+        setenv("USER", "root", 0) || setenv("LOGNAME", "root", 0)) {
+        dprintf(2, "init: setting environment failed (%d)\n", -errno);
+        return 1;
+    }
     int error = load_hostname();
     if (error) dprintf(2, "init: warning: /etc/hostname failed (%d)\n", error);
     if (mount_filesystems()) return 1;

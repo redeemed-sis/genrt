@@ -439,11 +439,13 @@ The former syscall number 19 follows the unknown-call policy: its child process
 is terminated without breaking the parent. Production rtbench execution and
 full/focused profiling contracts use POSIX absolute sleep.
 
-Dynamic production-program checks are declared in
-`tests/qemu/program-contracts.toml`. xtask validates a one-to-one mapping to
-`user/c/programs.toml` and generates the exact case/path/argv/exit table
-compiled into each supervisor. A passing protocol case therefore names the
-specific executable invocation that produced it.
+[programs.toml](../user/c/programs.toml) declares both production programs
+and their basic invocations. xtask generates the argument and stream tables
+and the expected protocol records. One shared runner in `storage-contract`
+executes all 69 selected sbase programs; grouped VFS, storage and userspace
+cases test OS behavior. Shell checks remain interactive, not a script per
+command. Run `cargo xtask sbase-check` for the separate 97-command
+[compatibility report](sbase.md#compatibility-report).
 
 Production boot logs and release initramfs contents are not test APIs. Reaching
 the userspace supervisor proves the boot, scheduler, initramfs, ELF, EL0, and

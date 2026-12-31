@@ -247,6 +247,38 @@ static int blocked_terminal_reader(void) {
     return 0;
 }
 
+static int device_listing(void) {
+    static const struct {
+        const char *name, *mode;
+        unsigned maj, min;
+    } devices[] = {
+        {"console", "crw-rw-rw-", 5, 1}, {"uart0", "crw-rw-rw-", 4, 0},
+        {"test-char", "crw-rw-rw-", 240, 7}, {"test-block", "br--r--r--", 241, 9},
+    };
+    const unsigned count = sizeof(devices) / sizeof(devices[0]);
+    unsigned seen = 0;
+    FILE *list = fopen(A "/devices", "r");
+    CHECK(list);
+    for (unsigned row = 0; row < count; row++) {
+        char line[160], mode[11];
+        unsigned links, uid, gid, maj, min;
+        CHECK(fgets(line, sizeof(line), list) && strchr(line, '\n'));
+        CHECK(sscanf(line, "%10s %u %u %u %u, %u", mode, &links, &uid, &gid, &maj, &min) == 6);
+        CHECK(links == 1 && uid == 0 && gid == 0);
+        /* Skip the clock-dependent timestamp; fixture names contain no spaces. */
+        *strchr(line, '\n') = 0;
+        char *name = strrchr(line, ' ');
+        CHECK(name);
+        unsigned i = 0;
+        while (i < count && strcmp(name + 1, devices[i].name)) i++;
+        CHECK(i < count && !(seen & (1u << i)));
+        CHECK(!strcmp(mode, devices[i].mode) && maj == devices[i].maj && min == devices[i].min);
+        seen |= 1u << i;
+    }
+    CHECK(fgetc(list) == EOF && !ferror(list) && fclose(list) == 0);
+    return 0;
+}
+
 static int devfs(void) {
     CHECK(blocked_terminal_reader() == 0);
     const char *ch = "/dev/test-char", *blk = "/dev/test-block";
@@ -329,15 +361,12 @@ static int devfs(void) {
     if (!child) {
         int output = open(A "/devices", O_CREAT | O_TRUNC | O_WRONLY, 0644);
         CHECK(output >= 3 && dup2(output, STDOUT_FILENO) == STDOUT_FILENO && !close(output));
-        char *args[] = {"ls", "-l", "/dev", NULL};
+        char *args[] = {"ls", "-n", "/dev", NULL};
         execve("/bin/ls", args, NULL);
         return 1;
     }
     CHECK(wait_ok(child) == 0);
-    return contents(A "/devices", "crw-rw-rw- 1 0 0 5,1 - console\n"
-                                "crw-rw-rw- 1 0 0 4,0 - uart0\n"
-                                "crw-rw-rw- 1 0 0 240,7 - test-char\n"
-                                "br--r--r-- 1 0 0 241,9 - test-block\n");
+    return device_listing();
 }
 
 static int generated(void) {
@@ -921,6 +950,7 @@ static int links_and_nodes(void) {
 }
 
 #include "poll_case.h"
+#include "sbase_copy.h"
 
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
@@ -928,6 +958,9 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[1], "devfs")) return devfs();
     if (!strcmp(argv[1], "poll")) return poll_case();
     if (!strcmp(argv[1], "links-and-nodes")) return links_and_nodes();
+    if (!strcmp(argv[1], "sbase-copy")) return sbase_copy();
+    if (!strcmp(argv[1], "sbase-links")) return sbase_links();
+    if (!strcmp(argv[1], "sbase-depth")) return sbase_depth();
     if (!strcmp(argv[1], "link-exec")) return 0;
     if (!strcmp(argv[1], "procfs")) return procfs();
     if (!strcmp(argv[1], "generated-instances")) return generated();

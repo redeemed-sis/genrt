@@ -16,9 +16,9 @@ cargo xtask dist --tag v0.0.0-test.1 --output-dir "$out"
 ```
 
 `dist` runs the canonical checks and QEMU suites, then builds the production
-release kernel and userspace ELF set once. The exact kernel is dynamically run
-with userspace, shell, reboot, and power-off contract initramfs images. Those
-images reuse the same production ELF files later staged into the release image.
+release userspace ELF set once. The storage contract uses a four-CPU disk
+fixture. The exact release kernel runs the userspace, shell, reboot and
+power-off contracts. All use the same release executables later packaged.
 The userspace contract executes the exact `/init` initializer, which reads
 initramfs `/etc/fstab` and execs `/bin/shell`. The default production fstab
 requests disk0 partition 1 read-only at `/mnt/disk` and partition 2 read-write
@@ -31,22 +31,17 @@ after its contracts. Pi boot autonomy, production composition, ARM64 header,
 DTB, FIT component identity/CRC32, and repeated serialization are checked;
 `dist` does not perform a physical-board boot or certify RT latency.
 
-`user/c/programs.toml` is the sole declaration of release executable names,
-sources, install paths, and contract roles. Build, release staging, contract
-staging, identity comparison, and the tested/structural-only coverage report
-are derived from that manifest. Source paths must resolve to regular files
-strictly below the repository `user/c` tree; absolute paths, parent traversal,
-and symlink escapes are rejected.
+[programs.toml](../user/c/programs.toml) selects both providers and defines
+their exact test invocations. Native sources must resolve below `user/c`.
+The [sbase build](sbase.md) only accepts names from the verified upstream
+inventory. The release manifest records the source version and digest,
+patch digests and the path of the license in the initramfs.
 
-`tests/qemu/program-contracts.toml` binds every dynamic product one-to-one to
-its protocol case, exact contract install path, argv, and either an expected
-exit code or a terminal restart/power-off outcome. xtask generates supervisor C
-tables from this plan, so contract reporting is not inferred merely from an ELF
-being present in the test image. The exact release binaries for `mkdir`, `rm`,
-and `rmdir` exercise readonly failure cases. Successful FAT directory changes
-and reboot readback are covered by the separate
-[storage contract](storage.md#reproducible-verification), not by a physical
-test of the packaged Pi FIT.
+xtask generates supervisor tables and checks the SHA-256 of every staged
+production executable against its tested image. The two-boot
+[storage contract](storage.md#reproducible-verification) runs all selected
+sbase programs against disposable FAT volumes, including writable and
+read-only cases. No test disk is included in the release.
 
 The production initramfs is not driven through a content-specific shell smoke.
 Instead, xtask reopens the newc archive and compares every canonical path,
@@ -91,7 +86,9 @@ and troubleshooting without referring to the source checkout.
 
 Both the QEMU bundle and Pi FIT contain the [TLSF notice](../user/initramfs/etc/TLSF-LICENSE)
 at `/etc/TLSF-LICENSE` and the [Picolibc notices](../user/initramfs/etc/PICOLIBC-LICENSE)
-at `/etc/PICOLIBC-LICENSE` in their shared initramfs.
+at `/etc/PICOLIBC-LICENSE`. The same initramfs also contains the
+[sbase license](../user/initramfs/etc/SBASE-LICENSE) and
+[per-file notices](../user/initramfs/etc/SBASE-NOTICES) under `/etc`.
 
 The bundle manifest records SemVer prerelease status, commit, tool versions,
 target/profile/features, and SHA-256 hashes of every payload file, including

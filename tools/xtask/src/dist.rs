@@ -37,6 +37,7 @@ struct Manifest {
     clang_version: String,
     aarch64_gcc_version: String,
     picolibc_version: String,
+    sbase: crate::sbase::Provenance,
     llvm_ar_version: String,
     lld_version: String,
     files: Vec<ManifestFile>,
@@ -89,10 +90,11 @@ pub(crate) fn run(tag: &str, output_dir: &Path) -> Result<()> {
     workflow::check()?;
     test::run(Options::ci_default())?;
 
-    let artifacts = workflow::build_aarch64(Profile::Release, Some(LogLevel::Info), &[])?;
-    crate::artifacts::verify_production_kernel(&artifacts.kernel_elf())?;
     let users = workflow::build_production_user_artifacts(Profile::Release, true)?;
     test::verify_product_contract_coverage(&users)?;
+    let storage_contract_manifest = test::storage_contract(Profile::Release, &users, |_, _| {})?;
+    let artifacts = workflow::build_aarch64(Profile::Release, Some(LogLevel::Info), &[])?;
+    crate::artifacts::verify_production_kernel(&artifacts.kernel_elf())?;
 
     let userspace_initramfs = test::prepare_userspace_contract_initramfs(
         Profile::Release,
@@ -140,6 +142,7 @@ pub(crate) fn run(tag: &str, output_dir: &Path) -> Result<()> {
         &users,
         &release_manifest,
         &userspace_contract_manifest,
+        &storage_contract_manifest,
         &shell_contract_manifest,
         &reboot_contract_manifest,
         &poweroff_contract_manifest,
@@ -176,6 +179,7 @@ fn verify_userspace_identity(
     users: &workflow::ProductionUserArtifacts,
     release: &Path,
     userspace_contract: &Path,
+    storage_contract: &Path,
     shell_contract: &Path,
     reboot_contract: &Path,
     poweroff_contract: &Path,
@@ -192,17 +196,10 @@ fn verify_userspace_identity(
                 program.name()
             );
         }
-        if program.contract() == "structural" {
-            println!(
-                "release coverage: {} present_in_contract_image=false invocation_declared=false invocation_executed=false contract_passed=false structural_only=true path={}",
-                program.name(),
-                program.install()
-            );
-            continue;
-        }
         let contract_manifest = match program.contract() {
             "shell" => shell_contract,
             "userspace" => userspace_contract,
+            "storage" => storage_contract,
             "reboot" => reboot_contract,
             "poweroff" => poweroff_contract,
             other => bail!("unsupported product contract role {other:?}"),
@@ -401,6 +398,7 @@ fn build_manifest(
             Command::new("aarch64-linux-gnu-gcc").arg("--version"),
         )?,
         picolibc_version: "1.8.12".to_owned(),
+        sbase: crate::sbase::provenance()?,
         clang_version: command_first_line(Command::new("clang").arg("--version"))?,
         llvm_ar_version: command_line(Command::new("llvm-ar").arg("--version"))?,
         lld_version: command_first_line(Command::new("ld.lld").arg("--version"))?,
@@ -682,6 +680,7 @@ mod tests {
             qemu_version: "qemu".to_owned(),
             aarch64_gcc_version: "gcc".to_owned(),
             picolibc_version: "1.8.12".to_owned(),
+            sbase: crate::sbase::provenance().unwrap(),
             clang_version: "clang".to_owned(),
             llvm_ar_version: "llvm-ar".to_owned(),
             lld_version: "lld".to_owned(),

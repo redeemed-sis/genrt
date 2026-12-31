@@ -470,8 +470,8 @@ accepted ADRs remain authoritative when details differ.
 
 - [File metadata and access](decisions/ADR-0099-file-metadata.md) support
   descriptor and directory-relative queries, including covered locations.
-  Picolibc also exposes `stat`, `lstat` and `access`. Production `ls -l` uses
-  numeric IDs and UTC times; mode queries do not authorize execution.
+  Picolibc also exposes `stat`, `lstat` and `access`. Use `ls -n` for
+  numeric IDs or `ls -l` for names; mode queries do not authorize execution.
 
 - QEMU loads a deterministic uncompressed `newc` initramfs into a reserved
   physical region. The kernel mounts it as a readonly ramfs index.
@@ -635,12 +635,13 @@ accepted ADRs remain authoritative when details differ.
   interfaces. It is absent from production artifacts. See
   [ADR-0062](decisions/ADR-0062-mount-aware-vfs-and-shared-open-descriptions.md).
 - `/init` is a separate freestanding initializer; it validates initramfs fstab,
-  mounts automatic entries and execs `/bin/shell` in the same process. Product
-  binaries are declared by `user/c/programs.toml`, including the initializer,
-  shell, `sleep`, `reboot`, `poweroff`, `mount` and `umount`.
+  sets the default environment, mounts automatic entries and execs `/bin/shell`
+  in the same process. [One registry](../user/c/programs.toml) selects ten native
+  and [69 sbase](../docs/sbase.md) standalone executables and their invocations.
 - `/bin/sleep` accepts fractional seconds to nanosecond precision via the
-  existing relative sleep ABI. See [ADR-0085](decisions/ADR-0085-fractional-sleep.md).
-- The shell has a fixed 16-entry history with draft/cursor restoration,
+  existing relative sleep ABI. See [ADR-0121](decisions/ADR-0121-sbase.md).
+- The shell prints a six-line ASCII logo only when stdin and stdout are
+  terminals. It has a fixed 16-entry history with draft/cursor restoration,
   CSI/SS3 Left/Right, cursor-relative insertion/Backspace, and Alt+Backspace
   word/path-component deletion. Tab retains bare command completion for builtins
   and `/bin` ELF images and adds streamed filesystem paths in arguments and

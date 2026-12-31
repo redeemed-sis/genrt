@@ -1,136 +1,950 @@
-schema = 1
+schema = 2
+
+# argv[0] is always the registered name. Native roles select the existing
+# API, interactive shell and power-control supervisors.
 
 [[program]]
 name = "init"
+provider = "native"
 source = "user/c/init.c"
 install = "init"
 contract = "userspace"
 contract_install = ".__genrt_test__/bin/init"
 contract_case = "production-init-exec-smoke"
 
+[program.test]
+expected_exit = 0
+
 [[program]]
 name = "shell"
+provider = "native"
 source = "user/c/shell.c"
 install = "bin/shell"
 contract = "shell"
-contract_install = "bin/shell"
 contract_case = "shell-exit"
 
-[[program]]
-name = "echo"
-source = "user/c/echo.c"
-install = "bin/echo"
-contract = "userspace"
-contract_case = "production-echo-exec-smoke"
-
-[[program]]
-name = "cat"
-source = "user/c/cat.c"
-install = "bin/cat"
-contract = "userspace"
-contract_case = "production-cat-exec-smoke"
-
-[[program]]
-name = "ls"
-source = "user/c/ls.c"
-install = "bin/ls"
-contract = "userspace"
-contract_case = "production-ls-exec-smoke"
-
-[[program]]
-name = "pwd"
-source = "user/c/pwd.c"
-install = "bin/pwd"
-contract = "userspace"
-contract_case = "production-pwd-exec-smoke"
-
-[[program]]
-name = "uname"
-source = "user/c/uname.c"
-install = "bin/uname"
-contract = "userspace"
-contract_case = "production-uname"
+[program.test]
+expected_exit = 0
 
 [[program]]
 name = "taskset"
+provider = "native"
 source = "user/c/taskset.c"
 install = "bin/taskset"
 contract = "userspace"
 contract_case = "production-taskset-exec-smoke"
 
-[[program]]
-name = "sleep"
-source = "user/c/sleep.c"
-install = "bin/sleep"
-contract = "userspace"
-contract_case = "production-sleep-exec-smoke"
+[program.test]
+args = ["0", "echo", "contract", "arguments"]
+expected_exit = 0
 
 [[program]]
 name = "rtbench"
+provider = "native"
 source = "user/c/rtbench.c"
 install = "bin/rtbench"
 contract = "userspace"
 contract_case = "production-rtbench-exec-smoke"
 
-[[program]]
-name = "mkdir"
-source = "user/c/mkdir.c"
-install = "bin/mkdir"
-contract = "userspace"
-contract_case = "production-mkdir-readonly"
-
-[[program]]
-name = "rm"
-source = "user/c/rm.c"
-install = "bin/rm"
-contract = "userspace"
-contract_case = "production-rm-readonly"
-
-[[program]]
-name = "rmdir"
-source = "user/c/rmdir.c"
-install = "bin/rmdir"
-contract = "userspace"
-contract_case = "production-rmdir-readonly"
+[program.test]
+args = ["-p", "1000000", "-n", "3", "-o", "0"]
+expected_exit = 0
 
 [[program]]
 name = "mount"
+provider = "native"
 source = "user/c/mount.c"
 install = "bin/mount"
 contract = "userspace"
 contract_case = "production-mount-exec-smoke"
 
+[program.test]
+expected_exit = 0
+
 [[program]]
 name = "umount"
+provider = "native"
 source = "user/c/umount.c"
 install = "bin/umount"
 contract = "userspace"
 contract_case = "production-umount-exec-smoke"
 
+[program.test]
+args = ["/proc"]
+expected_exit = 1
+
 [[program]]
 name = "send"
+provider = "native"
 source = "user/c/send.c"
 install = "bin/send"
 contract = "userspace"
 contract_case = "production-send-usage"
 
+[program.test]
+expected_exit = 1
+
 [[program]]
 name = "recv"
+provider = "native"
 source = "user/c/recv.c"
 install = "bin/recv"
 contract = "userspace"
 contract_case = "production-recv-usage"
 
+[program.test]
+expected_exit = 1
+
 [[program]]
 name = "reboot"
+provider = "native"
 source = "user/c/reboot.c"
 install = "bin/reboot"
 contract = "reboot"
 contract_case = "production-reboot-terminal"
 
+[program.test]
+terminal = "reboot"
+
 [[program]]
 name = "poweroff"
+provider = "native"
 source = "user/c/poweroff.c"
 install = "bin/poweroff"
 contract = "poweroff"
 contract_case = "production-poweroff-terminal"
+
+[program.test]
+terminal = "poweroff"
+
+# The storage supervisor runs these checks in order in /mnt/disk/DATA/smoke
+# with sample containing "hello\n". IDs are sbase-<name>. No stdin/stdout
+# key means inherit the console; "" redirects an empty file. The copy is
+# compared, moved, listed and removed; unlink consumes split's only chunk.
+
+[[program]]
+name = "basename"
+provider = "sbase"
+source = "basename.c"
+install = "bin/basename"
+contract = "storage"
+
+[program.test]
+args = ["dir/sample"]
+stdout = "sample\n"
+expected_exit = 0
+
+[[program]]
+name = "dirname"
+provider = "sbase"
+source = "dirname.c"
+install = "bin/dirname"
+contract = "storage"
+
+[program.test]
+args = ["dir/sample"]
+stdout = "dir\n"
+expected_exit = 0
+
+[[program]]
+name = "pathchk"
+provider = "sbase"
+source = "pathchk.c"
+install = "bin/pathchk"
+contract = "storage"
+
+[program.test]
+args = ["-p", "sample"]
+stdout = ""
+expected_exit = 0
+
+[[program]]
+name = "du"
+provider = "sbase"
+source = "du.c"
+install = "bin/du"
+contract = "storage"
+
+[program.test]
+args = ["sample"]
+stdout = "1\tsample\n"
+expected_exit = 0
+
+[[program]]
+name = "dd"
+provider = "sbase"
+source = "dd.c"
+install = "bin/dd"
+contract = "storage"
+
+[program.test]
+args = ["bs=3", "count=2"]
+stdin = "hello\n"
+stdout = "hello\n"
+expected_exit = 0
+
+[[program]]
+name = "sync"
+provider = "sbase"
+source = "sync.c"
+install = "bin/sync"
+contract = "storage"
+
+[program.test]
+stdout = ""
+expected_exit = 0
+
+[[program]]
+name = "mktemp"
+provider = "sbase"
+source = "mktemp.c"
+install = "bin/mktemp"
+contract = "storage"
+
+[program.test]
+args = ["-u", "tmpXXXXXX"]
+expected_exit = 0
+
+[[program]]
+name = "find"
+provider = "sbase"
+source = "find.c"
+install = "bin/find"
+contract = "storage"
+
+[program.test]
+args = ["sample", "-print"]
+stdout = "sample\n"
+expected_exit = 0
+
+[[program]]
+name = "cp"
+provider = "sbase"
+source = "cp.c"
+install = "bin/cp"
+contract = "storage"
+
+[program.test]
+args = ["sample", "copy"]
+stdout = ""
+expected_exit = 0
+
+[[program]]
+name = "cmp"
+provider = "sbase"
+source = "cmp.c"
+install = "bin/cmp"
+contract = "storage"
+
+[program.test]
+args = ["sample", "copy"]
+stdout = ""
+expected_exit = 0
+
+[[program]]
+name = "mv"
+provider = "sbase"
+source = "mv.c"
+install = "bin/mv"
+contract = "storage"
+
+[program.test]
+args = ["copy", "moved"]
+stdout = ""
+expected_exit = 0
+
+[[program]]
+name = "ls"
+provider = "sbase"
+source = "ls.c"
+install = "bin/ls"
+contract = "storage"
+
+[program.test]
+args = ["moved"]
+stdout = "moved\n"
+expected_exit = 0
+
+[[program]]
+name = "mkdir"
+provider = "sbase"
+source = "mkdir.c"
+install = "bin/mkdir"
+contract = "storage"
+
+[program.test]
+args = ["empty"]
+stdout = ""
+expected_exit = 0
+
+[[program]]
+name = "pwd"
+provider = "sbase"
+source = "pwd.c"
+install = "bin/pwd"
+contract = "storage"
+
+[program.test]
+stdout = "/mnt/disk/DATA/smoke\n"
+expected_exit = 0
+
+[[program]]
+name = "rm"
+provider = "sbase"
+source = "rm.c"
+install = "bin/rm"
+contract = "storage"
+
+[program.test]
+args = ["moved"]
+stdout = ""
+expected_exit = 0
+
+[[program]]
+name = "rmdir"
+provider = "sbase"
+source = "rmdir.c"
+install = "bin/rmdir"
+contract = "storage"
+
+[program.test]
+args = ["empty"]
+stdout = ""
+expected_exit = 0
+
+[[program]]
+name = "cat"
+provider = "sbase"
+source = "cat.c"
+install = "bin/cat"
+contract = "storage"
+
+[program.test]
+args = ["sample"]
+stdout = "hello\n"
+expected_exit = 0
+
+[[program]]
+name = "comm"
+provider = "sbase"
+source = "comm.c"
+install = "bin/comm"
+contract = "storage"
+
+[program.test]
+args = ["-12", "sample", "sample"]
+stdout = "hello\n"
+expected_exit = 0
+
+[[program]]
+name = "cut"
+provider = "sbase"
+source = "cut.c"
+install = "bin/cut"
+contract = "storage"
+
+[program.test]
+args = ["-d:", "-f2"]
+stdin = "a:b\n"
+stdout = "b\n"
+expected_exit = 0
+
+[[program]]
+name = "expand"
+provider = "sbase"
+source = "expand.c"
+install = "bin/expand"
+contract = "storage"
+
+[program.test]
+args = ["-t", "4"]
+stdin = "a\tb\n"
+stdout = "a   b\n"
+expected_exit = 0
+
+[[program]]
+name = "fold"
+provider = "sbase"
+source = "fold.c"
+install = "bin/fold"
+contract = "storage"
+
+[program.test]
+args = ["-w", "3"]
+stdin = "abcdef\n"
+stdout = "abc\ndef\n"
+expected_exit = 0
+
+[[program]]
+name = "grep"
+provider = "sbase"
+source = "grep.c"
+install = "bin/grep"
+contract = "storage"
+
+[program.test]
+args = ["hello", "sample"]
+stdout = "hello\n"
+expected_exit = 0
+
+[[program]]
+name = "head"
+provider = "sbase"
+source = "head.c"
+install = "bin/head"
+contract = "storage"
+
+[program.test]
+args = ["-n", "1"]
+stdin = "first\nlast\n"
+stdout = "first\n"
+expected_exit = 0
+
+[[program]]
+name = "join"
+provider = "sbase"
+source = "join.c"
+install = "bin/join"
+contract = "storage"
+
+[program.test]
+args = ["sample", "-"]
+stdin = "hello world\n"
+stdout = "hello world\n"
+expected_exit = 0
+
+[[program]]
+name = "nl"
+provider = "sbase"
+source = "nl.c"
+install = "bin/nl"
+contract = "storage"
+
+[program.test]
+args = ["-w", "1", "sample"]
+stdout = "1\thello\n"
+expected_exit = 0
+
+[[program]]
+name = "paste"
+provider = "sbase"
+source = "paste.c"
+install = "bin/paste"
+contract = "storage"
+
+[program.test]
+args = ["sample", "sample"]
+stdout = "hello\thello\n"
+expected_exit = 0
+
+[[program]]
+name = "rev"
+provider = "sbase"
+source = "rev.c"
+install = "bin/rev"
+contract = "storage"
+
+[program.test]
+args = ["sample"]
+stdout = "olleh\n"
+expected_exit = 0
+
+[[program]]
+name = "sed"
+provider = "sbase"
+source = "sed.c"
+install = "bin/sed"
+contract = "storage"
+
+[program.test]
+args = ["s/hello/world/", "sample"]
+stdout = "world\n"
+expected_exit = 0
+
+[[program]]
+name = "sort"
+provider = "sbase"
+source = "sort.c"
+install = "bin/sort"
+contract = "storage"
+
+[program.test]
+stdin = "b\na\n"
+stdout = "a\nb\n"
+expected_exit = 0
+
+[[program]]
+name = "split"
+provider = "sbase"
+source = "split.c"
+install = "bin/split"
+contract = "storage"
+
+[program.test]
+args = ["-l", "1", "sample"]
+stdout = ""
+expected_exit = 0
+
+[[program]]
+name = "unlink"
+provider = "sbase"
+source = "unlink.c"
+install = "bin/unlink"
+contract = "storage"
+
+[program.test]
+args = ["xaa"]
+stdout = ""
+expected_exit = 0
+
+[[program]]
+name = "strings"
+provider = "sbase"
+source = "strings.c"
+install = "bin/strings"
+contract = "storage"
+
+[program.test]
+args = ["sample"]
+stdout = "hello\n"
+expected_exit = 0
+
+[[program]]
+name = "tail"
+provider = "sbase"
+source = "tail.c"
+install = "bin/tail"
+contract = "storage"
+
+[program.test]
+args = ["-n", "1"]
+stdin = "first\nlast\n"
+stdout = "last\n"
+expected_exit = 0
+
+[[program]]
+name = "tr"
+provider = "sbase"
+source = "tr.c"
+install = "bin/tr"
+contract = "storage"
+
+[program.test]
+args = ["a", "b"]
+stdin = "aa\n"
+stdout = "bb\n"
+expected_exit = 0
+
+[[program]]
+name = "tsort"
+provider = "sbase"
+source = "tsort.c"
+install = "bin/tsort"
+contract = "storage"
+
+[program.test]
+stdin = "a b\n"
+stdout = "a\nb\n"
+expected_exit = 0
+
+[[program]]
+name = "unexpand"
+provider = "sbase"
+source = "unexpand.c"
+install = "bin/unexpand"
+contract = "storage"
+
+[program.test]
+stdin = "        x\n"
+stdout = "\tx\n"
+expected_exit = 0
+
+[[program]]
+name = "uniq"
+provider = "sbase"
+source = "uniq.c"
+install = "bin/uniq"
+contract = "storage"
+
+[program.test]
+stdin = "a\na\nb\n"
+stdout = "a\nb\n"
+expected_exit = 0
+
+[[program]]
+name = "wc"
+provider = "sbase"
+source = "wc.c"
+install = "bin/wc"
+contract = "storage"
+
+[program.test]
+args = ["-l"]
+stdin = "hello\nworld\n"
+stdout = "2\n"
+expected_exit = 0
+
+[[program]]
+name = "cal"
+provider = "sbase"
+source = "cal.c"
+install = "bin/cal"
+contract = "storage"
+
+[program.test]
+args = ["2", "2024"]
+expected_exit = 0
+
+[[program]]
+name = "date"
+provider = "sbase"
+source = "date.c"
+install = "bin/date"
+contract = "storage"
+
+[program.test]
+args = ["-u", "-d", "0", "+%Y-%m-%d"]
+stdout = "1970-01-01\n"
+expected_exit = 0
+
+[[program]]
+name = "xargs"
+provider = "sbase"
+source = "xargs.c"
+install = "bin/xargs"
+contract = "storage"
+
+[program.test]
+args = ["echo"]
+stdin = "hello world\n"
+stdout = "hello world\n"
+expected_exit = 0
+
+[[program]]
+name = "echo"
+provider = "sbase"
+source = "echo.c"
+install = "bin/echo"
+contract = "storage"
+
+[program.test]
+args = ["hello"]
+stdout = "hello\n"
+expected_exit = 0
+
+[[program]]
+name = "env"
+provider = "sbase"
+source = "env.c"
+install = "bin/env"
+contract = "storage"
+
+[program.test]
+args = ["-i", "KEY=value"]
+stdout = "KEY=value\n"
+expected_exit = 0
+
+[[program]]
+name = "expr"
+provider = "sbase"
+source = "expr.c"
+install = "bin/expr"
+contract = "storage"
+
+[program.test]
+args = ["2", "+", "3"]
+stdout = "5\n"
+expected_exit = 0
+
+[[program]]
+name = "false"
+provider = "sbase"
+source = "false.c"
+install = "bin/false"
+contract = "storage"
+
+[program.test]
+stdout = ""
+expected_exit = 1
+
+[[program]]
+name = "getconf"
+provider = "sbase"
+source = "getconf.c"
+install = "bin/getconf"
+contract = "storage"
+
+[program.test]
+args = ["PAGESIZE"]
+stdout = "4096\n"
+expected_exit = 0
+
+[[program]]
+name = "hostname"
+provider = "sbase"
+source = "hostname.c"
+install = "bin/hostname"
+contract = "storage"
+
+[program.test]
+expected_exit = 0
+
+[[program]]
+name = "logname"
+provider = "sbase"
+source = "logname.c"
+install = "bin/logname"
+contract = "storage"
+
+[program.test]
+stdout = "root\n"
+expected_exit = 0
+
+[[program]]
+name = "printenv"
+provider = "sbase"
+source = "printenv.c"
+install = "bin/printenv"
+contract = "storage"
+
+[program.test]
+args = ["PATH"]
+stdout = "/bin\n"
+expected_exit = 0
+
+[[program]]
+name = "printf"
+provider = "sbase"
+source = "printf.c"
+install = "bin/printf"
+contract = "storage"
+
+[program.test]
+args = ["%s\\n", "hello"]
+stdout = "hello\n"
+expected_exit = 0
+
+[[program]]
+name = "seq"
+provider = "sbase"
+source = "seq.c"
+install = "bin/seq"
+contract = "storage"
+
+[program.test]
+args = ["3"]
+stdout = "1\n2\n3\n"
+expected_exit = 0
+
+[[program]]
+name = "sleep"
+provider = "sbase"
+source = "sleep.c"
+install = "bin/sleep"
+contract = "storage"
+
+[program.test]
+args = [".001"]
+stdout = ""
+expected_exit = 0
+
+[[program]]
+name = "test"
+provider = "sbase"
+source = "test.c"
+install = "bin/test"
+contract = "storage"
+
+[program.test]
+args = ["-f", "sample"]
+stdout = ""
+expected_exit = 0
+
+[[program]]
+name = "true"
+provider = "sbase"
+source = "true.c"
+install = "bin/true"
+contract = "storage"
+
+[program.test]
+stdout = ""
+expected_exit = 0
+
+[[program]]
+name = "tty"
+provider = "sbase"
+source = "tty.c"
+install = "bin/tty"
+contract = "storage"
+
+[program.test]
+stdout = "/dev/console\n"
+expected_exit = 0
+
+[[program]]
+name = "uname"
+provider = "sbase"
+source = "uname.c"
+install = "bin/uname"
+contract = "storage"
+
+[program.test]
+args = ["-s"]
+stdout = "genrt\n"
+expected_exit = 0
+
+[[program]]
+name = "which"
+provider = "sbase"
+source = "which.c"
+install = "bin/which"
+contract = "storage"
+
+[program.test]
+args = ["echo"]
+stdout = "/bin/echo\n"
+expected_exit = 0
+
+[[program]]
+name = "whoami"
+provider = "sbase"
+source = "whoami.c"
+install = "bin/whoami"
+contract = "storage"
+
+[program.test]
+stdout = "root\n"
+expected_exit = 0
+
+[[program]]
+name = "cksum"
+provider = "sbase"
+source = "cksum.c"
+install = "bin/cksum"
+contract = "storage"
+
+[program.test]
+args = ["sample"]
+stdout = "3015617425 6 sample\n"
+expected_exit = 0
+
+[[program]]
+name = "md5sum"
+provider = "sbase"
+source = "md5sum.c"
+install = "bin/md5sum"
+contract = "storage"
+
+[program.test]
+args = ["sample"]
+stdout = "b1946ac92492d2347c6235b4d2611184  sample\n"
+expected_exit = 0
+
+[[program]]
+name = "sha1sum"
+provider = "sbase"
+source = "sha1sum.c"
+install = "bin/sha1sum"
+contract = "storage"
+
+[program.test]
+args = ["sample"]
+stdout = "f572d396fae9206628714fb2ce00f72e94f2258f  sample\n"
+expected_exit = 0
+
+[[program]]
+name = "sha224sum"
+provider = "sbase"
+source = "sha224sum.c"
+install = "bin/sha224sum"
+contract = "storage"
+
+[program.test]
+args = ["sample"]
+stdout = "2d6d67d91d0badcdd06cbbba1fe11538a68a37ec9c2e26457ceff12b  sample\n"
+expected_exit = 0
+
+[[program]]
+name = "sha256sum"
+provider = "sbase"
+source = "sha256sum.c"
+install = "bin/sha256sum"
+contract = "storage"
+
+[program.test]
+args = ["sample"]
+stdout = "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03  sample\n"
+expected_exit = 0
+
+[[program]]
+name = "sha384sum"
+provider = "sbase"
+source = "sha384sum.c"
+install = "bin/sha384sum"
+contract = "storage"
+
+[program.test]
+args = ["sample"]
+stdout = "1d0f284efe3edea4b9ca3bd514fa134b17eae361ccc7a1eefeff801b9bd6604e01f21f6bf249ef030599f0c218f2ba8c  sample\n"
+expected_exit = 0
+
+[[program]]
+name = "sha512sum"
+provider = "sbase"
+source = "sha512sum.c"
+install = "bin/sha512sum"
+contract = "storage"
+
+[program.test]
+args = ["sample"]
+stdout = "e7c22b994c59d9cf2b48e549b1e24666636045930d3da7c1acb299d1c3b7f931f94aae41edda2c2b207a36e10f8bcb8d45223e54878f5b316e7ce3b6bc019629  sample\n"
+expected_exit = 0
+
+[[program]]
+name = "sha512-224sum"
+provider = "sbase"
+source = "sha512-224sum.c"
+install = "bin/sha512-224sum"
+contract = "storage"
+
+[program.test]
+args = ["sample"]
+stdout = "4d32058e76908e46640feeaf6e3f47ca6c124e971745748aa0ce8f7a  sample\n"
+expected_exit = 0
+
+[[program]]
+name = "sha512-256sum"
+provider = "sbase"
+source = "sha512-256sum.c"
+install = "bin/sha512-256sum"
+contract = "storage"
+
+[program.test]
+args = ["sample"]
+stdout = "7f3f0c0d5219f51459578305ed2bbc198588758da85d08024c79c1195d1cd611  sample\n"
+expected_exit = 0
+
+[[program]]
+name = "od"
+provider = "sbase"
+source = "od.c"
+install = "bin/od"
+contract = "storage"
+
+[program.test]
+args = ["-t", "x1", "sample"]
+stdout = "0000000  68  65  6c  6c  6f   a\n0000006\n"
+expected_exit = 0
+
+[[program]]
+name = "uuencode"
+provider = "sbase"
+source = "uuencode.c"
+install = "bin/uuencode"
+contract = "storage"
+
+[program.test]
+args = ["-m", "sample", "sample"]
+stdout = "begin-base64 644 sample\naGVsbG8K\n====\n"
+expected_exit = 0

@@ -16,6 +16,7 @@ mod product_contract;
 mod qemu;
 mod test;
 mod workflow;
+use workflow::sbase;
 
 // Host-compile the exact production sector/virtqueue sources without linking
 // the kernel's bare-metal panic handler into this std executable.

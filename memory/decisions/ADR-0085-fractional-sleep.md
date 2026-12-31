@@ -4,6 +4,7 @@
 
 Accepted. Supersedes only the whole-second CLI restriction in
 [ADR-0045](ADR-0045-posix-monotonic-time-and-sleep-abi.md).
+Superseded by [ADR-0121](ADR-0121-sbase.md) for parsing arithmetic only.
 
 ## Decision
 

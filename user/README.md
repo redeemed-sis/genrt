@@ -6,17 +6,11 @@ TLSF. There is no dynamic linker, TLS or ELF interpreter.
 
 ## Product programs
 
-`user/c/programs.toml` is the sole production program registry. Each entry
-declares source, initramfs install path, contract role, and dynamic case. `xtask`
-uses it for compilation, contract staging, release staging, identity checks, and
-coverage reporting.
-
-Current products are `/init`, `/bin/shell`, `/bin/echo`, `/bin/cat`, `/bin/ls`,
-`/bin/pwd`, `/bin/uname`, `/bin/taskset`, `/bin/sleep`, `/bin/rtbench`, `/bin/reboot`, and
-`/bin/poweroff`, plus `/bin/mkdir`, `/bin/rm` and `/bin/rmdir` for writable
-filesystems, `/bin/mount` and `/bin/umount` for runtime mounts, and
-`/bin/send` and `/bin/recv` for UART file transfer.
-Other example C files may be buildable without entering production composition.
+[programs.toml](c/programs.toml) selects every production executable. The
+ten native programs are `/init`, `shell`, `taskset`, `rtbench`, `mount`,
+`umount`, `send`, `recv`, `reboot` and `poweroff`. The [sbase port](../docs/sbase.md)
+supplies 69 commands in `/bin`, including `cp`, `mv`, `find`, `xargs`, `cal`
+and `date`. Both providers use the same runtime and filesystem namespace.
 
 `taskset <cpu> <program> [args...]` launches one new process on a decimal
 logical CPU. A program containing `/` is passed to `execve` unchanged;
@@ -31,41 +25,30 @@ seconds. A decimal point must be followed by one to nine digits. Signs,
 exponents and unit suffixes are not accepted. Invalid input exits with
 status 2; a failed sleep exits with status 1.
 
-To add a production binary:
-
-1. add freestanding C source under `user/c/`;
-2. register it in `user/c/programs.toml`;
-3. add an exact invocation to `tests/qemu/program-contracts.toml`;
-4. update the owning supervisor contract and run the targeted QEMU case;
-5. run `cargo xtask ci` and release composition checks when applicable.
+Register a production binary and its invocation under `[program.test]` in
+the same manifest. Native sources live below `user/c`. For an ordinary
+sbase command use its upstream filename, `bin/<name>` and the `storage`
+contract. The build generates the supervisor table and expected records;
+only new behavior requiring special fixtures needs handwritten guest code.
+Run `cargo xtask sbase-check`, `cargo xtask ci` and the release checks.
 
 ## Utility storage
 
 Programs use the [process heap](c/common/README.md#dynamic-allocation) for
-variable-size data and large scratch space. `cat` and `ls` reuse one 4 KiB
-buffer across operands. `pwd` allocates a VFS-sized path; `taskset` only
-allocates a path when prefixing a bare command with `/bin/`. `send` and
-`recv` prepare one packet before opening the raw UART. The initializer frees
-its bounded fstab workspace before exec.
+variable-size data and large scratch space. Recursive copies reuse one
+heap workspace across directory levels. `taskset` allocates a path only
+when prefixing a bare command with `/bin/`. `send` and `recv` prepare one
+packet before opening the raw UART. The initializer frees its bounded
+fstab workspace before exec.
 
 ## File listings
 
-`ls [-l] [path ...]` lists each directory (default: cwd) or prints the
-specified file. Both modes use [directory streams](c/common/README.md#directory-streams).
-Plain listings still print one name per line. For example:
-
-```text
-> ls -l /mnt/disk/DATA
--rw-r--r-- 1 0 0 14 2023-11-14 22:13:20 hello.txt
-```
-
-Columns are type and mode, link count, numeric uid and gid, logical bytes,
-UTC modification time and name. Zero or unavailable time prints as `-`.
-Character and block devices show `c` or `b` and `major,minor` instead of bytes.
-Symbolic links show `l` and the length of the stored target, not its contents.
-Errors go to stderr; a failed entry or operand does not suppress later
-operands and the command returns nonzero. Long listings use `fstatat` on
-the actual directory, not cwd plus reconstructed pathnames.
+Use `ls` for sorted names, `ls -a` for hidden entries, `ls -l` for
+type, mode, link count, owner, group, size, modification time and name,
+or `ls -n` for numeric IDs. Long listings show device numbers for device
+nodes and the stored link target for symbolic links. A failed operand can
+terminate the command before later operands. Do not parse column spacing
+or rely on the previous numeric timestamp layout.
 See [metadata policies](../kernel/src/fs/README.md#metadata-and-access).
 
 ## System identity
@@ -90,6 +73,10 @@ configuration starts the shell without disk mounts. A failed mount prints a
 warning to stderr and does not skip later entries or shell startup, even if all
 mounts fail. Malformed or unreadable configuration still stops initialization;
 no fallback disk is selected. See [storage](../docs/storage.md#boot-mount-configuration).
+
+The shell displays the [genrt wordmark](../docs/assets/genrt.svg) in plain
+ASCII at startup only when both stdin and stdout are terminals. The banner
+is part of the shell, not a file in the root filesystem.
 
 `mount` lists the live `/proc/mounts` snapshot. `mount -a` and one-operand
 `mount` use the same [table parser](c/mount_table.h) as `/init`. `umount`

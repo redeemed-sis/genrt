@@ -49,6 +49,22 @@ action = "expect_case"
 producer = "storage-supervisor"
 subject = "temporary-creation"
 
+# xtask inserts the ordered storage invocations from programs.toml here.
+[[steps]]
+action = "expect_case"
+producer = "storage-supervisor"
+subject = "sbase-files"
+
+[[steps]]
+action = "expect_case"
+producer = "storage-supervisor"
+subject = "sbase-processes"
+
+[[steps]]
+action = "expect_case"
+producer = "storage-supervisor"
+subject = "sbase-clocks"
+
 [[steps]]
 action = "expect_case"
 producer = "storage-supervisor"

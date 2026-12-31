@@ -1,0 +1,723 @@
+--- a/env.c
++++ b/env.c
+@@ -33,7 +33,8 @@
+ 	} ARGEND
+ 
+ 	for (; *argv && strchr(*argv, '='); argc--, argv++)
+-		putenv(*argv);
++		if (putenv(*argv))
++			eprintf("putenv:");
+ 
+ 	if (*argv) {
+ 		execvp(*argv, argv);
+--- a/which.c
++++ b/which.c
+@@ -43,11 +43,13 @@
+ 		if (ptr[i] != ':' && ptr[i] != '\0')
+ 			continue;
+ 		ptr[i] = '\0';
+-		if ((dirfd = open(p, O_RDONLY)) >= 0) {
++		if (!*p)
++			p = ".";
++		if ((dirfd = open(p, O_RDONLY | O_DIRECTORY)) >= 0) {
+ 			if (canexec(dirfd, name)) {
+ 				found = 1;
+ 				fputs(p, stdout);
+-				if (i && ptr[i - 1] != '/')
++				if (p[strlen(p) - 1] != '/')
+ 					fputc('/', stdout);
+ 				puts(name);
+ 			}
+@@ -86,7 +88,7 @@
+ 		usage();
+ 
+ 	if (!(path = getenv("PATH")))
+-		enprintf(3, "$PATH is not set\n");
++		path = "/bin";
+ 
+ 	for (; *argv; argc--, argv++) {
+ 		if (which(path, *argv)) {
+--- /dev/null
++++ b/execsize.h
+@@ -0,0 +1,37 @@
++/* See LICENSE file for copyright and license details. */
++#include <string.h>
++#include <unistd.h>
++
++extern char **environ;
++
++struct execsize {
++	size_t limit, envc, envbytes;
++};
++
++static struct execsize
++execsize(void)
++{
++	long limit = sysconf(_SC_ARG_MAX);
++	struct execsize size = { 0 };
++	char **p;
++
++	if (limit <= 0)
++		eprintf("cannot determine ARG_MAX\n");
++	size.limit = limit;
++	for (p = environ; *p; p++) {
++		size.envc++;
++		size.envbytes += strlen(*p) + 1;
++	}
++	return size;
++}
++
++/* genrt aligns the table (argc, argv, NULL, envp, NULL), not the strings.
++ * Counts and string lengths are bounded by the incoming block and ARG_MAX. */
++static int
++execfits(struct execsize size, size_t argc, size_t bytes)
++{
++	size_t table = (argc + size.envc + 3) * sizeof(char *);
++
++	table = (table + 15) & ~(size_t)15;
++	return table + size.envbytes + bytes <= size.limit;
++}
+--- a/find.c
++++ b/find.c
+@@ -16,6 +16,7 @@
+ #include <sys/wait.h>
+ 
+ #include "util.h"
++#include "execsize.h"
+ 
+ /* because putting integers in pointers is undefined by the standard */
+ union extra {
+@@ -52,6 +53,7 @@
+  * (although also used for the expression tree) */
+ struct tok {
+ 	struct tok *left, *right; /* if (type == NOT) left = NULL */
++	struct tok *parent;
+ 	union extra extra;
+ 	union {
+ 		struct pri_info *pinfo; /* if (type == PRIM) */
+@@ -206,15 +208,12 @@
+ 	{ NULL, 0, 0, 0, 0 }
+ };
+ 
+-extern char **environ;
+-
+ static struct tok *toks; /* holds allocated array of all toks created while parsing */
+ static struct tok *root; /* points to root of expression tree, inside toks array */
+ 
+ static struct timespec start; /* time find was started, used for -[acm]time */
+ 
+-static size_t envlen; /* number of bytes in environ, used to calculate against ARG_MAX */
+-static size_t argmax; /* value of ARG_MAX retrieved using sysconf(3p) */
++static struct execsize budget;
+ 
+ static struct {
+ 	char ret  ; /* return value from main                             */
+@@ -234,6 +233,13 @@
+ {
+ 	pid_t pid;
+ 	int status;
++	size_t count, bytes = 0;
++
++	/* Also check single invocations, where {} can occur multiple times. */
++	for (count = 0; argv[count]; count++)
++		bytes += strlen(argv[count]) + 1;
++	if (!execfits(budget, count, bytes))
++		eprintf("insufficient argument space for %s\n", *argv);
+ 
+ 	/* flush stdout so that -print output always appears before
+ 	 * any output from the command and does not get cut-off in
+@@ -249,8 +255,9 @@
+ 		_exit(1);
+ 	}
+ 
+-	/* FIXME: proper course of action for waitpid() on EINTR? */
+-	waitpid(pid, &status, 0);
++	while (waitpid(pid, &status, 0) < 0)
++		if (errno != EINTR)
++			eprintf("waitpid:");
+ 	return status;
+ }
+ 
+@@ -378,29 +385,33 @@
+ 	return n->cmp((start.tv_sec - arg->st->st_mtime) / 86400, n->n);
+ }
+ 
++static void
++flush_exec(struct execarg *e)
++{
++	if (e->u.p.next == e->u.p.first)
++		return;
++	e->argv[e->u.p.next] = NULL;
++	if (spawn(e->argv))
++		gflags.ret = 1;
++	while (e->u.p.next > e->u.p.first)
++		free(e->argv[--e->u.p.next]);
++	e->u.p.filelen = 0;
++}
++
+ static int
+ pri_exec(struct arg *arg)
+ {
+-	int status;
+ 	size_t len;
+-	char **sp, ***brace;
++	char ***brace;
+ 	struct execarg *e = arg->extra.p;
+ 
+ 	if (e->isplus) {
+ 		len = strlen(arg->path) + 1;
+ 
+-		/* if we reached ARG_MAX, fork, exec, wait, free file names, reset list */
+-		if (len + e->u.p.arglen + e->u.p.filelen + envlen > argmax) {
+-			e->argv[e->u.p.next] = NULL;
+-
+-			status = spawn(e->argv);
+-			gflags.ret = gflags.ret || status;
+-
+-			for (sp = e->argv + e->u.p.first; *sp; sp++)
+-				free(*sp);
+-
+-			e->u.p.next = e->u.p.first;
+-			e->u.p.filelen = 0;
++		if (!execfits(budget, e->u.p.next + 1, e->u.p.arglen + e->u.p.filelen + len)) {
++			flush_exec(e);
++			if (!execfits(budget, e->u.p.first + 1, e->u.p.arglen + len))
++				eprintf("insufficient argument space for %s\n", arg->path);
+ 		}
+ 
+ 		/* if we have too many files, realloc (with space for NULL termination) */
+@@ -408,7 +419,7 @@
+ 			e->argv = ereallocarray(e->argv, e->u.p.cap *= 2, sizeof(*e->argv));
+ 
+ 		e->argv[e->u.p.next++] = estrdup(arg->path);
+-		e->u.p.filelen += len + sizeof(arg->path);
++		e->u.p.filelen += len;
+ 
+ 		return 1;
+ 	} else {
+@@ -416,16 +427,15 @@
+ 		for (brace = e->u.s.braces; *brace; brace++)
+ 			**brace = arg->path;
+ 
+-		status = spawn(e->argv);
+-		return !!status;
++		return !spawn(e->argv);
+ 	}
+ }
+ 
+ static int
+ pri_ok(struct arg *arg)
+ {
+-	int status, reply;
+-	char ***brace, c;
++	int reply, c;
++	char ***brace;
+ 	struct okarg *o = arg->extra.p;
+ 
+ 	fprintf(stderr, "%s: %s ? ", *o->argv, arg->path);
+@@ -447,8 +457,7 @@
+ 	for (brace = o->braces; *brace; brace++)
+ 		**brace = arg->path;
+ 
+-	status = spawn(o->argv);
+-	return !!status;
++	return !spawn(o->argv);
+ }
+ 
+ static int
+@@ -595,6 +604,8 @@
+ 		eprintf("no terminating ; or {} + for -exec primary\n");
+ 
+ 	e->isplus = **arg == '+';
++	if (arg == argv || (e->isplus && (arg == argv + 1 || nbraces != 1)))
++		eprintf("invalid -exec command\n");
+ 	*arg = NULL;
+ 
+ 	if (e->isplus) {
+@@ -606,7 +617,7 @@
+ 
+ 		for (arg = argv, new = e->argv; *arg; arg++, new++) {
+ 			*new = *arg;
+-			e->u.p.arglen += strlen(*arg) + 1 + sizeof(*arg);
++			e->u.p.arglen += strlen(*arg) + 1;
+ 		}
+ 		arg++; /* due to our extra NULL */
+ 	} else {
+@@ -637,6 +648,8 @@
+ 
+ 	if (!*arg)
+ 		eprintf("no terminating ; for -ok primary\n");
++	if (arg == argv)
++		eprintf("missing -ok command\n");
+ 	*arg = NULL;
+ 
+ 	o->argv = argv;
+@@ -690,22 +703,12 @@
+ static void
+ free_exec_arg(union extra extra)
+ {
+-	int status;
+-	char **arg;
+ 	struct execarg *e = extra.p;
+ 
+ 	if (!e->isplus) {
+ 		free(e->u.s.braces);
+ 	} else {
+-		e->argv[e->u.p.next] = NULL;
+-
+-		/* if we have files, do the last exec */
+-		if (e->u.p.first != e->u.p.next) {
+-			status = spawn(e->argv);
+-			gflags.ret = gflags.ret || status;
+-		}
+-		for (arg = e->argv + e->u.p.first; *arg; arg++)
+-			free(*arg);
++		flush_exec(e);
+ 		free(e->argv);
+ 	}
+ 	free(e);
+@@ -837,29 +840,26 @@
+ 		case PRIM: *out++ = *tok; break;
+ 		case LPAR: *top++ =  tok; break;
+ 		case RPAR:
+-			while (top-- > stack && (*top)->type != LPAR)
+-				*out++ = **top;
+-			if (top < stack)
++			while (top > stack && top[-1]->type != LPAR)
++				*out++ = **--top;
++			if (top == stack)
+ 				eprintf("extra )\n");
++			top--;
+ 			break;
+ 		default:
+ 			/* this expression can be simplified, but I decided copy the
+ 			 * verbage from the wikipedia page in order to more clearly explain
+ 			 * what's going on */
+-			while (top-- > stack &&
+-			       (( tok->u.oinfo->lassoc && tok->u.oinfo->prec <= (*top)->u.oinfo->prec) ||
+-			        (!tok->u.oinfo->lassoc && tok->u.oinfo->prec <  (*top)->u.oinfo->prec)))
+-				*out++ = **top;
+-
+-			/* top now points to either an operator we didn't pop, or stack[-1]
+-			 * either way we need to increment it before using it, then
+-			 * increment again so the stack works */
+-			top++;
++			while (top > stack &&
++			       (( tok->u.oinfo->lassoc && tok->u.oinfo->prec <= top[-1]->u.oinfo->prec) ||
++			        (!tok->u.oinfo->lassoc && tok->u.oinfo->prec <  top[-1]->u.oinfo->prec)))
++				*out++ = **--top;
+ 			*top++ = tok;
+ 			break;
+ 		}
+ 	}
+-	while (top-- > stack) {
++	while (top > stack) {
++		top--;
+ 		if ((*top)->type == LPAR)
+ 			eprintf("extra (\n");
+ 		*out++ = **top;
+@@ -888,43 +888,47 @@
+ 				eprintf("insufficient arguments for operator %s\n", tok->u.oinfo->name);
+ 			tok->right = *--top;
+ 			tok->left  = tok->u.oinfo->nargs == 2 ? *--top : NULL;
++			tok->right->parent = tok;
++			if (tok->left)
++				tok->left->parent = tok;
+ 			*top++ = tok;
+ 		}
+ 	}
+-	if (--top != stack)
++	if (top != stack + 1)
+ 		eprintf("extra arguments\n");
+ 
+ 	toks = rpn;
+-	root = *top;
++	root = *stack;
++	root->parent = NULL;
+ 
+ 	free(infix);
+ 	free(stack);
+ }
+ 
+-/* for a primary, run and return result
+- * for an operator evaluate the left side of the tree, decide whether or not to
+- * evaluate the right based on the short-circuit boolean logic, return result
+- * NOTE: operator NOT has NULL left side, expression on right side
+- */
++/* Walk the heap tree without one stack frame per operator. On ascent,
++ * visit a binary operator's right side only if its left didn't decide it. */
+ static int
+ eval(struct tok *tok, struct arg *arg)
+ {
++	struct tok *op;
+ 	int ret;
+ 
+-	if (!tok)
+-		return 0;
+-
+-	if (tok->type == PRIM) {
++	for (;;) {
++		while (tok->type != PRIM)
++			tok = tok->left ? tok->left : tok->right;
+ 		arg->extra = tok->extra;
+-		return tok->u.pinfo->func(arg);
++		ret = tok->u.pinfo->func(arg);
++		while ((op = tok->parent)) {
++			if (op->type == NOT)
++				ret = !ret;
++			else if (tok == op->left && (op->type == AND ? ret : !ret))
++				break;
++			tok = op;
++		}
++		if (!op)
++			return ret;
++		tok = op->right;
+ 	}
+-
+-	ret = eval(tok->left, arg);
+-
+-	if ((tok->type == AND && ret) || (tok->type == OR && !ret) || tok->type == NOT)
+-		ret = eval(tok->right, arg);
+-
+-	return ret ^ (tok->type == NOT);
+ }
+ 
+ /* evaluate path, if it's a directory iterate through directory entries and
+@@ -945,6 +949,7 @@
+ 
+ 	if ((gflags.l || (gflags.h && !hist) ? stat(path, &st) : lstat(path, &st)) < 0) {
+ 		weprintf("failed to stat %s:", path);
++		gflags.ret = 1;
+ 		return;
+ 	}
+ 
+@@ -966,6 +971,7 @@
+ 	for (f = hist; f; f = f->next) {
+ 		if (f->dev == st.st_dev && f->ino == st.st_ino) {
+ 			weprintf("loop detected '%s' is '%s'\n", path, f->path);
++			gflags.ret = 1;
+ 			return;
+ 		}
+ 	}
+@@ -974,9 +980,11 @@
+ 	cur.dev  = st.st_dev;
+ 	cur.ino  = st.st_ino;
+ 
++	/* Each level owns an O_CLOEXEC directory, bounding recursion by
++	 * OPEN_MAX. Report exhaustion instead of silently skipping a subtree. */
+ 	if (!(dir = opendir(path))) {
+ 		weprintf("failed to opendir %s:", path);
+-		/* should we just ignore this since we hit an error? */
++		gflags.ret = 1;
+ 		if (gflags.depth)
+ 			eval(root, &arg);
+ 		return;
+@@ -996,13 +1004,15 @@
+ 		estrlcat(pathbuf, de->d_name, pathcap);
+ 		find(pathbuf, &cur);
+ 	}
+-	free(pathbuf);
+ 	if (errno) {
+ 		weprintf("readdir %s:", path);
+-		closedir(dir);
+-		return;
++		gflags.ret = 1;
++	}
++	free(pathbuf);
++	if (closedir(dir)) {
++		weprintf("closedir %s:", path);
++		gflags.ret = 1;
+ 	}
+-	closedir(dir);
+ 
+ 	if (gflags.depth)
+ 		eval(root, &arg);
+@@ -1044,14 +1054,7 @@
+ 
+ 	parse(argc - npaths, argv);
+ 
+-	/* calculate number of bytes in environ for -exec {} + ARG_MAX avoidance
+-	 * libc implementation defined whether null bytes, pointers, and alignment
+-	 * are counted, so count them */
+-	for (argv = environ; *argv; argv++)
+-		envlen += strlen(*argv) + 1 + sizeof(*argv);
+-
+-	if ((argmax = sysconf(_SC_ARG_MAX)) == (size_t)-1)
+-		argmax = _POSIX_ARG_MAX;
++	budget = execsize();
+ 
+ 	if (clock_gettime(CLOCK_REALTIME, &start) < 0)
+ 		weprintf("clock_gettime() failed:");
+--- a/xargs.c
++++ b/xargs.c
+@@ -10,8 +10,7 @@
+ #include <unistd.h>
+ 
+ #include "util.h"
+-
+-#define NARGS 10000
++#include "execsize.h"
+ 
+ static int inputc(void);
+ static void fillargbuf(int);
+@@ -24,11 +23,12 @@
+ 
+ static size_t argbsz;
+ static size_t argbpos;
+-static size_t maxargs = 0;
++static struct execsize budget;
++static size_t maxbytes = SIZE_MAX;
+ static int    nerrors = 0;
+-static int    rflag = 0, nflag = 0, tflag = 0, xflag = 0, Iflag = 0;
++static int    rflag = 0, tflag = 0, xflag = 0, Iflag = 0;
+ static char  *argb;
+-static char  *cmd[NARGS];
++static char **cmd;
+ static char  *eofstr;
+ 
+ static int
+@@ -39,6 +39,8 @@
+ 	ch = getc(stdin);
+ 	if (ch == EOF && ferror(stdin))
+ 		eprintf("getc <stdin>:");
++	if (!ch)
++		eprintf("NUL in input\n");
+ 
+ 	return ch;
+ }
+@@ -46,8 +48,10 @@
+ static void
+ fillargbuf(int ch)
+ {
++	if (argbpos >= budget.limit)
++		eprintf("insufficient argument space\n");
+ 	if (argbpos >= argbsz) {
+-		argbsz = argbpos == 0 ? 1 : argbsz * 2;
++		argbsz = argbpos == 0 ? 64 : MIN(argbsz * 2, budget.limit);
+ 		argb = erealloc(argb, argbsz);
+ 	}
+ 	argb[argbpos] = ch;
+@@ -147,18 +151,20 @@
+ {
+ 	int status;
+ 
+-	wait(&status);
++	while (wait(&status) < 0)
++		if (errno != EINTR)
++			eprintf("wait:");
+ 	if (WIFEXITED(status)) {
+ 		if (WEXITSTATUS(status) == 255)
+ 			exit(124);
+ 		if (WEXITSTATUS(status) == 127 ||
+ 		    WEXITSTATUS(status) == 126)
+ 			exit(WEXITSTATUS(status));
+-		if (status)
+-			nerrors++;
+-	}
+-	if (WIFSIGNALED(status))
++		if (WEXITSTATUS(status))
++			nerrors = 1;
++	} else {
+ 		exit(125);
++	}
+ }
+ 
+ static void
+@@ -190,6 +196,50 @@
+ 	waitchld();
+ }
+ 
++/* -s counts only the command strings, including their terminating NULs. */
++static int
++fits(size_t count, size_t bytes)
++{
++	return bytes <= maxbytes && execfits(budget, count, bytes);
++}
++
++static void
++run(size_t first, size_t count)
++{
++	cmd[count] = NULL;
++	spawn();
++	while (count > first)
++		free(cmd[--count]);
++}
++
++static void
++replace(char **argv, size_t count, char *match, char *arg)
++{
++	size_t i, len, from = strlen(match), to = strlen(arg);
++	size_t bytes = strlen(argv[0]) + 1;
++	char *p;
++
++	/* strnsubst needs room for both the original and the expanded value. */
++	for (i = 1; i < count; i++) {
++		cmd[i] = argv[i];
++		len = strlen(argv[i]) + 1;
++		if (to > from) {
++			for (p = argv[i]; (p = strstr(p, match)); p += from) {
++				len += to - from;
++				if (len > budget.limit)
++					eprintf("insufficient argument space\n");
++			}
++		}
++		strnsubst(&cmd[i], match, arg, len);
++		bytes += strlen(cmd[i]) + 1;
++		if (bytes > budget.limit)
++			eprintf("insufficient argument space\n");
++	}
++	if (!fits(count, bytes))
++		eprintf("insufficient argument space\n");
++	run(1, count);
++}
++
+ static void
+ usage(void)
+ {
+@@ -200,27 +250,20 @@
+ int
+ main(int argc, char *argv[])
+ {
+-	int ret = 0, leftover = 0, i, j;
+-	size_t argsz, argmaxsz;
+-	size_t arglen, a;
+-	char *arg = "";
+-	char *replstr;
+-
+-	if ((argmaxsz = sysconf(_SC_ARG_MAX)) == (size_t)-1)
+-		argmaxsz = _POSIX_ARG_MAX;
+-	/* Leave some room for environment variables */
+-	argmaxsz -= 4096;
++	int ret = 0, any = 0;
++	size_t i, first, count, cap, fixed = 0, bytes, len, maxargs = SIZE_MAX;
++	char *arg, *replstr = NULL;
++	char *defcmd[] = { "/bin/echo", NULL };
+ 
+ 	ARGBEGIN {
+ 	case 'n':
+-		nflag = 1;
+ 		maxargs = estrtonum(EARGF(usage()), 1, MIN(SIZE_MAX, LLONG_MAX));
+ 		break;
+ 	case 'r':
+ 		rflag = 1;
+ 		break;
+ 	case 's':
+-		argmaxsz = estrtonum(EARGF(usage()), 1, MIN(SIZE_MAX, LLONG_MAX));
++		maxbytes = estrtonum(EARGF(usage()), 1, MIN(SIZE_MAX, LLONG_MAX));
+ 		break;
+ 	case 't':
+ 		tflag = 1;
+@@ -233,69 +276,58 @@
+ 		break;
+ 	case 'I':
+ 		Iflag = 1;
+-		xflag = 1;
+-		nflag = 1;
+-		maxargs = 1;
+ 		replstr = EARGF(usage());
++		if (!*replstr)
++			usage();
+ 		break;
+ 	default:
+ 		usage();
+ 	} ARGEND
+ 
+-	do {
+-		argsz = 0; i = 0; a = 0;
+-		if (argc) {
+-			for (; i < argc; i++) {
+-				cmd[i] = estrdup(argv[i]);
+-				argsz += strlen(cmd[i]) + 1;
+-			}
+-		} else {
+-			cmd[i] = estrdup("/bin/echo");
+-			argsz += strlen("/bin/echo") + 1;
+-			i++;
++	budget = execsize();
++	if (!argc) {
++		argv = defcmd;
++		argc = 1;
++	}
++	count = first = argc;
++	cap = first + 1;
++	cmd = ereallocarray(NULL, cap, sizeof(*cmd));
++	for (i = 0; i < first; i++) {
++		cmd[i] = argv[i];
++		fixed += strlen(cmd[i]) + 1;
++	}
++	bytes = fixed;
++	if (!Iflag && !fits(first, fixed))
++		eprintf("insufficient argument space\n");
++	while ((arg = poparg())) {
++		any = 1;
++		if (Iflag) {
++			replace(argv, first, replstr, arg);
++			continue;
+ 		}
+-		while (leftover || (arg = poparg())) {
+-			arglen = strlen(arg);
+-			if (argsz + arglen >= argmaxsz || i >= NARGS - 1) {
+-				if (arglen >= argmaxsz) {
+-					weprintf("insufficient argument space\n");
+-					if (xflag)
+-						exit(1);
+-				}
+-				leftover = 1;
+-				break;
+-			}
+-
+-			if (!Iflag) {
+-				cmd[i] = estrdup(arg);
+-				argsz += arglen + 1;
+-			} else {
+-				for (j = 1; j < i; j++) {
+-					char *p = cmd[j];
+-					argsz -= strlen(cmd[j]);
+-					strnsubst(&cmd[j], replstr, arg, 255);
+-					argsz += strlen(cmd[j]);
+-					free(p);
+-				}
+-			}
+-
+-			i++;
+-			a++;
+-			leftover = 0;
+-			if (nflag && a >= maxargs)
+-				break;
++		len = strlen(arg) + 1;
++		if (!fits(count + 1, bytes + len)) {
++			if (xflag || count == first)
++				eprintf("insufficient argument space\n");
++			run(first, count);
++			count = first;
++			bytes = fixed;
++			if (!fits(count + 1, bytes + len))
++				eprintf("insufficient argument space\n");
+ 		}
+-		cmd[i] = NULL;
+-		if (a >= maxargs && nflag)
+-			spawn();
+-		else if (!a || (i == 1 && rflag))
+-			;
+-		else
+-			spawn();
+-		for (; i >= 0; i--)
+-			free(cmd[i]);
+-	} while (arg);
+-
++		if (count + 1 == cap)
++			cmd = ereallocarray(cmd, cap *= 2, sizeof(*cmd));
++		cmd[count++] = estrdup(arg);
++		bytes += len;
++		if (count - first == maxargs) {
++			run(first, count);
++			count = first;
++			bytes = fixed;
++		}
++	}
++	if (count > first || (!any && !rflag && !Iflag))
++		run(first, count);
++	free(cmd);
+ 	free(argb);
+ 
+ 	if (nerrors || (fshut(stdin, "<stdin>") | fshut(stdout, "<stdout>")))

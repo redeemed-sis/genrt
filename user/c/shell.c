@@ -306,7 +306,16 @@ int main(int argc, char **argv) {
         dprintf(STDERR_FILENO, "shell: out of memory\n");
         return 1;
     }
-    printf("%s", "genrt shell\n");
+    if (isatty(STDIN_FILENO) && isatty(STDOUT_FILENO)) {
+        puts("\n"
+             "                          __\n"
+             "   ____ ____  ____  _____/ /_   ___\n"
+             "  / __ `/ _ \\/ __ \\/ ___/ __/  |   |\n"
+             " / /_/ /  __/ / / / /  / /     |   |\n"
+             " \\__, /\\___/_/ /_/_/   \\_______|   |___\n"
+             "/____/\n");
+    }
+
     // A raw UART needs no TTY ioctl. Standard ANSI terminals report the
     // clamped bottom-right position; headless/nonresponding peers use 80 cols.
     terminal_query = 1;

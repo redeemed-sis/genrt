@@ -39,6 +39,8 @@ static int read_pattern(int fd, size_t length) {
     return read(fd, bytes, 1) == 0;
 }
 
+static void contents(const char *subject, const char *path, const char *expected);
+
 static void boot_mount_policy(int writing) {
     const char *subject = "boot-mount-policy";
     gtrt_case_start(PRODUCER, subject);
@@ -77,6 +79,8 @@ static void boot_mount_policy(int writing) {
     check((open("SUB/seed.txt", O_RDONLY) == -1 && errno == ENOENT)
           && getcwd(cwd, sizeof(cwd)) != NULL && strcmp(cwd, "/mnt/disk") == 0
           && chdir("/") == 0, subject);
+    contents(subject, "/mnt/disk/BOOTENV.TXT", "/bin\n/\nroot\nroot\n");
+    check(!unlink("/mnt/disk/BOOTENV.TXT"), subject);
     const char *extra = "/mnt/disk/EXTRA/seed.txt";
     if (writing) {
         check((open("/mnt/disk/fstab", O_RDONLY) == -1 && errno == ENOENT), subject);
@@ -305,35 +309,7 @@ static void writable_io(int writing) {
     gtrt_pass(PRODUCER, subject);
 }
 
-/* Capture the unmodified production image; no console text is a test oracle. */
-static void run_program(const char *subject, const char *program, char **args, int expected,
-                        const char *output, const char *diagnostic, int partial) {
-    const char *paths[] = {"/mnt/disk/LSOUT", "/mnt/disk/LSERR"};
-    pid_t child = fork();
-    check(child >= 0, subject);
-    if (!child) {
-        for (int i = 0; output && i < 2; i++) {
-            int fd = open(paths[i], O_WRONLY | O_TRUNC | O_CREAT, 0600);
-            if (fd < 3 || dup2(fd, i + 1) != i + 1 || close(fd)) _exit(125);
-        }
-        execve(program, args, NULL);
-        _exit(126);
-    }
-    int status;
-    check(waitpid(child, &status, 0) == child && WIFEXITED(status)
-          && WEXITSTATUS(status) == expected, subject);
-    for (int i = 0; output && i < 2; i++) {
-        static char bytes[4096];
-        int fd = open(paths[i], O_RDONLY);
-        ssize_t n = read(fd, bytes, sizeof(bytes) - 1);
-        check(n >= 0 && read(fd, bytes + n, 1) == 0 && close(fd) == 0, subject);
-        bytes[n] = 0;
-        const char *want = i ? diagnostic : output;
-        check(!i && partial ? strstr(bytes, want) != NULL
-                            : (size_t)n == strlen(want) && !memcmp(bytes, want, n), subject);
-        check(unlink(paths[i]) == 0, subject);
-    }
-}
+#include "sbase.h"
 
 static void uname_cli(int writing) {
     const char *subject = "uname-cli";
@@ -345,40 +321,65 @@ static void uname_cli(int writing) {
     char output[sizeof(info) + 1];
     for (unsigned i = 0; i < sizeof(flags) / sizeof(flags[0]); i++) {
         snprintf(output, sizeof(output), "%s\n", values[i]);
-        run_program(subject, "/bin/uname", (char *[]){"uname", flags[i], NULL}, 0, output, "", 0);
+        tool(subject, i ? flags[i] : "DEFAULT", ARGS("uname", flags[i]), 0, NULL, output);
     }
     snprintf(output, sizeof(output), "genrt %s %s %s aarch64\n",
              info.nodename, info.release, info.version);
-    run_program(subject, "/bin/uname", (char *[]){"uname", "-a", NULL}, 0, output, "", 0);
-    run_program(subject, "/bin/uname", (char *[]){"uname", "-x", NULL}, 2,
-                "", "usage: uname [-asnrvm]\n", 0);
+    tool(subject, "-a", ARGS("uname", "-a"), 0, NULL, output);
+    snprintf(output, sizeof(output), "%s\n", info.nodename);
+    tool(subject, "HOSTNAME", ARGS("hostname"), 0, NULL, output);
+    tool(subject, "SET_HOSTNAME", ARGS("hostname", "guest"), 0, NULL, "");
+    tool(subject, "NODENAME", ARGS("uname", "-n"), 0, NULL, "guest\n");
+    tool(subject, "RESTORE", ARGS("hostname", info.nodename), 0, NULL, "");
+    tool(subject, "-x", ARGS("uname", "-x"), 1, NULL, "");
+    check(*captured_err, subject);
     gtrt_pass(PRODUCER, subject);
 }
 
-static void listing(char **args, int expected, const char *output, const char *diagnostic,
-                    int partial) {
-    run_program("long-listings", "/bin/ls", args, expected, output, diagnostic, partial);
+/* Check fields on the requested row, not padding or unrelated entries. */
+static void listing(char *path, const char *name, const char *mode, long size,
+                    const char *date) {
+    const char *subject = "long-listings";
+    char *row = tool(subject, path, ARGS("ls", "-l", path), 0, NULL, NULL);
+    while (*row) {
+        char *end = strchr(row, '\n');
+        check(end != NULL, subject);
+        *end = 0;
+        char permissions[12], owner[16], group[16], month[8], when[8], file[64];
+        unsigned links, day;
+        long bytes;
+        if (sscanf(row, "%11s %u %15s %15s %ld %7s %u %7s %63s", permissions, &links,
+                   owner, group, &bytes, month, &day, when, file) == 9 && !strcmp(file, name)) {
+            char stamp[24];
+            snprintf(stamp, sizeof(stamp), "%s %u %s", month, day, when);
+            check(!strcmp(permissions, mode) && links == 1 && !strcmp(owner, "root")
+                  && !strcmp(group, "root") && (size < 0 ? bytes > 0 : size == bytes)
+                  && (!date || !strcmp(stamp, date)), subject);
+            return;
+        }
+        row = end + 1;
+    }
+    gtrt_fail(PRODUCER, subject, "MISSING_ROW");
 }
 
 static void long_listings(void) {
     const char *subject = "long-listings";
     gtrt_case_start(PRODUCER, subject);
     char *dir = "/mnt/disk/SHOW", *file = "/mnt/disk/SHOW/ONE.TXT";
-    check(mkdir(dir, 0755) == 0, subject);
+    const struct timespec now = {1709208000, 0}; /* 2024-02-29 12:00 UTC */
+    check(clock_settime(CLOCK_REALTIME, &now) == 0 && mkdir(dir, 0755) == 0, subject);
     int fd = open(file, O_EXCL | O_CREAT | O_WRONLY, 0644);
     check(fd >= 3 && write(fd, "one", 3) == 3 && close(fd) == 0, subject);
-    listing((char *[]){"ls", dir, NULL}, 0, "ONE.TXT\n", "", 0);
-    listing((char *[]){"ls", "-l", dir, NULL}, 0,
-            "-rw-r--r-- 1 0 0 3 1980-01-01 00:00:00 ONE.TXT\n", "", 0);
-    listing((char *[]){"ls", "-l", "/mnt/disk/SUB/seed.txt", NULL}, 0,
-            "-rw-r--r-- 1 0 0 14 2023-11-14 22:13:20 /mnt/disk/SUB/seed.txt\n", "", 0);
-    listing((char *[]){"ls", "-l", "/", NULL}, 0, "drwxr-xr-x 1 0 0 0 - bin\n", "", 1);
-    listing((char *[]){"ls", "-l", "/bin", NULL}, 0, " - ls\n", "", 1);
-    listing((char *[]){"ls", "-l", "/missing", file, NULL}, 1,
-            "-rw-r--r-- 1 0 0 3 1980-01-01 00:00:00 /mnt/disk/SHOW/ONE.TXT\n",
-            "ls: /missing: cannot stat\n", 0);
-    listing((char *[]){"ls", "-z", NULL}, 1, "", "ls: invalid option: usage: ls [-l] [path ...]\n", 0);
-    check(unlink(file) == 0 && rmdir(dir) == 0, subject);
+    tool(subject, "DIR", ARGS("ls", dir), 0, NULL, "ONE.TXT\n");
+    listing(dir, "ONE.TXT", "-rw-r--r--", 3, "Feb 29 12:00");
+    listing("/mnt/disk/SUB/seed.txt", "/mnt/disk/SUB/seed.txt", "-rw-r--r--", 14, "Nov 14 22:13");
+    listing("/", "bin", "drwxr-xr-x", 0, NULL);
+    listing("/bin", "ls", "-rwxr-xr-x", -1, NULL);
+    /* sbase stats all operands before printing any of them. */
+    tool(subject, "MIXED", ARGS("ls", "-l", "/missing", file), 1, NULL, "");
+    check(strstr(captured_err, "/missing") != NULL, subject);
+    tool(subject, "INVALID", ARGS("ls", "-z"), 1, NULL, "");
+    check(*captured_err && unlink(file) == 0 && rmdir(dir) == 0, subject);
     gtrt_pass(PRODUCER, subject);
 }
 
@@ -419,7 +420,9 @@ static void shared_offsets(void) {
     check(close(alias) == 0 && close(independent) == 0 && close(fd) == 0, subject);
 
     fd = open("/.__genrt_test__/init-input", O_RDONLY);
-    check(fd >= 3 && lseek(fd, 0, SEEK_END) == 5 && lseek(fd, -1, SEEK_END) == 4
+    struct stat input;
+    check(fd >= 3 && !fstat(fd, &input) && input.st_size > 0
+          && lseek(fd, 0, SEEK_END) == input.st_size && lseek(fd, -1, SEEK_END) == input.st_size - 1
           && read(fd, bytes, 1) == 1 && bytes[0] == '\n'
           && lseek(fd, 0, SEEK_SET) == 0 && close(fd) == 0, subject);
     gtrt_pass(PRODUCER, subject);
@@ -1045,13 +1048,13 @@ static void dynamic_mounts(int writing) {
     fd = open(target, O_RDONLY | O_DIRECTORY);
     check(fd >= 3 && umount(target) == -GENRT_EBUSY && close(fd) == 0, subject);
     check(chdir(target) == 0 && umount(target) == -GENRT_EBUSY && chdir("/") == 0, subject);
-    run_program(subject, "/bin/cat", (char *[]){"cat", "/proc/mounts", NULL}, 0, rows, "", 0);
+    run_program(subject, "/bin/cat", (char *[]){"cat", "/proc/mounts", NULL}, 0, rows, "");
     run_program(subject, "/bin/mount", (char *[]){"mount", "-t", "vfat", NULL}, 0,
                 "/dev/disk0p1 on /mnt/disk type vfat (rw)\n"
-                "/dev/disk0p2 on /mnt/disk/EXTRA type vfat (ro)\n", "", 0);
+                "/dev/disk0p2 on /mnt/disk/EXTRA type vfat (ro)\n", "");
     int snapshot = open("/proc/mounts", O_RDONLY);
     check(snapshot >= 3, subject);
-    run_program(subject, "/bin/umount", (char *[]){"umount", source, NULL}, 0, "", "", 0);
+    run_program(subject, "/bin/umount", (char *[]){"umount", source, NULL}, 0, "", "");
     char text[512];
     check(read(snapshot, text, sizeof(text)) == (ssize_t)strlen(rows)
           && !memcmp(text, rows, strlen(rows)) && close(snapshot) == 0
@@ -1060,16 +1063,16 @@ static void dynamic_mounts(int writing) {
     if (!writing)
         snprintf(diagnostic, sizeof(diagnostic), "mount: /dev/disk31p1 on /mnt/disk/EXTRA: %s\n",
                  strerror(ENOENT));
-    run_program(subject, "/bin/mount", (char *[]){"mount", "-a", NULL}, !writing, "", diagnostic, 0);
+    run_program(subject, "/bin/mount", (char *[]){"mount", "-a", NULL}, !writing, "", diagnostic);
     if (writing) {
         check(access(seed, F_OK) == -1 && errno == ENOENT, subject); /* noauto */
-        run_program(subject, "/bin/mount", (char *[]){"mount", target, NULL}, 0, "", "", 0);
+        run_program(subject, "/bin/mount", (char *[]){"mount", target, NULL}, 0, "", "");
     }
     text_file(seed, "second FAT seed\n", subject);
-    run_program(subject, "/bin/mount", (char *[]){"mount", "-a", NULL}, !writing, "", diagnostic, 0);
-    run_program(subject, "/bin/umount", (char *[]){"umount", target, NULL}, 0, "", "", 0);
+    run_program(subject, "/bin/mount", (char *[]){"mount", "-a", NULL}, !writing, "", diagnostic);
+    run_program(subject, "/bin/umount", (char *[]){"umount", target, NULL}, 0, "", "");
     run_program(subject, "/bin/mount", (char *[]){"mount", "-t", "vfat", "-o", "rw", source, target, NULL},
-                0, "", "", 0);
+                0, "", "");
     const char *saved = "/mnt/disk/EXTRA/UNMOUNT.TXT";
     fd = open(saved, O_CREAT | O_TRUNC | O_WRONLY, 0644);
     check(fd >= 3 && write(fd, "saved", 5) == 5 && close(fd) == 0, subject);
@@ -1097,13 +1100,16 @@ static void dynamic_mounts(int writing) {
     }
     check(wins == 1 && umount(parent) == 0 && access("/mnt/disk/SUB", F_OK) == -1
           && errno == ENOENT, subject);
-    run_program(subject, "/bin/mount", (char *[]){"mount", "/dev/disk0p1", NULL}, 0, NULL, NULL, 0);
+    run_program(subject, "/bin/mount", (char *[]){"mount", "/dev/disk0p1", NULL}, 0, NULL, NULL);
     text_file("/mnt/disk/SUB/seed.txt", "host FAT seed\n", subject);
     check(umount(parent) == 0, subject);
     gtrt_pass(PRODUCER, subject);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    /* xargs children must not start a second protocol producer. */
+    if (argc == 3 && !strcmp(argv[1], "--abort")) abort();
+    if (argc == 3 && !strcmp(argv[1], "--exit-255")) return 255;
     gtrt_ready(PRODUCER, SUITE);
     char phase[8] = {0};
     int phase_fd = open("/.__genrt_test__/storage-phase", O_RDONLY);
@@ -1117,6 +1123,10 @@ int main(void) {
     scale_traversal(writing);
     writable_io(writing);
     temporary_creation();
+    int made_data = smoke_commands();
+    sbase_files();
+    sbase_processes();
+    sbase_clocks(made_data);
     uname_cli(writing);
     long_listings();
     shared_offsets();
@@ -1139,7 +1149,6 @@ int main(void) {
     dynamic_mounts(writing);
     gtrt_case_start(PRODUCER, "storage-poweroff");
     gtrt_terminal(PRODUCER, "storage-poweroff", "POWER_OFF");
-    char *argv[] = {"poweroff", NULL};
-    execve("/bin/poweroff", argv, NULL);
+    execve("/bin/poweroff", ARGS("poweroff"), NULL);
     gtrt_fail(PRODUCER, "storage-poweroff", "EXEC");
 }
