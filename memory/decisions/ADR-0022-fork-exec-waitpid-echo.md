@@ -4,6 +4,9 @@
 
 Accepted
 
+[ADR-0117](ADR-0117-wait-any-child.md) supersedes the specific-child-only
+selector restriction.
+
 [ADR-0093](ADR-0093-direct-kernel-switching.md) supersedes this decision
 only for waitpid restart.
 

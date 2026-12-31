@@ -1,3 +1,4 @@
+#include <errno.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <time.h>
@@ -11,19 +12,32 @@
 int main(void) {
     volatile unsigned long guard = 0x12345678;
     /* The SMP coordinator exercises the same binary on a four-CPU guest.
-     * CPU1 cannot exit until its parent has suspended inside waitpid. */
+     * CPU1 cannot exit until an exact join. CPU2 cannot exit until wait()
+     * blocks, so picking the first live child would deadlock this probe. */
     if (sched_setforkaffinity(1) == 0) {
-        pid_t child = fork();
-        if (child == 0) return 37;
+        pid_t first = fork();
+        if (first == 0) return 37;
+        if (first < 0 || sched_setforkaffinity(2)) return 1;
+        pid_t second = fork();
+        if (second == 0) return 42;
         int status = 0;
-        if (child < 0 || waitpid(child, &status, 0) != child
-            || !WIFEXITED(status) || WEXITSTATUS(status) != 37 || guard != 0x12345678)
+        if (second < 0 || wait(&status) != second
+            || !WIFEXITED(status) || WEXITSTATUS(status) != 42
+            || waitpid(first, &status, 0) != first
+            || !WIFEXITED(status) || WEXITSTATUS(status) != 37 || guard != 0x12345678
+            || wait(&status) != -1 || errno != ECHILD)
             return 1;
         if (sched_setforkaffinity(1)) return 1;
-        child = fork();
+        pid_t child = fork();
         if (child == 0) abort();
-        return child < 0 || waitpid(child, &status, 0) != child
-            || !WIFSIGNALED(status) || WTERMSIG(status) != SIGABRT || guard != 0x12345678;
+        if (child < 0 || waitpid(child, &status, 0) != child
+            || !WIFSIGNALED(status) || WTERMSIG(status) != SIGABRT || guard != 0x12345678)
+            return 1;
+        /* The kernel fixture delays this wait(NULL) until CPU3 has exited. */
+        if (sched_setforkaffinity(3)) return 1;
+        child = fork();
+        if (child == 0) return 0;
+        return child < 0 || wait(NULL) != child;
     }
     const struct timespec duration = {.tv_sec = 0, .tv_nsec = 1000000};
     for (unsigned i = 0; i < 32; i++) {

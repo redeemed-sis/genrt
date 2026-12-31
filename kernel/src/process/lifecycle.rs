@@ -1,12 +1,46 @@
-use crate::{memory::vm::ProgramBreak, sched, sync::LocalIrqGuard};
+use crate::{
+    memory::vm::ProgramBreak,
+    sched,
+    sync::{LocalIrqGuard, WaitQueue},
+};
 
 use super::{
     error::{ProcessFaultError, ProcessJoinError},
-    id::ProcessId,
+    id::{MAX_PROCESSES, ProcessId},
     resources::{ProcessImageResources, cleanup_process_image_resources},
     state::{ProcessExitStatus, ProcessState},
     table::{current_process_id, next_generation, table_mut},
 };
+
+// Stable across slot reuse. Wakes are hints only: each check matches the
+// full parent generation. Only the parent's main thread can wait here.
+static CHILD_EXIT: [WaitQueue; MAX_PROCESSES] = [const { WaitQueue::new() }; MAX_PROCESSES];
+
+#[cfg(feature = "qemu-test-smp-boot")]
+/// Observe the parent's wait-any subscription in the SMP fixture.
+/// # Returns
+/// True for a committed block. Bounded, no allocation or nested locks.
+pub(crate) fn parent_waiting_for_test() -> bool {
+    let Some(pid) = current_process_id() else {
+        return false;
+    };
+    let parent = table_mut().slot(pid).and_then(|slot| slot.process.parent);
+    parent.is_some_and(|parent| CHILD_EXIT[parent.index()].reader_blocked_for_test())
+}
+
+#[cfg(feature = "qemu-test-smp-boot")]
+/// Observe a published exit without claiming it in the SMP fixture.
+/// # Returns
+/// True for a terminal direct child. Bounded, no allocation or blocking.
+pub(crate) fn zombie_child_for_test() -> bool {
+    let Some(pid) = current_process_id() else {
+        return false;
+    };
+    table_mut()
+        .slots
+        .iter()
+        .any(|slot| slot.process.parent == Some(pid) && slot.process.state == ProcessState::Zombie)
+}
 
 struct ReclaimedProcess {
     status: ProcessExitStatus,
@@ -26,10 +60,23 @@ pub(crate) fn process_join(pid: ProcessId) -> Result<ProcessExitStatus, ProcessJ
 }
 
 pub(super) fn join_child(
-    pid: ProcessId,
+    child: Option<ProcessId>,
     parent: ProcessId,
-) -> Result<ProcessExitStatus, ProcessJoinError> {
-    join(pid, Some(parent))
+) -> Result<(ProcessId, ProcessExitStatus), ProcessJoinError> {
+    if let Some(pid) = child {
+        return Ok((pid, join(pid, Some(parent))?));
+    }
+
+    let caller = sched::current_thread_id().ok_or(ProcessJoinError::SchedulerNotInitialized)?;
+    let mut claim = Ok(None);
+    // wait_until rechecks after subscription, including exits that raced
+    // the initial scan. Never reserve a particular live child here.
+    CHILD_EXIT[parent.index()].wait_until(|| {
+        claim = table_mut().claim_any_child(parent, caller);
+        !matches!(claim, Ok(None))
+    });
+    let (pid, thread) = claim?.expect("wait returned without a child");
+    Ok((pid, join_claimed(pid, caller, thread)?))
 }
 
 fn join(pid: ProcessId, parent: Option<ProcessId>) -> Result<ProcessExitStatus, ProcessJoinError> {
@@ -37,7 +84,16 @@ fn join(pid: ProcessId, parent: Option<ProcessId>) -> Result<ProcessExitStatus, 
         return Err(ProcessJoinError::SelfJoin);
     }
     let caller = sched::current_thread_id().ok_or(ProcessJoinError::SchedulerNotInitialized)?;
-    let main_thread = claim_process_consumer(pid, parent, caller)?;
+    let main_thread = table_mut().claim_process(pid, parent, caller)?;
+    join_claimed(pid, caller, main_thread)
+}
+
+fn join_claimed(
+    pid: ProcessId,
+    caller: sched::ThreadId,
+    main_thread: sched::ThreadId,
+) -> Result<ProcessExitStatus, ProcessJoinError> {
+    // A published exit does not imply the remote CPU has left this stack.
     sched::thread_join(main_thread).map_err(|error| match error {
         sched::JoinError::JoinInProgress => ProcessJoinError::JoinInProgress,
         sched::JoinError::SchedulerNotInitialized => ProcessJoinError::SchedulerNotInitialized,
@@ -85,7 +141,7 @@ pub(super) fn finish_current_process(
     }
     let (files, program_break) = {
         let _irq_guard = LocalIrqGuard::save_and_disable();
-        finish_process(pid, status).ok_or(ProcessFaultError::InvalidProcess)?
+        detach_process(pid).ok_or(ProcessFaultError::InvalidProcess)?
     };
     {
         let _window = crate::sync::task::TaskWindow::enter();
@@ -110,17 +166,18 @@ pub(super) fn finish_current_process(
             usize::MAX
         }
     };
+    let parent = table_mut().publish_exit(pid, status);
+    if let Some(parent) = parent {
+        CHILD_EXIT[parent.index()].wake_one();
+    }
     sched::thread_exit(thread_code)
 }
 
-fn finish_process(
-    pid: ProcessId,
-    status: ProcessExitStatus,
-) -> Option<(super::files::ProcessFileState, ProgramBreak)> {
+fn detach_process(pid: ProcessId) -> Option<(super::files::ProcessFileState, ProgramBreak)> {
     let mut table = table_mut();
     let (files, program_break) = {
         let slot = table.slot_mut(pid)?;
-        if slot.process.exit_status.is_some() {
+        if slot.process.state != ProcessState::Running {
             return None;
         }
         let program_break = slot
@@ -134,36 +191,11 @@ fn finish_process(
             &mut slot.process.resources.files,
             super::files::ProcessFileState::free(),
         );
-        slot.process.state = ProcessState::Zombie;
-        slot.process.exit_status = Some(status);
+        slot.process.state = ProcessState::Exiting;
         (files, program_break)
     };
     table.unbind_main_thread(pid);
     Some((files, program_break))
-}
-
-fn claim_process_consumer(
-    pid: ProcessId,
-    parent: Option<ProcessId>,
-    caller: crate::sched::ThreadId,
-) -> Result<crate::sched::ThreadId, ProcessJoinError> {
-    let _irq_guard = LocalIrqGuard::save_and_disable();
-    let mut table = table_mut();
-    let slot = table
-        .slot_mut(pid)
-        .ok_or(ProcessJoinError::InvalidProcess)?;
-    if parent.is_some() && slot.process.parent != parent {
-        return Err(ProcessJoinError::InvalidProcess);
-    }
-    if slot.process.process_consumer.is_some() {
-        return Err(ProcessJoinError::JoinInProgress);
-    }
-    let main_thread = slot
-        .process
-        .main_thread
-        .ok_or(ProcessJoinError::InvalidProcess)?;
-    slot.process.process_consumer = Some(caller);
-    Ok(main_thread)
 }
 
 enum ConsumeProcessError {

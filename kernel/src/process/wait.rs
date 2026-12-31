@@ -6,26 +6,26 @@ use crate::{errno, memory::user};
 
 /// Join one child in this syscall and return its encoded exit status.
 /// # Arguments
-/// * `raw_pid` - Positive generation-bearing child PID.
+/// * `raw_pid` - Positive generation-bearing child PID or -1 for any child.
 /// * `status_ptr` - Optional userspace output address, zero to ignore.
 /// # Returns
 /// The child PID after retirement and cleanup. May block in task context.
 /// # Errors
 /// ECHILD for a missing, foreign or already claimed child, EFAULT for bad
-/// status storage, EINVAL without a current process.
+/// status storage, ENOTSUP for process groups, EINVAL without a current process.
 pub(crate) fn waitpid_current(raw_pid: isize, status_ptr: usize) -> Result<usize, errno::Errno> {
-    let child = usize::try_from(raw_pid)
-        .ok()
-        .filter(|pid| *pid != 0)
-        .and_then(ProcessId::from_raw)
-        .ok_or(errno::ECHILD)?;
+    let selector = match raw_pid {
+        -1 => None,
+        1.. => Some(ProcessId::from_raw(raw_pid as usize).ok_or(errno::ECHILD)?),
+        _ => return Err(errno::ENOTSUP),
+    };
     if status_ptr != 0 {
         let _copy = crate::sync::preempt::PreemptGuard::enter();
         user::validate_user_write_range(status_ptr, size_of::<u32>())
             .map_err(wait_user_copy_errno)?;
     }
     let parent = current_process_id().ok_or(errno::EINVAL)?;
-    let status = join_child(child, parent).map_err(|_| errno::ECHILD)?;
+    let (child, status) = join_child(selector, parent).map_err(|_| errno::ECHILD)?;
     if status_ptr != 0 {
         let _copy = crate::sync::preempt::PreemptGuard::enter();
         user::copy_to_user(status_ptr, &encode_wait_status(status).to_le_bytes())

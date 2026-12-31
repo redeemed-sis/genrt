@@ -2,6 +2,7 @@
 pub(super) enum ProcessState {
     Free,
     Running,
+    Exiting,
     Zombie,
 }
 

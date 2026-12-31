@@ -132,6 +132,17 @@ struct Subscriptions<'a> {
 }
 
 impl<'a> Subscriptions<'a> {
+    // Keep publication and the last predicate check together. Even when
+    // ready, retain the guard until the prepared wait has been cancelled.
+    fn publish_and_check(
+        queues: &'a [&'a WaitQueue],
+        token: WaitToken,
+        ready: impl FnOnce() -> bool,
+    ) -> (Self, bool) {
+        let subscriptions = Self::publish(queues, token);
+        (subscriptions, ready())
+    }
+
     fn publish(queues: &'a [&'a WaitQueue], token: WaitToken) -> Self {
         // One active wait per thread, one slot per thread per distinct
         // queue. A winner during this loop makes later entries stale.
@@ -163,8 +174,9 @@ fn wait(queues: &[&WaitQueue], mut ready: impl FnMut() -> bool, deadline: Option
         let _irq = LocalIrqGuard::save_and_disable();
         let prepared = sched::prepare_wait();
         let token = prepared.token();
-        let _subscriptions = Subscriptions::publish(queues, token);
-        if ready() {
+        let (_subscriptions, satisfied) =
+            Subscriptions::publish_and_check(queues, token, &mut ready);
+        if satisfied {
             // Invalidate every registration before unlinking any of them.
             let _ = sched::cancel_wait(prepared);
             return true;
@@ -193,6 +205,32 @@ fn wait(queues: &[&WaitQueue], mut ready: impl FnMut() -> bool, deadline: Option
 }
 
 impl WaitQueue {
+    #[cfg(test)]
+    /// Exercise the registration window without switching host stacks.
+    /// # Arguments
+    /// * `queues` - Distinct queues for this wait.
+    /// * `token` - Isolated host wait identity.
+    /// * `ready` - Predicate rechecked after publication.
+    /// # Returns
+    /// The subscription guard and recheck result. No allocation or blocking.
+    pub(crate) fn subscribe_for_test<'a>(
+        queues: &'a [&'a Self],
+        token: WaitToken,
+        ready: impl FnOnce() -> bool,
+    ) -> (impl Drop + 'a, bool) {
+        Subscriptions::publish_and_check(queues, token, ready)
+    }
+
+    #[cfg(test)]
+    /// Deliver a host notification without a live scheduler.
+    /// # Arguments
+    /// * `token` - The only eligible host wait identity.
+    /// # Returns
+    /// True if the exact waiter was found. No allocation or blocking.
+    pub(crate) fn wake_for_test(&self, token: WaitToken) -> bool {
+        self.wake_one_with(|candidate| candidate == token)
+    }
+
     /// Notify the first eligible waiter after publishing owner state.
     /// # Returns
     /// True if notification won. IRQ-safe, bounded, no allocation or switch.
@@ -250,7 +288,7 @@ impl WaitQueue {
         self.waiters.lock().len
     }
 
-    #[cfg(feature = "qemu-test-vfs")]
+    #[cfg(any(feature = "qemu-test-vfs", feature = "qemu-test-smp-boot"))]
     /// Distinguish a committed test reader from a prepared registration.
     /// # Returns
     /// True for a blocked first waiter. No nested locks or allocation.

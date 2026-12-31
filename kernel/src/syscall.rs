@@ -517,7 +517,7 @@ fn sys_waitpid(context: &mut ActiveContext<'_>, request: SyscallRequest) {
     }
 
     #[cfg(feature = "qemu-test-smp-boot")]
-    crate::test_support::smp_boot::probe_waitpid_entry();
+    crate::test_support::smp_boot::probe_waitpid_entry(pid == -1 && status_ptr == 0);
     let result = process::waitpid_current(pid, status_ptr);
     context.set_syscall_result(errno::syscall_ret(result));
 }

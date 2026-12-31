@@ -741,11 +741,13 @@ static WAITPID_ENTRIES: AtomicUsize = AtomicUsize::new(0);
 static SYSCALL_PEER: AtomicUsize = AtomicUsize::new(0);
 
 /// Force an IRQ-driven switch inside the parent's waitpid handler.
+/// # Arguments
+/// * `wait_for_zombie` - Gate the fixture's `wait(NULL)` on a published exit.
 /// # Returns
-/// After a CPU0 peer ran, without a voluntary yield during the observation.
+/// After a CPU0 peer ran. The optional gate uses bounded task sleeps.
 /// # Panics
 /// If the test cannot start a peer or observe preemption before the deadline.
-pub(crate) fn probe_waitpid_entry() {
+pub(crate) fn probe_waitpid_entry(wait_for_zombie: bool) {
     WAITPID_ENTRIES.fetch_add(1, Ordering::Relaxed);
     SYSCALL_PEER.store(0, Ordering::Relaxed);
     let mut sentinel = [0x39u64; 32];
@@ -758,29 +760,39 @@ pub(crate) fn probe_waitpid_entry() {
     wait_for_flag(&SYSCALL_PEER, "NO_IRQ_PREEMPT").expect("preemptible syscall");
     assert_eq!(sched::thread_join(peer), Ok(0));
     assert_eq!(core::hint::black_box(sentinel), [0x39; 32]);
+    if wait_for_zombie {
+        let limit = time::uptime_ms() + WORKER_TIMEOUT_MS;
+        while !crate::process::zombie_child_for_test() {
+            assert!(time::uptime_ms() < limit, "child did not exit");
+            sched::msleep(1);
+        }
+    }
 }
 
-/// Delay CPU1 exit until CPU0 has committed its blocking join.
+/// Hold CPU1 for an exact join and CPU2 for a committed wait-any.
 /// # Returns
 /// After bounded test-only task sleeps; no allocation.
 /// # Panics
 /// If no parent wait arrives before the deadline.
 pub(crate) fn gate_child_exit() {
-    if cpu::current_id() == Ok(cpu_id(1)) {
-        let _window = crate::sync::task::SyscallWindow::enter();
-        let limit = time::uptime_ms() + WORKER_TIMEOUT_MS;
-        while !sched::joined_for_test() {
-            assert!(time::uptime_ms() < limit, "parent did not block");
-            sched::msleep(1);
-        }
+    let blocked: fn() -> bool = match cpu::current_id().map(|cpu| cpu.index()) {
+        Ok(1) => sched::joined_for_test,
+        Ok(2) => crate::process::parent_waiting_for_test,
+        _ => return,
+    };
+    let _window = crate::sync::task::SyscallWindow::enter();
+    let limit = time::uptime_ms() + WORKER_TIMEOUT_MS;
+    while !blocked() {
+        assert!(time::uptime_ms() < limit, "parent did not block");
+        sched::msleep(1);
     }
 }
 
 fn preemptible_waitpid() -> ScenarioResult {
     let pid = crate::process::spawn_first_user_process().map_err(|_| "SPAWN_PARENT")?;
     if crate::process::process_join(pid) != Ok(crate::process::ProcessExitStatus::Exited(0))
-        // One entry each for the normal exit and the explicit abort.
-        || WAITPID_ENTRIES.load(Ordering::Relaxed) != 2
+        // Wait-any, exact join, ECHILD, exact abort, already-exited child.
+        || WAITPID_ENTRIES.load(Ordering::Relaxed) != 5
     {
         return Err("WAITPID_RESUME");
     }

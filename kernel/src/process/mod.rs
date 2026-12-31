@@ -35,6 +35,8 @@ pub(crate) use affinity::process_affinity;
 pub(crate) use exec::{copy_exec_args_from_user, execve_current};
 pub(crate) use fork::{fork_current, set_fork_affinity_current};
 pub(crate) use image::brk_current;
+#[cfg(feature = "qemu-test-smp-boot")]
+pub(crate) use lifecycle::{parent_waiting_for_test, zombie_child_for_test};
 pub(crate) use lifecycle::{process_exit_current, process_join};
 pub(crate) use spawn::spawn_first_user_process;
 pub(crate) use wait::waitpid_current;

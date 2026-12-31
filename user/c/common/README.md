@@ -32,7 +32,16 @@ with -1 and `EINVAL` for numbers outside `1..NSIG-1`, or `ENOTSUP` for
 other in-range signals. It does not install handlers or send signals to
 other processes.
 
-After a successful `waitpid`, test `WIFSIGNALED(status)` before reading
+### Waiting for children
+
+Picolibc implements `wait(&status)` as `waitpid(-1, &status, 0)`. It returns
+the PID of one terminated direct child, blocking if necessary. Use a
+positive PID for one specific child. Either call accepts `NULL` to discard
+the status. A child can be collected only once across both forms.
+No matching child gives `ECHILD`; process groups and nonzero options
+(including `WNOHANG`) give `ENOTSUP`. On `EFAULT`, retry with valid storage.
+
+After a successful wait, test `WIFSIGNALED(status)` before reading
 `WTERMSIG(status)`. An abort reports `SIGABRT` without a core dump.
 `exit(134)` is an ordinary exit; an EL0 fault retains its distinct
 terminal status `0x7f` (neither exit, signal nor stop).

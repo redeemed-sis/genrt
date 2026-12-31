@@ -302,7 +302,11 @@ Changes that invalidate one require architecture review and an ADR.
   by the process/thread/address-space ownership triple. The fixed userspace
   `cpu_set_t` ABI does not expose kernel CPU capacity or permit migration.
 - Terminal thread and process status is single-consumer where a join/wait API
-  promises one waiter.
+  promises one waiter. Exact and any-child waits validate status storage
+  before claiming. Any-child selection never claims a live child. It matches
+  the full parent generation and rechecks after subscription. A child
+  publishes its status after task cleanup and notifies outside the table
+  lock. Only main-thread join permits final reclamation.
 - Wake paths make runnable work visible to the ready queue and rearm scheduling
   when the idle thread is running.
 - Normal exit, explicit abort and EL0 fault remain distinct process causes.

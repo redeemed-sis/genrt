@@ -11,6 +11,8 @@
 #define SYS_CLOSE 4
 #define SYS_FORK 5
 #define SYS_EXECVE 6
+/* Signed child PID (-1 for any), optional status address, zero options.
+ * Returns the actual PID consumed, never the selector. */
 #define SYS_WAITPID 7
 #define SYS_GETDENTS64 8
 #define SYS_CHDIR 9

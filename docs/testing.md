@@ -296,6 +296,13 @@ absolute sleeps, conversion errors, peer progress, and `/bin/sleep` argument
 handling. The SMP suite executes an absolute sleep on CPU2 and checks that
 wakeup preserves affinity.
 
+The [child wait](../user/c/common/README.md#waiting-for-children) case
+`wait-any` runs four fork/exec batches on CPUs 1 and 2. The first batch
+reaps CPU2 by PID, keeping CPU1 uncollected during the sibling check.
+Later batches accept either order. The parent must receive each PID
+exactly once, including after a failed status write check. The supervisor
+also rejects stale PIDs, groups and `WNOHANG`.
+
 For [process termination](../user/c/common/README.md#abnormal-termination),
 `cargo xtask check` uses the target wait macros on the host. The
 `smp-userspace-contract` supervisor calls `abort()` and `raise(SIGABRT)`
@@ -495,9 +502,13 @@ This was a separate run, not a measurement under concurrent I/O.
 
 The post-link check rejects kernel SVC instructions. `smp-boot` exercises
 thread and timer-IRQ producers, competing condition waiters, timeout and
-late completion. A test peer runs during each preempted waitpid. Both
-CPU1 children (normal exit and abort) wait until the parent has committed
-its join. A stack sentinel and one handler entry per wait check suspension
+late completion. A test peer runs during each preempted waitpid. In
+`preemptible-waitpid` the first child on CPU1 waits for an exact join.
+The second child on CPU2 cannot exit until the parent blocks in `wait()`.
+The parent must collect CPU2 first, then CPU1 by PID, then get `ECHILD`.
+A separate exact join checks abort. The last `wait(NULL)` enters selection
+only after CPU3 publishes its exit. These gates check state, not elapsed
+time. A stack sentinel and one handler entry per call check suspension
 without replay. See [ADR-0093](../memory/decisions/ADR-0093-direct-kernel-switching.md).
 
 Test-only stack fill scans sampled the following high-water marks (bytes)

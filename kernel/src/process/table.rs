@@ -8,12 +8,12 @@ use crate::{
 };
 
 use super::{
-    error::ProcessError,
+    error::{ProcessError, ProcessJoinError},
     files::ProcessFileState,
     id::{MAX_PROCESSES, ProcessId},
     record::Process,
     resources::ProcessImageResources,
-    state::ProcessState,
+    state::{ProcessExitStatus, ProcessState},
 };
 
 const INITIAL_PROCESS_GENERATION: u32 = 1;
@@ -127,6 +127,75 @@ impl ProcessTable {
             panic!("process: reverse owner missing during unbind pid={pid} thread={thread}");
         }
         *owner = None;
+    }
+
+    // Publish only after task-context cleanup. An exact waiter already
+    // follows the main thread through retirement and needs no queue wake.
+    pub(super) fn publish_exit(
+        &mut self,
+        pid: ProcessId,
+        status: ProcessExitStatus,
+    ) -> Option<ProcessId> {
+        let process = &mut self
+            .slot_mut(pid)
+            .expect("exiting process lost its slot")
+            .process;
+        assert_eq!(process.state, ProcessState::Exiting);
+        process.exit_status = Some(status);
+        process.state = ProcessState::Zombie;
+        if process.process_consumer.is_some() {
+            return None;
+        }
+        process.parent.filter(|parent| self.slot(*parent).is_some())
+    }
+
+    pub(super) fn claim_process(
+        &mut self,
+        pid: ProcessId,
+        parent: Option<ProcessId>,
+        caller: ThreadId,
+    ) -> Result<ThreadId, ProcessJoinError> {
+        let process = &mut self
+            .slot_mut(pid)
+            .ok_or(ProcessJoinError::InvalidProcess)?
+            .process;
+        if parent.is_some() && process.parent != parent {
+            return Err(ProcessJoinError::InvalidProcess);
+        }
+        if process.process_consumer.is_some() {
+            return Err(ProcessJoinError::JoinInProgress);
+        }
+        let thread = process
+            .main_thread
+            .ok_or(ProcessJoinError::InvalidProcess)?;
+        process.process_consumer = Some(caller);
+        Ok(thread)
+    }
+
+    // None means there is an eligible child, but it is not ready yet.
+    // Selection and the sole consumer claim share one table critical section.
+    pub(super) fn claim_any_child(
+        &mut self,
+        parent: ProcessId,
+        caller: ThreadId,
+    ) -> Result<Option<(ProcessId, ThreadId)>, ProcessJoinError> {
+        let mut result = Err(ProcessJoinError::InvalidProcess);
+        for (index, slot) in self.slots.iter().enumerate() {
+            let process = &slot.process;
+            if process.parent != Some(parent)
+                || process.main_thread.is_none()
+                || process.process_consumer.is_some()
+            {
+                continue;
+            }
+            if process.state == ProcessState::Zombie {
+                let pid = ProcessId::new(index, slot.generation);
+                let thread = self.claim_process(pid, Some(parent), caller)?;
+                return Ok(Some((pid, thread)));
+            }
+            result = Ok(None);
+        }
+        result
     }
 
     pub(super) fn release_slot(&mut self, pid: ProcessId, generation: u32) {
@@ -335,6 +404,104 @@ mod tests {
             ),
         };
         pid
+    }
+
+    #[test]
+    fn child_exit_on_either_side_of_wait_registration_remains_observable() {
+        use crate::{sched::WaitToken, sync::WaitQueue};
+        let caller = ThreadId::new(0, 1);
+        let token = WaitToken::for_profile_test(caller, CpuId::from_index(0).unwrap(), 1);
+        for before_registration in [true, false] {
+            let mut table = ProcessTable::new();
+            let parent = occupy_process_slot(&mut table, 0, 1);
+            let child = occupy_process_slot(&mut table, 1, 1);
+            let thread = ThreadId::new(1, 1);
+            let process = &mut table.slot_mut(child).unwrap().process;
+            process.parent = Some(parent);
+            process.main_thread = Some(thread);
+            process.state = ProcessState::Exiting;
+            assert_eq!(table.claim_any_child(parent, caller), Ok(None));
+
+            let queue = WaitQueue::new();
+            let queues = [&queue];
+            let exit = |table: &mut ProcessTable| {
+                assert_eq!(
+                    table.publish_exit(child, ProcessExitStatus::Exited(37)),
+                    Some(parent)
+                );
+                queue.wake_for_test(token)
+            };
+            if before_registration {
+                assert!(!exit(&mut table));
+            }
+            let mut claim = Ok(None);
+            let (subscription, ready) = WaitQueue::subscribe_for_test(&queues, token, || {
+                claim = table.claim_any_child(parent, caller);
+                !matches!(claim, Ok(None))
+            });
+            assert_eq!(ready, before_registration);
+            if !ready {
+                // After the recheck but before commit the notification wins.
+                assert!(exit(&mut table));
+                claim = table.claim_any_child(parent, caller);
+            }
+            drop(subscription);
+            assert!(!queue.wake_for_test(token));
+            assert_eq!(claim, Ok(Some((child, thread))));
+            assert_eq!(
+                table.claim_process(child, Some(parent), caller),
+                Err(ProcessJoinError::JoinInProgress)
+            );
+        }
+    }
+
+    #[test]
+    fn any_child_skips_live_claimed_and_foreign_generations() {
+        let mut table = ProcessTable::new();
+        let parent = occupy_process_slot(&mut table, 0, 1);
+        let caller = ThreadId::new(0, 1);
+        let first = occupy_process_slot(&mut table, 1, 1);
+        let second = occupy_process_slot(&mut table, 2, 1);
+        for child in [first, second] {
+            let process = &mut table.slot_mut(child).unwrap().process;
+            process.parent = Some(parent);
+            process.main_thread = Some(ThreadId::new(child.index(), 1));
+        }
+        table.slot_mut(second).unwrap().process.state = ProcessState::Exiting;
+        table.publish_exit(second, ProcessExitStatus::Aborted);
+        assert_eq!(
+            table.claim_any_child(parent, caller),
+            Ok(Some((second, ThreadId::new(2, 1))))
+        );
+        assert_eq!(
+            table.claim_process(first, Some(parent), caller),
+            Ok(ThreadId::new(1, 1))
+        );
+        assert_eq!(
+            table.claim_any_child(parent, caller),
+            Err(ProcessJoinError::InvalidProcess)
+        );
+
+        table.release_slot(second, 2);
+        let replacement = occupy_process_slot(&mut table, 2, 2);
+        let process = &mut table.slot_mut(replacement).unwrap().process;
+        process.parent = Some(parent);
+        process.main_thread = Some(ThreadId::new(2, 2));
+        assert_eq!(
+            table.claim_process(second, Some(parent), caller),
+            Err(ProcessJoinError::InvalidProcess)
+        );
+        table.release_slot(parent, 2);
+        let new_parent = occupy_process_slot(&mut table, 0, 2);
+        table.slot_mut(replacement).unwrap().process.state = ProcessState::Exiting;
+        assert_eq!(
+            table.publish_exit(replacement, ProcessExitStatus::Exited(0)),
+            None
+        );
+        assert_eq!(
+            table.claim_any_child(new_parent, ThreadId::new(0, 2)),
+            Err(ProcessJoinError::InvalidProcess)
+        );
     }
 
     #[test]

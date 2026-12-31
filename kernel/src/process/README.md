@@ -103,11 +103,20 @@ scheduler needs only the thread exit, never a signal number or a process
 cause. The [wait adapter](wait.rs) exports a private abort tag; libc
 translates it to `SIGABRT`. See [ADR-0116](../../../memory/decisions/ADR-0116-process-abort.md).
 
-A specific-child `waitpid` validates its status pointer and checks parentage
-when claiming the sole consumer. It joins the child's main thread with no
-process lock held, resuming on the same syscall stack. It then copies status
-through a fresh usercopy check. The process record stores no wait token and
-this syscall never rewinds the userspace PC.
+`waitpid` validates optional status storage before claiming a child. A
+positive PID selects a direct child in O(1), even while it runs. `-1` scans
+the bounded table, skipping live, unpublished, foreign and claimed entries.
+Selection and the single-consumer claim share the table lock. No eligible
+child means `ECHILD`. If eligible children exist but none is ready, the
+parent subscribes to its slot's stable queue and checks again before sleep.
+
+An `Exiting` child releases its heap and files outside the table lock,
+then publishes `Zombie` and its status together. Notification happens
+after unlocking. A wake is only a hint: the scan compares full parent
+generations. Both selectors join the chosen main thread without the table
+lock before reclaiming its image. The original syscall resumes and copies
+status through a fresh usercopy check. See
+[ADR-0117](../../../memory/decisions/ADR-0117-wait-any-child.md).
 
 Operation modules use sibling interfaces, never the public facade. Table
 critical sections cover slot/index and bounded process-local mutations;

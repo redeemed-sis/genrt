@@ -208,10 +208,12 @@ completion wins. Duplicate and stale generation/sequence completions cannot
 change cause or ready membership.
 
 Sleep and join consume blocked waits automatically on readiness; join
-publishes the result separately. `waitpid` claims one child under process
-ownership, then joins its main thread outside that lock. The same syscall
-resumes, consumes status and revalidates the output address. No replay or
-process-side wait registration is needed.
+publishes the result separately. An exact `waitpid` joins the claimed
+child's main thread directly. For `waitpid(-1)`, the [process layer](../process/README.md)
+first waits on the parent's queue if no eligible child has finished.
+The same syscall joins the selected thread outside the process lock,
+consumes status and revalidates the output address. There is no replay
+or process-table scan in scheduler or timer IRQ code.
 
 [WaitQueue, WaitSet and Completion](../sync/wait.rs) hide explicit wait consumption:
 

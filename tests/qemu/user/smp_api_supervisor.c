@@ -222,6 +222,51 @@ static void exec_preserves_affinity(void) {
     gtrt_pass(producer, name);
 }
 
+static void wait_any(void) {
+    const char *name = "wait-any";
+    gtrt_case_start(producer, name);
+    if (waitpid(0, NULL, 0) != -1 || errno != ENOTSUP
+        || waitpid(-2, NULL, 0) != -1 || errno != ENOTSUP
+        || waitpid(-1, NULL, WNOHANG) != -1 || errno != ENOTSUP)
+        gtrt_fail(producer, name, "UNSUPPORTED");
+
+    // Reuse process slots and exec images. Either CPU may finish first.
+    pid_t stale = 0;
+    for (int batch = 0; batch < 4; ++batch) {
+        pid_t children[2];
+        for (int i = 0; i < 2; ++i) {
+            if (sched_setforkaffinity(i + 1)) gtrt_fail(producer, name, "PLACEMENT");
+            children[i] = fork();
+            if (children[i] < 0) gtrt_fail(producer, name, "FORK");
+            if (!children[i]) {
+                if (batch == 0 && i == 1
+                    && (waitpid(children[0], NULL, 0) != -1 || errno != ECHILD
+                        || wait(NULL) != -1 || errno != ECHILD)) _exit(70);
+                char *argv[] = {"init", "--affinity-probe", i ? "2" : "1", NULL};
+                execve("/init", argv, NULL);
+                _exit(126);
+            }
+        }
+        if (stale && (waitpid(stale, NULL, 0) != -1 || errno != ECHILD))
+            gtrt_fail(producer, name, "STALE");
+        if (wait((int *)1) != -1 || errno != EFAULT)
+            gtrt_fail(producer, name, "BAD_STATUS");
+        for (int i = 0; i < 2; ++i) {
+            int status;
+            // In the first batch leave CPU1 uncollected until CPU2 has
+            // checked that its sibling is not its child, even if a zombie.
+            pid_t pid = batch == 0 && i == 0 ? waitpid(children[1], &status, 0) : wait(&status);
+            if (pid <= 0 || (pid != children[0] && pid != children[1])
+                || !WIFEXITED(status) || WEXITSTATUS(status) != CHILD_EXIT_CODE)
+                gtrt_fail(producer, name, "REAP");
+            children[pid == children[0] ? 0 : 1] = 0;
+            stale = pid;
+        }
+        if (wait(NULL) != -1 || errno != ECHILD) gtrt_fail(producer, name, "ECHILD");
+    }
+    gtrt_pass(producer, name);
+}
+
 static void unexpected_cleanup(void) {
     _exit(70);
 }
@@ -252,7 +297,8 @@ static void abnormal_termination(void) {
         int status = 0;
         if (waitpid(child, (int *)1, 0) != -1 || errno != EFAULT)
             gtrt_fail(producer, name, "BAD_STATUS");
-        if (waitpid(child, &status, 0) != child || !WIFSIGNALED(status)
+        pid_t reaped = (i & 4) ? wait(&status) : waitpid(child, &status, 0);
+        if (reaped != child || !WIFSIGNALED(status)
             || WTERMSIG(status) != SIGABRT || WIFEXITED(status) || (status & 0x80))
             gtrt_fail(producer, name, "ABORT_STATUS");
         if (waitpid(child, NULL, 0) != -1 || errno != ECHILD)
@@ -280,7 +326,7 @@ static void remote_fault_reap(void) {
         gtrt_fail(producer, name, "AFFINITY");
     }
     int status = 0;
-    if (waitpid(child, &status, 0) != child || status != 0x7f || WIFSIGNALED(status)) {
+    if (wait(&status) != child || status != 0x7f || WIFSIGNALED(status)) {
         gtrt_fail(producer, name, "FAULT_STATUS");
     }
     gtrt_pass(producer, name);
@@ -477,6 +523,7 @@ int main(int argc, char **argv) {
     failed_fork_preserves_placement();
     remote_exec();
     exec_preserves_affinity();
+    wait_any();
     abnormal_termination();
     remote_fault_reap();
     affinity_validation();

@@ -88,9 +88,13 @@ FP/SIMD entry guarantee applies before the first C call, not at `main`.
 arguments and aborts only the caller. Neither returns. The new operation
 does not interpret spare registers on existing exit calls.
 
-`SYS_WAITPID` (7) takes a positive child PID, optional writable 32-bit
-status pointer and zero options. It returns the reaped PID or a negative
-errno. The kernel validates the pointer before claiming the child.
+`SYS_WAITPID` (7) takes a signed PID, optional writable 32-bit status
+pointer and zero options. A positive PID selects one direct child; `-1`
+selects any terminated direct child or blocks until one terminates. The
+result is the actual reaped PID or a negative errno. No eligible child
+gives `ECHILD`. Group selectors (`0` and below `-1`) and nonzero options
+give `ENOTSUP`. Invalid status storage gives `EFAULT` before a child is
+claimed. Both selectors use the same status encoding:
 
 | Cause | Raw word | Picolibc `waitpid` result in `*status` |
 |---|---|---|

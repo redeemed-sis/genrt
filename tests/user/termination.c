@@ -28,7 +28,7 @@ long genrt_syscall3(long nr, long pid, long dest, long options) {
     if (nr != SYS_WAITPID) __builtin_trap();
     if (options) return -GENRT_ENOTSUP;
     if (dest) *(int *)dest = raw_status;
-    return pid;
+    return pid == -1 ? 12 : pid;
 }
 
 int main(void) {
@@ -45,6 +45,8 @@ int main(void) {
     CHECK(waitpid(7, &status, 0) == 7 && WIFSIGNALED(status)
           && WTERMSIG(status) == SIGABRT && !WIFEXITED(status) && !(status & 0x80));
     CHECK(waitpid(7, 0, 0) == 7);
+    CHECK(waitpid(-1, &status, 0) == 12 && WIFSIGNALED(status)
+          && WTERMSIG(status) == SIGABRT);
     status = raw_status;
     CHECK(waitpid(7, &status, WNOHANG) == -1 && errno == ENOTSUP && status == raw_status);
     return 0;

@@ -407,7 +407,10 @@ accepted ADRs remain authoritative when details differ.
   bootstrap policy. See [ADR-0075](decisions/ADR-0075-vfs-backed-executable-capture.md).
 - Exit, abort and fault release the heap before switching out. `process_join` and
   `waitpid` use ordinary thread join/reap to release the stack, ELF and root.
-  `waitpid` supports a specific positive child PID with options `0`.
+  `waitpid` accepts a positive direct child PID or `-1` with options `0`.
+  Picolibc's `wait` uses the latter. The parent blocks on its queue only
+  when eligible children exist but none has published a terminal status.
+  See [ADR-0117](decisions/ADR-0117-wait-any-child.md).
   Picolibc's `abort()` calls the port's `raise(SIGABRT)`. The parent sees
   signal termination, distinct from `exit(134)` and a user fault.
   See [ADR-0116](decisions/ADR-0116-process-abort.md).
