@@ -1,3 +1,4 @@
+#include <signal.h>
 #include <stdlib.h>
 #include <time.h>
 #include <unistd.h>
@@ -15,8 +16,14 @@ int main(void) {
         pid_t child = fork();
         if (child == 0) return 37;
         int status = 0;
+        if (child < 0 || waitpid(child, &status, 0) != child
+            || !WIFEXITED(status) || WEXITSTATUS(status) != 37 || guard != 0x12345678)
+            return 1;
+        if (sched_setforkaffinity(1)) return 1;
+        child = fork();
+        if (child == 0) abort();
         return child < 0 || waitpid(child, &status, 0) != child
-            || !WIFEXITED(status) || WEXITSTATUS(status) != 37 || guard != 0x12345678;
+            || !WIFSIGNALED(status) || WTERMSIG(status) != SIGABRT || guard != 0x12345678;
     }
     const struct timespec duration = {.tv_sec = 0, .tv_nsec = 1000000};
     for (unsigned i = 0; i < 32; i++) {

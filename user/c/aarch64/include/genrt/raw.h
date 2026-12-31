@@ -52,6 +52,11 @@
 #define SYS_TTYNAME 48
 /* Existing path, output buffer, capacity; returns bytes including NUL. */
 #define SYS_REALPATH 49
+/* No arguments. Aborts the calling process and never returns. */
+#define SYS_ABORT 50
+
+/* SYS_WAITPID result word, distinct from all exit codes and faults. */
+#define GENRT_WAIT_ABORTED (1 << 16)
 
 #define GENRT_F_GETFD 1
 #define GENRT_F_SETFD 2

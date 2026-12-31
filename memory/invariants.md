@@ -305,7 +305,8 @@ Changes that invalidate one require architecture review and an ADR.
   promises one waiter.
 - Wake paths make runnable work visible to the ready queue and rearm scheduling
   when the idle thread is running.
-- Exit and fault reclaim the heap on the current CPU before switching out,
+- Normal exit, explicit abort and EL0 fault remain distinct process causes.
+  All reclaim the heap on the current CPU before switching out,
   even without a waiter. Process cleanup reaps the main thread and releases
   `OwnedUserStack` before freeing ELF frames or destroying the address space.
   Heavy resource destruction occurs after scheduler and local-IRQ exclusion.

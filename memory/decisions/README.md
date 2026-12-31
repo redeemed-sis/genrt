@@ -134,5 +134,6 @@ growth.
 | [0113](ADR-0113-single-user-identity.md) | Single-user identity and account records | Accepted | VFS, libc, initramfs and xtask | - | - |
 | [0114](ADR-0114-tty-core.md) | Logical terminals and descriptor identification | Accepted | TTY, console, VFS, syscall ABI and libc | - | - |
 | [0115](ADR-0115-realpath.md) | Mount-aware realpath | Accepted | VFS, syscall ABI and libc | - | - |
+| [0116](ADR-0116-process-abort.md) | Self-directed abort and wait status | Accepted | Process, syscall ABI and libc | - | - |
 
 Use [`TEMPLATE.md`](TEMPLATE.md) for new decisions.

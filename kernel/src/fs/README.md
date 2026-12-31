@@ -361,8 +361,8 @@ preserves it.
 Successful exec keeps cwd but detaches marked entries and every private UART
 alias, even with its flag cleared. Failed exec changes nothing. Close clears
 the flag and detaches one descriptor. The last reference finalizes backend
-state once. Exit, faults
-and failed process staging detach owning file resources before cleanup.
+state once. Normal exit, abort, faults and failed process staging detach
+owning file resources before cleanup.
 
 Process/scheduler locks cover only bounded ownership transitions. No backend
 callback, allocation, usercopy, or last-reference destruction runs beneath them.

@@ -747,6 +747,7 @@ static SYSCALL_PEER: AtomicUsize = AtomicUsize::new(0);
 /// If the test cannot start a peer or observe preemption before the deadline.
 pub(crate) fn probe_waitpid_entry() {
     WAITPID_ENTRIES.fetch_add(1, Ordering::Relaxed);
+    SYSCALL_PEER.store(0, Ordering::Relaxed);
     let mut sentinel = [0x39u64; 32];
     core::hint::black_box(&mut sentinel);
     let peer = spawn_on(cpu_id(0), |_| {
@@ -778,7 +779,8 @@ pub(crate) fn gate_child_exit() {
 fn preemptible_waitpid() -> ScenarioResult {
     let pid = crate::process::spawn_first_user_process().map_err(|_| "SPAWN_PARENT")?;
     if crate::process::process_join(pid) != Ok(crate::process::ProcessExitStatus::Exited(0))
-        || WAITPID_ENTRIES.load(Ordering::Relaxed) != 1
+        // One entry each for the normal exit and the explicit abort.
+        || WAITPID_ENTRIES.load(Ordering::Relaxed) != 2
     {
         return Err("WAITPID_RESUME");
     }

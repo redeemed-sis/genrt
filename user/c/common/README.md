@@ -22,6 +22,21 @@ output before forking when needed, pass `environ` to inherit the environment
 on exec, and use `_exit` on a failed child exec to avoid duplicate output.
 Successful exec starts a fresh runtime; it does not flush the old one.
 
+### Abnormal termination
+
+Picolibc's `abort()` and `raise(SIGABRT)` terminate only the calling
+process. They bypass `atexit` handlers, destructors and userspace stream
+flushing, even with stderr closed. Kernel descriptor cleanup still runs.
+The [port](termination.c) supports no other signal action. `raise` fails
+with -1 and `EINVAL` for numbers outside `1..NSIG-1`, or `ENOTSUP` for
+other in-range signals. It does not install handlers or send signals to
+other processes.
+
+After a successful `waitpid`, test `WIFSIGNALED(status)` before reading
+`WTERMSIG(status)`. An abort reports `SIGABRT` without a core dump.
+`exit(134)` is an ordinary exit; an EL0 fault retains its distinct
+terminal status `0x7f` (neither exit, signal nor stop).
+
 ## Syscall adapters
 
 Include standard headers such as `<fcntl.h>`, `<unistd.h>`,
@@ -36,9 +51,8 @@ except for pointer results (NULL or `(void *)-1` for sbrk),
 failure; see [file lifecycle](../aarch64/README.md#file-lifecycle) for
 rename, truncate and sync. An unsupported open flag fails with EINVAL.
 F_GETFD and F_SETFD operate on one descriptor. F_GETFL and F_SETFL operate
-on its shared file status. There is no permission
-enforcement or signal delivery. A reaped fault retains terminal status
-0x7f; it is neither a stop nor a normal exit.
+on its shared file status. There is no permission enforcement or general
+signal delivery.
 
 [identity.c](identity.c) implements `uname` from `<sys/utsname.h>` and
 `gethostname` and `sethostname` from `<unistd.h>`. The getter reads

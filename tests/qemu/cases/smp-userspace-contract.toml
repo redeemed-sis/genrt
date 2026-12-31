@@ -71,6 +71,11 @@ subject = "exec-preserves-affinity"
 [[steps]]
 action = "expect_case"
 producer = "smp-api-supervisor"
+subject = "abnormal-termination"
+
+[[steps]]
+action = "expect_case"
+producer = "smp-api-supervisor"
 subject = "remote-fault-reap"
 
 [[steps]]

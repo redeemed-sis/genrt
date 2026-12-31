@@ -375,7 +375,7 @@ accepted ADRs remain authoritative when details differ.
   each with 1000 steps and 30 operations. Hardware observations remain
   separate from emulator verification and certified timing bounds.
 - The bounded process table owns process state, TTBR0 address spaces, loaded
-  ELF segments, cwd, file descriptors, relationships, exit/fault status, and
+  ELF segments, cwd, file descriptors, relationships, terminal status, and
   `main_thread: ThreadId`.
 - Every live process, its main thread, and its `AddressSpaceId` share one
   immutable `CpuId`. Process binding occurs in a bounded pre-ready publication
@@ -405,9 +405,12 @@ accepted ADRs remain authoritative when details differ.
   Peak memory increases by the file buffer. Capture requires accurate regular-file
   metadata and is not atomic against writers. Initial `/init` remains an archive
   bootstrap policy. See [ADR-0075](decisions/ADR-0075-vfs-backed-executable-capture.md).
-- Exit and fault release the heap before switching out. `process_join` and
+- Exit, abort and fault release the heap before switching out. `process_join` and
   `waitpid` use ordinary thread join/reap to release the stack, ELF and root.
   `waitpid` supports a specific positive child PID with options `0`.
+  Picolibc's `abort()` calls the port's `raise(SIGABRT)`. The parent sees
+  signal termination, distinct from `exit(134)` and a user fault.
+  See [ADR-0116](decisions/ADR-0116-process-abort.md).
 - Lower-EL faults terminate the attributed user process and remain joinable;
   current-EL kernel faults stay fatal. [Panic recovery](decisions/ADR-0106-panic-recovery.md)
   defaults to a one-shot 3000 ms watchdog reset on Pi and halt on QEMU virt.
@@ -419,7 +422,7 @@ accepted ADRs remain authoritative when details differ.
   `uname`, `sethostname`, `sysconf`, `pathconf`, `ttyname`, `realpath`,
   `fstat`, `fstatat`, `faccessat`, `chdir`, `getcwd`, `brk`, `fork`, `execve`, `waitpid`, `sched_setforkaffinity`,
   `sched_getaffinity`, `clock_gettime`, `clock_getres`, `clock_nanosleep`,
-  Linux-shaped `reboot`, and `exit` with negative errno returns. Restart and
+  Linux-shaped `reboot`, `exit` and `abort`. Failures use negative errno. Restart and
   power off use PSCI on QEMU and the watchdog/firmware backend on Pi. Both
   are terminal on success and allocate nothing; all processes may
   currently request them because credentials are not implemented.
@@ -685,8 +688,8 @@ accepted ADRs remain authoritative when details differ.
   are cross-CPU locked and remote-ready publication uses targeted scheduler
   IPIs.
 - EL0 supports FP32, FP64 and 128-bit NEON. No SVE, SME or kernel FP math.
-- No ASIDs, copy-on-write, demand paging, recoverable usercopy faults, signals,
-  or multiple user threads within one process.
+- No ASIDs, copy-on-write, demand paging, recoverable usercopy faults,
+  asynchronous signals or multiple user threads within one process.
 - No GPT/extended partitions, page cache, metadata mutation,
   forced unmount, or terminal line discipline. FAT is not crash-consistent.
 - Kernel TTBR1 mutation remains limited to the current mapping granularity.

@@ -291,7 +291,9 @@ static void run_command(char *line) {
         printf("%s", "wait failed\n");
         return;
     }
-    if (!WIFEXITED(status)) {
+    if (WIFSIGNALED(status)) {
+        printf("%s", "command aborted\n");
+    } else if (!WIFEXITED(status)) {
         printf("%s", "command faulted\n");
     }
 }

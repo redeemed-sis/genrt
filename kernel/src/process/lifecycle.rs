@@ -51,11 +51,11 @@ fn join(pid: ProcessId, parent: Option<ProcessId>) -> Result<ProcessExitStatus, 
     cleanup_reclaimed_process(pid, reclaimed)
 }
 
-/// Store normal process exit status and switch away from its current thread.
+/// Terminate the calling process through the shared exit and reap path.
 ///
 /// # Arguments
 ///
-/// * `code` - Userspace exit code stored in process and thread state.
+/// * `status` - Normal exit or explicit abort, selected by syscall dispatch.
 ///
 /// # Returns
 ///
@@ -68,15 +68,13 @@ fn join(pid: ProcessId, parent: Option<ProcessId>) -> Result<ProcessExitStatus, 
 ///
 /// Panics if no current process can own the exit or a
 /// [`crate::sync::preempt::PreemptGuard`] is active before terminal state changes.
-pub(crate) fn process_exit_current(code: usize) -> ! {
-    crate::sync::preempt::assert_preemption_enabled("process exit state change");
-    let Err(err) = finish_current_process(ProcessExitStatus::Exited(code), code);
-    panic!("process: sys_exit without current process: {err:?}");
+pub(crate) fn process_exit_current(status: ProcessExitStatus) -> ! {
+    let Err(err) = finish_current_process(status);
+    panic!("process: termination without current process: {err:?}");
 }
 
 pub(super) fn finish_current_process(
     status: ProcessExitStatus,
-    thread_code: usize,
 ) -> Result<core::convert::Infallible, ProcessFaultError> {
     crate::sync::preempt::assert_preemption_enabled("process terminal state change");
     let pid = current_process_id().ok_or(ProcessFaultError::NoCurrentProcess)?;
@@ -97,15 +95,21 @@ pub(super) fn finish_current_process(
         files.fds.abandon_private();
         drop(files);
     }
-    match status {
+    // The process table, not the scheduler's thread code, owns the cause.
+    let thread_code = match status {
         ProcessExitStatus::Exited(code) => {
-            crate::debug!("process: pid={pid} exited code={code} thread={thread:?}")
+            crate::debug!("process: pid={pid} exited code={code} thread={thread:?}");
+            code
         }
-        ProcessExitStatus::Faulted(fault) => crate::warn!(
-            "process: pid={pid} faulted kind={:?} thread={thread:?}",
-            fault.kind
-        ),
-    }
+        ProcessExitStatus::Aborted => usize::MAX,
+        ProcessExitStatus::Faulted(fault) => {
+            crate::warn!(
+                "process: pid={pid} faulted kind={:?} thread={thread:?}",
+                fault.kind
+            );
+            usize::MAX
+        }
+    };
     sched::thread_exit(thread_code)
 }
 

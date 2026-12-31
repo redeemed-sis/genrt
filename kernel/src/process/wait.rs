@@ -34,9 +34,14 @@ pub(crate) fn waitpid_current(raw_pid: isize, status_ptr: usize) -> Result<usize
     Ok(child.as_raw())
 }
 
+// Outside all normal exit words and the legacy fault marker. Only libc
+// translates this raw ABI tag to a public signal number.
+const WAIT_ABORTED: u32 = 1 << 16;
+
 fn encode_wait_status(status: ProcessExitStatus) -> u32 {
     match status {
         ProcessExitStatus::Exited(code) => ((code as u32) & 0xff) << 8,
+        ProcessExitStatus::Aborted => WAIT_ABORTED,
         ProcessExitStatus::Faulted(_) => 0x7f,
     }
 }

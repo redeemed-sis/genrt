@@ -282,15 +282,20 @@ static int raw_descriptors(void) {
         || !is_console(terminal) || poll(&text, 1, 0) != 1 || text.revents != POLLOUT || close(terminal)) return 3;
     fd = open("/dev/uart0", O_RDWR);
     if (fd < 0 || close(fd)) return 3;
-    for (int fault = 0; fault <= 1; ++fault) {
+    // Each child leaves the exclusive line open. The next open proves cleanup.
+    const int expected[] = {0, 0x7f, GENRT_WAIT_ABORTED};
+    for (size_t i = 0; i < sizeof(expected) / sizeof(expected[0]); ++i) {
         pid = fork();
         if (pid < 0) return 4;
         if (pid == 0) {
             if (open_test_uart() < 0) _exit(2);
-            if (fault) __builtin_trap();
+            if (expected[i] == 0x7f) __builtin_trap();
+            if (expected[i] == GENRT_WAIT_ABORTED) abort();
             _exit(0);
         }
-        if (waitpid(pid, &status, 0) != pid || (fault ? !status : status)) return 5;
+        // Check the raw tag here; the SMP suite checks libc's signal encoding.
+        if (genrt_syscall3(SYS_WAITPID, pid, (long)&status, 0) != pid
+            || status != expected[i]) return 5;
     }
     fd = open_test_uart();
     if (fd < 0 || fcntl(fd, F_SETFD, FD_CLOEXEC) || fcntl(fd, F_SETFD, 0)) return 6;
@@ -854,6 +859,7 @@ int main(int argc, char **argv) {
         return 64;
     }
     if (strcmp(argv[1], "system-identity") == 0) return system_identity();
+    if (strcmp(argv[1], "abort") == 0) abort();
     if (strcmp(argv[1], "accounts") == 0) {
         int line = accounts();
         if (line) dprintf(2, "accounts failed at line %d\n", line);

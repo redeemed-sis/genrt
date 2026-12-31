@@ -296,6 +296,14 @@ absolute sleeps, conversion errors, peer progress, and `/bin/sleep` argument
 handling. The SMP suite executes an absolute sleep on CPU2 and checks that
 wakeup preserves affinity.
 
+For [process termination](../user/c/common/README.md#abnormal-termination),
+`cargo xtask check` uses the target wait macros on the host. The
+`smp-userspace-contract` supervisor calls `abort()` and `raise(SIGABRT)`
+in children on CPUs 0 and 3. It checks status, skipped exit handlers,
+repeated slot reuse and rejection of unsupported signals. The single-CPU
+suite reopens the exclusive UART after abort and runs the production
+`taskset` with an aborting child.
+
 The SMP [userspace heap case](../tests/qemu/user/heap.h) queries the
 post-startup break, tests invalid increments, grows by one byte and then multiple pages,
 uses heap memory for usercopy and checks shrink/regrowth zeroing. A CPU2
@@ -487,9 +495,10 @@ This was a separate run, not a measurement under concurrent I/O.
 
 The post-link check rejects kernel SVC instructions. `smp-boot` exercises
 thread and timer-IRQ producers, competing condition waiters, timeout and
-late completion. A test peer runs during a preempted waitpid; a stack
-sentinel, one handler entry and a committed join check suspension without
-replay. See [ADR-0093](../memory/decisions/ADR-0093-direct-kernel-switching.md).
+late completion. A test peer runs during each preempted waitpid. Both
+CPU1 children (normal exit and abort) wait until the parent has committed
+its join. A stack sentinel and one handler entry per wait check suspension
+without replay. See [ADR-0093](../memory/decisions/ADR-0093-direct-kernel-switching.md).
 
 Test-only stack fill scans sampled the following high-water marks (bytes)
 after worker joins. The tests require 4096 bytes of remaining margin.

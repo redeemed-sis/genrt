@@ -87,6 +87,8 @@ pub const SYS_PATHCONF: usize = 47;
 pub const SYS_TTYNAME: usize = 48;
 /// Copy the visible, absolute namespace path of an existing object.
 pub const SYS_REALPATH: usize = 49;
+/// Terminate only the calling process with an explicit abort cause.
+pub const SYS_ABORT: usize = 50;
 
 const CLOCK_MONOTONIC: isize = 1;
 const TIMER_ABSTIME: usize = 1;
@@ -135,10 +137,14 @@ pub fn dispatch(
         sys_clock_nanosleep(context, request);
         return Ok(());
     }
-    if request.number() == SYS_EXIT {
+    if matches!(request.number(), SYS_EXIT | SYS_ABORT) {
         #[cfg(feature = "qemu-test-smp-boot")]
         crate::test_support::smp_boot::gate_child_exit();
-        process::process_exit_current(request.arg(0));
+        process::process_exit_current(if request.number() == SYS_ABORT {
+            process::ProcessExitStatus::Aborted
+        } else {
+            process::ProcessExitStatus::Exited(request.arg(0))
+        });
     }
     let _irq = crate::sync::task::SyscallWindow::enter();
     dispatch_other(context, request)

@@ -1,5 +1,6 @@
 #include "affinity.h"
 #include "protocol.h"
+#include <signal.h>
 #include <string.h>
 #include <sys/utsname.h>
 #include <time.h>
@@ -221,6 +222,45 @@ static void exec_preserves_affinity(void) {
     gtrt_pass(producer, name);
 }
 
+static void unexpected_cleanup(void) {
+    _exit(70);
+}
+
+static void abnormal_termination(void) {
+    const char *name = "abnormal-termination";
+    gtrt_case_start(producer, name);
+    if (raise(-1) != -1 || errno != EINVAL || raise(SIGTERM) != -1 || errno != ENOTSUP)
+        gtrt_fail(producer, name, "UNSUPPORTED");
+
+    pid_t child = fork();
+    if (!child) exit(134);
+    if (child < 0 || !wait_for_exit(child, 134)) gtrt_fail(producer, name, "EXIT_134");
+
+    // Exceed the process table capacity, alternating local and remote exits.
+    for (int i = 0; i < 8; ++i) {
+        int cpu = (i & 1) ? 3 : 0;
+        if (sched_setforkaffinity(cpu)) gtrt_fail(producer, name, "PLACEMENT");
+        child = fork();
+        if (child < 0) gtrt_fail(producer, name, "FORK");
+        if (!child) {
+            if (!gtrt_affinity_is_only(0, cpu) || atexit(unexpected_cleanup)
+                || close(STDOUT_FILENO) || close(STDERR_FILENO)) _exit(71);
+            if (i & 2) abort();
+            raise(SIGABRT);
+            _exit(72);
+        }
+        int status = 0;
+        if (waitpid(child, (int *)1, 0) != -1 || errno != EFAULT)
+            gtrt_fail(producer, name, "BAD_STATUS");
+        if (waitpid(child, &status, 0) != child || !WIFSIGNALED(status)
+            || WTERMSIG(status) != SIGABRT || WIFEXITED(status) || (status & 0x80))
+            gtrt_fail(producer, name, "ABORT_STATUS");
+        if (waitpid(child, NULL, 0) != -1 || errno != ECHILD)
+            gtrt_fail(producer, name, "SECOND_REAP");
+    }
+    gtrt_pass(producer, name);
+}
+
 static void remote_fault_reap(void) {
     const char *name = "remote-fault-reap";
     gtrt_case_start(producer, name);
@@ -240,7 +280,7 @@ static void remote_fault_reap(void) {
         gtrt_fail(producer, name, "AFFINITY");
     }
     int status = 0;
-    if (waitpid(child, &status, 0) != child || status != 0x7f) {
+    if (waitpid(child, &status, 0) != child || status != 0x7f || WIFSIGNALED(status)) {
         gtrt_fail(producer, name, "FAULT_STATUS");
     }
     gtrt_pass(producer, name);
@@ -437,6 +477,7 @@ int main(int argc, char **argv) {
     failed_fork_preserves_placement();
     remote_exec();
     exec_preserves_affinity();
+    abnormal_termination();
     remote_fault_reap();
     affinity_validation();
     taskset_placement();

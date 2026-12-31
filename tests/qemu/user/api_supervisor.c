@@ -82,6 +82,7 @@ static void taskset_cli_validation(void) {
     char *child_status[] = {"taskset", "0",
                             "/.__genrt_test__/bin/api-case", "unknown",
                             NULL};
+    char *aborted[] = {"taskset", "0", "/.__genrt_test__/bin/api-case", "abort", NULL};
     char *large_argv[] = {"taskset", "0", "/.__genrt_test__/bin/api-case",
                           "taskset-large-probe", taskset_large_arg, NULL};
 
@@ -94,7 +95,8 @@ static void taskset_cli_validation(void) {
         || !exec_and_wait("/bin/taskset", empty_program, 2)
         || !exec_and_wait("/bin/taskset", unavailable_cpu, 1)
         || !exec_and_wait("/bin/taskset", missing_executable, 127)
-        || !exec_and_wait("/bin/taskset", child_status, 65)) {
+        || !exec_and_wait("/bin/taskset", child_status, 65)
+        || !exec_and_wait("/bin/taskset", aborted, 1)) {
         gtrt_fail(producer, name, "RESULT");
     }
 

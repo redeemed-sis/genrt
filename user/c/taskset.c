@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #define TASKSET_PATH_PREFIX "/bin/"
@@ -64,7 +65,8 @@ int main(int argc, char **argv) {
         return TASKSET_FAILURE;
     }
     if (!WIFEXITED(status)) {
-        dprintf(STDERR_FILENO, "%s", "taskset: child faulted\n");
+        dprintf(STDERR_FILENO, "%s", WIFSIGNALED(status)
+                ? "taskset: child aborted\n" : "taskset: child faulted\n");
         return TASKSET_FAILURE;
     }
     return WEXITSTATUS(status);

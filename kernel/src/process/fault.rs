@@ -27,5 +27,5 @@ pub fn kill_current_process_on_user_fault(
     fault: UserFault,
 ) -> Result<core::convert::Infallible, ProcessFaultError> {
     crate::sync::preempt::assert_preemption_enabled("process fault exit state change");
-    finish_current_process(ProcessExitStatus::Faulted(fault), usize::MAX)
+    finish_current_process(ProcessExitStatus::Faulted(fault))
 }

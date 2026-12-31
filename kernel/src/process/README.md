@@ -27,7 +27,7 @@ The address space owns the [process heap](../memory/README.md#process-heap).
 `brk` and eager fork temporarily take just the heap under process-table
 ownership, leaving the ID available to affinity queries. They return it
 before the task window ends, including on failure. Successful exec replaces
-the entire image, including the break. Exit and fault detach the heap with
+the entire image, including the break. Exit, abort and fault detach the heap with
 the terminal status and release its frames outside the lock before the
 scheduler handoff. No waiting parent is required for heap reclamation.
 
@@ -49,7 +49,7 @@ UART aliases only at successful image commit. Clearing a bit never changes
 UART inheritance. See [ADR-0100](../../../memory/decisions/ADR-0100-directory-streams.md).
 Process locks protect only bounded
 reference transfers, never backend callbacks, usercopy or final destruction.
-Exit, faults and failed staging detach resources before task-context cleanup.
+All terminal paths and failed staging detach resources before task-context cleanup.
 The process holds no pending file call. Blocking operations resume on their
 original kernel stack. The open description lends its request and staging
 through completion, copyout and offset commit.
@@ -95,6 +95,13 @@ The table publishes and clears the reverse index with `main_thread`; scheduler
 code never stores or resolves a `ProcessId`. Its IRQ-safe SMP lock covers only
 bounded slot/index mutation. It is released before waiter completion,
 scheduler handoff, user copy, parsing, or resource cleanup.
+
+Normal exit, explicit abort and attributed EL0 faults all use
+[the same terminal transition](lifecycle.rs). The process table preserves
+`Exited(code)`, `Aborted` or `Faulted(fault)` until consumption. The
+scheduler needs only the thread exit, never a signal number or a process
+cause. The [wait adapter](wait.rs) exports a private abort tag; libc
+translates it to `SIGABRT`. See [ADR-0116](../../../memory/decisions/ADR-0116-process-abort.md).
 
 A specific-child `waitpid` validates its status pointer and checks parentage
 when claiming the sole consumer. It joins the child's main thread with no

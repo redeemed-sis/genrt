@@ -8,6 +8,8 @@ pub(super) enum ProcessState {
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum ProcessExitStatus {
     Exited(usize),
+    /// The process explicitly requested abnormal termination.
+    Aborted,
     Faulted(UserFault),
 }
 

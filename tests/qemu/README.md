@@ -162,8 +162,9 @@ remain uninstrumented and reject diagnostic kernel markers.
   then reuse the same channel for a longer transfer. It checks frame return,
   timeout, recovered failure, reuse and retention on an uncertain drop.
   This tests [DMA ownership](../../kernel/src/dma/README.md), not Pi hardware.
-  `preemptible-waitpid` verifies an IRQ switch inside a syscall,
-  a committed child join and one syscall entry. Both this and `kernel-contract`
+  `preemptible-waitpid` verifies an IRQ switch inside each wait,
+  a committed join and one syscall entry per child (normal and abort).
+  Both this and `kernel-contract`
   sample prefilled stack margins; the pass threshold is 4 KiB remaining.
 - `userspace-contract`: production kernel plus test supervisor, exact
   production-program invocations, and production `taskset` argument, failure,
@@ -196,7 +197,7 @@ remain uninstrumented and reject diagnostic kernel markers.
   `raw-descriptors` verifies terminal identity before, during and
   after raw ownership, exact and short buffers, terminal redirection,
   exclusive raw acquisition, readiness, silent poll timeout, EAGAIN, shared
-  alias lifetime and cleanup on fork, exec, exit or fault.
+  alias lifetime and cleanup on fork, exec, exit, abort or fault.
   The registered rtbench invocation uses three 1 ms steps with zero payload
   operations and POSIX absolute sleep. CLI scenarios reject the withdrawn
   `-C` option. Large sample-capacity tests stay on host.
@@ -215,7 +216,10 @@ remain uninstrumented and reject diagnostic kernel markers.
   across exec, remote process lifecycle, production `taskset` placement,
   concurrent hostname snapshots while CPU1 alternates short and full names,
   owner-local absolute sleep on a secondary CPU, and a short production
-  `taskset 1 rtbench` run. `exec-arguments` compares the four-CPU topology
+  `taskset 1 rtbench` run. `abnormal-termination` checks repeated local and
+  remote aborts with closed output, skipped exit handlers, unsupported
+  signals, invalid status storage, single reaping and ordinary exit 134.
+  `exec-arguments` compares the four-CPU topology
   and argument budget with `sysconf`. A separate CPU1-pinned rtbench child lets the
   supervisor assert its immutable affinity before wait/reap without adding
   any probe code to the production utility. `fpsimd-lifecycle` exercises

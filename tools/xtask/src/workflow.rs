@@ -19,10 +19,11 @@ const AARCH64_USER_CRT0: &str = "user/c/aarch64/crt0.S";
 const AARCH64_USER_INCLUDE_DIR: &str = "user/c/aarch64/include";
 const USER_COMMON_INCLUDE_DIR: &str = "user/c/include";
 const TLSF_SOURCE: &str = "user/c/third_party/tlsf/tlsf.c";
-const USER_SUPPORT_SOURCES: [&str; 12] = [
+const USER_SUPPORT_SOURCES: [&str; 13] = [
     "user/c/common/start.c",
     "user/c/common/parse.c",
     "user/c/common/unistd.c",
+    "user/c/common/termination.c",
     "user/c/common/identity.c",
     "user/c/common/config.c",
     "user/c/common/time.c",
@@ -336,6 +337,7 @@ fn check_user_support() -> Result<()> {
         ("identity", false),
         ("config", false),
         ("realpath", false),
+        ("termination", false),
         ("rtbench", true),
         ("time", false),
         ("temporary", false),
@@ -348,7 +350,7 @@ fn check_user_support() -> Result<()> {
         "YMODEM host interoperability and error paths",
     )?;
     println!(
-        "userspace support, init/fstab, system configuration, realpath, shell input/redirection, rtbench, clock, temporary creation and allocator host tests passed"
+        "userspace support, init/fstab, system configuration, realpath, termination, shell input/redirection, rtbench, clock, temporary creation and allocator host tests passed"
     );
     Ok(())
 }
@@ -416,10 +418,16 @@ fn check_user_host_program(directory: &Path, name: &str, wrap_write: bool) -> Re
             "user/c/common/identity.c",
         ]);
     }
-    if matches!(name, "config" | "realpath") {
-        // Exercise the real target selectors and limits, not the host libc's.
+    if matches!(name, "config" | "realpath" | "termination") {
+        // Use the target libc's selectors, limits and wait macros.
         if name == "realpath" {
             compiler.args(["-Dmalloc=test_malloc", "-Dfree=test_free"]);
+        } else if name == "termination" {
+            compiler.args([
+                "-D_exit=test_exit",
+                "-Draise=test_raise",
+                "-Dwaitpid=test_waitpid",
+            ]);
         }
         compiler
             .args([

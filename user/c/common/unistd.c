@@ -1,6 +1,5 @@
 #include <stddef.h>
 #include <stdio.h>
-#include <sys/wait.h>
 #include <unistd.h>
 #include <genrt/raw.h>
 #include "abi.h"
@@ -11,15 +10,6 @@ pid_t fork(void) {
 
 int execve(const char *path, char *const argv[], char *const envp[]) {
     return genrt_result(genrt_syscall3(SYS_EXECVE, (long)path, (long)argv, (long)envp));
-}
-
-pid_t waitpid(pid_t pid, int *status, int options) {
-    return genrt_result(genrt_syscall3(SYS_WAITPID, pid, (long)status, options));
-}
-
-_Noreturn void _exit(int status) {
-    genrt_syscall1(SYS_EXIT, status);
-    __builtin_unreachable();
 }
 
 _Static_assert(sizeof(struct timespec) == 16 && sizeof(time_t) == 8 &&

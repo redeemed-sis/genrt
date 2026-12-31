@@ -10,6 +10,9 @@ pub(crate) fn kernel_init_thread(_arg: sched::ThreadArg) -> usize {
             Ok(process::ProcessExitStatus::Exited(code)) => {
                 crate::info!("init: user process exited code={code}");
             }
+            Ok(process::ProcessExitStatus::Aborted) => {
+                crate::warn!("init: user process aborted");
+            }
             Ok(process::ProcessExitStatus::Faulted(fault)) => {
                 crate::warn!("init: user process faulted kind={:?}", fault.kind);
             }

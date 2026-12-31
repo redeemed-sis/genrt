@@ -109,6 +109,10 @@ The [realpath adapter](../../user/c/common/realpath.c) uses that same
 the target headers with a mock syscall and tracked allocations. QEMU uses
 the production TLSF allocator and kernel lookup.
 
+The [termination check](../../tests/user/termination.c) uses the target
+wait macros with a mock syscall transport. It renames `raise`, `waitpid`
+and `_exit` so the test cannot replace the host runtime's own handlers.
+
 Picolibc 1.8.12 declares both temporary creation functions but does not
 define mkdtemp. Its mkstemp probes with a separate read-only open and
 miscounts placeholders after a prefix. The [genrt adapter](../../user/c/common/temporary.c)

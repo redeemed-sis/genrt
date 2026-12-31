@@ -164,8 +164,8 @@ and [docs/releases.md](docs/releases.md).
   spaces, general TLB shootdown, and latency certification are not implemented.
 - AArch64 userspace supports FP32, FP64 and 128-bit NEON. Kernel Rust stays
   soft-float; SVE and SME are not enabled.
-- No ASIDs, copy-on-write, demand paging, signals, or recoverable usercopy
-  faults.
+- No ASIDs, copy-on-write, demand paging, or recoverable usercopy faults.
+  Signal support is limited to [self-directed SIGABRT](user/c/common/README.md#abnormal-termination).
 - One main user thread per process and a deliberately small process-control ABI.
 - The default initramfs requests disk0 partition 1 read-only at `/mnt/disk`
   and partition 2 read-write at `/mnt/disk/DATA`. Use

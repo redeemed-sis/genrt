@@ -256,7 +256,9 @@ with static `PT_LOAD` segments. [CRT0](c/aarch64/crt0.S) initializes a
 [64 KiB process heap](c/common/README.md#dynamic-allocation), reads the
 kernel-built stack, initializes `environ`, runs constructors and calls
 `main(argc, argv)`. Normal return runs exit handlers, destructors and stream
-flushing. Heap initialization failure exits with status 125 before main.
+flushing. [Explicit abort](c/common/README.md#abnormal-termination)
+skips that cleanup and reports `SIGABRT` to the parent. Heap initialization
+failure exits with status 125 before main.
 Native FP/SIMD, floating-point formatting and 64-bit integer conversions
 are available. See the [startup ABI](c/aarch64/README.md),
 [runtime and buffering](c/common/README.md) and

@@ -82,6 +82,26 @@ On failure it passes status 125 directly to `SYS_EXIT`, without calling
 `argv = sp + 8`, calls `genrt_start`, then returns through Picolibc `exit` and `_exit`. The zero
 FP/SIMD entry guarantee applies before the first C call, not at `main`.
 
+## Process termination
+
+`SYS_EXIT` (2) takes an exit code in x0. `SYS_ABORT` (50) takes no
+arguments and aborts only the caller. Neither returns. The new operation
+does not interpret spare registers on existing exit calls.
+
+`SYS_WAITPID` (7) takes a positive child PID, optional writable 32-bit
+status pointer and zero options. It returns the reaped PID or a negative
+errno. The kernel validates the pointer before claiming the child.
+
+| Cause | Raw word | Picolibc `waitpid` result in `*status` |
+|---|---|---|
+| Normal exit | `(code & 255) << 8` | Unchanged; `WIFEXITED` |
+| EL0 fault | `0x7f` | Unchanged; neither exit, signal nor stop |
+| Explicit abort | `GENRT_WAIT_ABORTED` (`0x10000`) | `WIFSIGNALED` and `WTERMSIG == SIGABRT` |
+
+Use the [libc adapter](../common/termination.c), not public wait macros
+on the raw word. Relink parents with this adapter before using aborting
+children. See [ADR-0116](../../../memory/decisions/ADR-0116-process-abort.md).
+
 ## Process heap
 
 `sys_brk(uintptr_t requested_break)` uses `SYS_BRK=29` in x8 and an absolute
