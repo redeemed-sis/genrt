@@ -7,6 +7,7 @@
 #define DT_BLK 1
 #define DT_CHR 2
 #define DT_REG 6
+#define DT_LNK 5
 #define DT_DIR 3
 #define DT_UNKNOWN 0
 struct dirent {

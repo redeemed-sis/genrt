@@ -134,6 +134,12 @@ for descriptor exhaustion and `storage-contract` for nested mounts and
 canonical FAT names. The storage guest checks device and inode identity
 after a fresh lookup of the returned path.
 
+For [symbolic links and special nodes](../kernel/src/fs/README.md#symbolic-links-and-special-nodes),
+host tests retain an old link through replacement and check expansion
+bounds. Run `vfs-contract` for the writable fixture and read-only namespace
+checks, then `storage-contract` for FAT32 refusal and regular mknod.
+Only the fixture stores symbolic links and inert special nodes.
+
 [devfs](../kernel/src/fs/README.md#device-nodes) is covered by three QEMU contracts.
 `userspace-contract` boots diskless and checks that `/dev` is a
 distinct filesystem containing `console` and `uart0` character nodes.

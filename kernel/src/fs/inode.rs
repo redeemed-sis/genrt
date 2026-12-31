@@ -1,5 +1,7 @@
 //! Filesystem-local publication of typed inodes and canonical name bindings.
-use super::backend::{Backend, Child, FileOps, Kind, NAME_MAX, Node, OpenFlags, SetAttr, Stat};
+use super::backend::{
+    Backend, Child, FileOps, Kind, NAME_MAX, Node, OpenFlags, SetAttr, Special, Stat,
+};
 use crate::{
     errno::{self, Errno},
     sync::{Slot, SpinLock},
@@ -218,6 +220,8 @@ pub(super) trait InodeOps: Send + Sync {
         exclusive: bool,
     ) -> Result<(Arc<Dentry>, bool), Errno>;
     fn mkdir(&self, dir: &Dentry, name: &[u8], mode: u32) -> Result<(), Errno>;
+    fn create_special(&self, name: &[u8], entry: Special<'_>) -> Result<(), Errno>;
+    fn readlink(&self) -> Result<Vec<u8>, Errno>;
     fn remove(
         &self,
         dir: &Dentry,
@@ -328,6 +332,31 @@ impl<B: Backend> InodeOps for Inode<B> {
             cache.sweep();
             self.backend().mkdir(self, dir, name, mode)
         })
+    }
+
+    fn create_special(&self, name: &[u8], entry: Special<'_>) -> Result<(), Errno> {
+        self.fs.namespace.with(|cache| {
+            cache.sweep();
+            let backend = self.backend();
+            if backend.exists(self, name)? {
+                return Err(errno::EEXIST);
+            }
+            if backend.readonly() {
+                return Err(errno::EROFS);
+            }
+            match entry {
+                Special::Symlink(target) => backend.symlink(self, name, target),
+                Special::Device(kind, id, mode) => backend.mknod(self, name, kind, id, mode),
+                Special::Unsupported => Err(errno::ENOTSUP),
+            }
+        })
+    }
+
+    fn readlink(&self) -> Result<Vec<u8>, Errno> {
+        if self.node.kind != Kind::Symlink {
+            return Err(errno::EINVAL);
+        }
+        self.backend().readlink(self)
     }
 
     fn remove(

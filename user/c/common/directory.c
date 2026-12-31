@@ -89,6 +89,7 @@ struct dirent *readdir(DIR *dir) {
     case GENRT_DT_CHR: dir->dirent.d_type = DT_CHR; break;
     case GENRT_DT_DIR: dir->dirent.d_type = DT_DIR; break;
     case GENRT_DT_BLK: dir->dirent.d_type = DT_BLK; break;
+    case GENRT_DT_LNK: dir->dirent.d_type = DT_LNK; break;
     case GENRT_DT_REG: dir->dirent.d_type = DT_REG; break;
     case GENRT_DT_UNKNOWN: dir->dirent.d_type = DT_UNKNOWN; break;
     default: goto malformed;

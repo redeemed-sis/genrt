@@ -11,6 +11,9 @@ for anonymous UART metadata.
 Partially superseded by [ADR-0119](ADR-0119-file-metadata-updates.md)
 for metadata updates, nanoseconds and the FAT epoch.
 
+Partially superseded by [ADR-0120](ADR-0120-symbolic-links-and-special-nodes.md)
+for symbolic link type, length and final-component lookup.
+
 ## Context
 
 Directory walkers need stable identities and relative lookup, including while

@@ -429,6 +429,7 @@ accepted ADRs remain authoritative when details differ.
   `renameat`, `truncate`, `ftruncate`, `sync`, `umount`, `poll`, `umask`,
   `uname`, `sethostname`, `sysconf`, `pathconf`, `ttyname`, `realpath`,
   `fstat`, `fstatat`, `faccessat`, `fchmodat`, `fchownat`, `utimensat`,
+  `symlinkat`, `readlinkat`, `mknodat`,
   `chdir`, `getcwd`, `brk`, `fork`, `execve`, `waitpid`, `sched_setforkaffinity`,
   `sched_getaffinity`, `clock_gettime`, `clock_getres`, `clock_settime`, `clock_nanosleep`,
   Linux-shaped `reboot`, `exit` and `abort`. Failures use negative errno. Restart and
@@ -595,6 +596,11 @@ accepted ADRs remain authoritative when details differ.
   See [ADR-0067](decisions/ADR-0067-resident-fat-and-canonical-file-handles.md),
   [driver-owned timeouts](decisions/ADR-0068-driver-owned-storage-timeouts.md),
   and the [library comparison](../tests/storage/fat-poc/README.md).
+- [Symbolic links and special nodes](decisions/ADR-0120-symbolic-links-and-special-nodes.md)
+  use the shared VFS walker, typed inode methods and Picolibc wrappers.
+  Mutable testfs stores real link targets and inert device metadata.
+  Production FAT32 can create regular files with mknod but cannot store
+  links or device nodes. Only devfs registrations open devices.
 - [`realpath`](decisions/ADR-0115-realpath.md) resolves existing paths
   through the VFS and returns visible canonical names without opening a
   descriptor or changing cwd. The caller supplies `PATH_MAX` bytes or

@@ -60,6 +60,9 @@
 #define SYS_FCHMODAT 52
 #define SYS_FCHOWNAT 53
 #define SYS_UTIMENSAT 54
+#define SYS_SYMLINKAT 55
+#define SYS_READLINKAT 56
+#define SYS_MKNODAT 57
 /* Explicit descriptor target: fd in x0, NULL path, no other flags. */
 #define GENRT_AT_FD 0x1000
 

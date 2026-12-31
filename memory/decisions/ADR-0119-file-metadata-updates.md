@@ -5,6 +5,9 @@
 Accepted. Partially supersedes ADR-0067 for FAT clock ownership and ADR-0099
 for mutable metadata, nanoseconds and the treatment of the FAT epoch.
 
+Partially superseded by [ADR-0120](ADR-0120-symbolic-links-and-special-nodes.md)
+for final-component link handling.
+
 ## Context
 
 Copying a file can require restoring its mode, owner and times after the

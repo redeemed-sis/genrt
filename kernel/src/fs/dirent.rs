@@ -9,6 +9,7 @@ const DT_CHR: u8 = 2;
 const DT_DIR: u8 = 4;
 const DT_BLK: u8 = 6;
 const DT_REG: u8 = 8;
+const DT_LNK: u8 = 10;
 const _: () = assert!((NAME_OFFSET + NAME_MAX + 1).next_multiple_of(ALIGN) <= u16::MAX as usize);
 
 // Resolve identity lazily: even a non-fitting FAT entry must not need a
@@ -45,6 +46,7 @@ pub(super) fn batch<'a, T>(
             record[18] = match node.kind {
                 Kind::Directory => DT_DIR,
                 Kind::File => DT_REG,
+                Kind::Symlink => DT_LNK,
                 Kind::Device(DeviceKind::Character) => DT_CHR,
                 Kind::Device(DeviceKind::Block) => DT_BLK,
             };

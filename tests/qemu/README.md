@@ -51,6 +51,9 @@ remain uninstrumented and reject diagnostic kernel markers.
   component errors, root traversal, short buffers, user faults and stable cwd.
   The `umask` step checks effective modes through stat, fork isolation,
   failed and successful exec, sbase-style mkdir and read-only rejection.
+  `links-and-nodes` exercises Picolibc link traversal, no-follow metadata,
+  short reads, exec, mount crossings, replacement, loops and exclusive
+  node creation. A matching console number on testfs is not a terminal.
   The `devfs` case uses a character rendezvous and a read-only block fixture.
   The writer requires a reader in the scheduler's Blocked state. Raw and libc
   directory types, stat, shared positions, mutation errors and production
@@ -126,6 +129,8 @@ remain uninstrumented and reject diagnostic kernel markers.
   readonly errors, realtime, preservation on rejected changes and a renamed
   file. The second boot verifies META.BIN before checking that a detached FD
   cannot mutate the new file at that name. Host fsck checks both partitions.
+  The same case verifies regular mknod and rejects symbolic links and
+  device creation on FAT32 without leaving a directory entry.
   The long-listings case runs production /bin/ls on /, /bin, FAT,
   regular files and mixed operands. It checks bounded stdout/stderr captures,
   UTC formatting and exit status, without interpreting serial output.

@@ -7,6 +7,7 @@
 #include <string.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/utsname.h>
 #include <time.h>
 
@@ -958,6 +959,11 @@ static void file_metadata(int writing) {
     gtrt_case_start(PRODUCER, subject);
     int dir = open("/mnt/disk", O_DIRECTORY);
     struct stat st;
+    check(dir >= 3 && symlinkat("unused", dir, "SPECIAL") == -1 && errno == ENOTSUP
+          && mknodat(dir, "SPECIAL", S_IFCHR | 0600, makedev(5, 1)) == -1 && errno == ENOTSUP
+          && fstatat(dir, "SPECIAL", &st, AT_SYMLINK_NOFOLLOW) == -1 && errno == ENOENT
+          && symlinkat("unused", dir, "EXTRA/SPECIAL") == -1 && errno == EROFS
+          && mknodat(dir, "SPECIAL", S_IFREG | 0644, 0) == 0 && unlinkat(dir, "SPECIAL", 0) == 0, subject);
     check(dir >= 3 && chmod("/etc/fstab", 0644) == -1 && errno == EROFS
           && chmod("/dev/console", 0600) == -1 && errno == EROFS
           && chown("/proc/version", 0, 0) == -1 && errno == EROFS

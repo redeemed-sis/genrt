@@ -4,6 +4,9 @@
 
 Accepted
 
+Partially superseded by [ADR-0120](ADR-0120-symbolic-links-and-special-nodes.md)
+for symbolic link traversal.
+
 ## Context
 
 Removing `..` lexically skips missing components and directory search

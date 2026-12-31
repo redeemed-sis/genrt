@@ -15,6 +15,7 @@ extern char **environ;
 #define GENRT_DT_DIR 4
 #define GENRT_DT_BLK 6
 #define GENRT_DT_REG 8
+#define GENRT_DT_LNK 10
 
 struct genrt_dirent64 {
     unsigned long long d_ino;

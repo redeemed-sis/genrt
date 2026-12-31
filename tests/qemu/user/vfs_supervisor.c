@@ -5,7 +5,7 @@ int main(void) {
     const char *producer = "vfs-supervisor";
     const char *cases[] = {"mount-paths", "devfs", "procfs", "generated-instances", "writable-io",
         "bounded-io", "umask", "fork-exec", "fd-capacity", "cleanup", "concurrent-io", "pending-progress",
-        "deferred-mutations", "poll", "unmount-rollback"};
+        "deferred-mutations", "poll", "links-and-nodes", "unmount-rollback"};
     gtrt_ready(producer, "vfs-contract");
     for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         gtrt_case_start(producer, cases[i]);

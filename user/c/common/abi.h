@@ -12,6 +12,7 @@ static inline int genrt_errno(int code) {
         case GENRT_ENAMETOOLONG: return ENAMETOOLONG;
         case GENRT_ENOSYS: return ENOSYS;
         case GENRT_ENOTEMPTY: return ENOTEMPTY;
+        case GENRT_ELOOP: return ELOOP;
         case GENRT_EOVERFLOW: return EOVERFLOW;
         case GENRT_ENOTSUP: return ENOTSUP;
         case GENRT_ETIMEDOUT: return ETIMEDOUT;
@@ -27,7 +28,7 @@ static inline long genrt_result(long value) {
 
 static inline int genrt_open_flags(int flags) {
     const int supported = O_ACCMODE | O_CREAT | O_EXCL | O_TRUNC | O_APPEND
-                          | O_NONBLOCK | O_DIRECTORY | O_CLOEXEC;
+                          | O_NONBLOCK | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
     if ((flags & ~supported) || (flags & O_ACCMODE) == O_ACCMODE)
         return -GENRT_EINVAL;
     int raw = (flags & O_ACCMODE) == O_RDONLY ? 0 : (flags & O_ACCMODE) == O_WRONLY ? 1 : 2;
@@ -37,6 +38,7 @@ static inline int genrt_open_flags(int flags) {
     if (flags & O_APPEND) raw |= 02000;
     if (flags & O_NONBLOCK) raw |= 04000;
     if (flags & O_DIRECTORY) raw |= 0200000;
+    if (flags & O_NOFOLLOW) raw |= 0400000;
     if (flags & O_CLOEXEC) raw |= 02000000;
     return raw;
 }

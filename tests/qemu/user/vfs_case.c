@@ -836,6 +836,90 @@ static int pending(void) {
     return 0;
 }
 
+#define LINKS A "/links"
+static int links_and_nodes(void) {
+    struct stat st, other;
+    char buf[32];
+    CHECK(mkdir(LINKS, 0755) == 0);
+    int dir = open(LINKS, O_DIRECTORY);
+    CHECK(dir >= 3 && symlinkat("./missing", dir, "link") == 0);
+    CHECK(lstat(LINKS "/link", &st) == 0 && S_ISLNK(st.st_mode) && st.st_size == 9);
+    CHECK(FAILS(stat(LINKS "/link", &other), ENOENT));
+    CHECK(FAILS(symlink("new", LINKS "/link"), EEXIST));
+    CHECK(FAILS(openat(dir, "link", O_CREAT | O_EXCL | O_RDWR, 0600), EEXIST));
+    CHECK(FAILS(openat(dir, "link", O_CREAT | O_NOFOLLOW, 0600), ELOOP));
+    CHECK(FAILS(fstatat(dir, "missing", &other, 0), ENOENT));
+    memset(buf, '!', sizeof(buf));
+    CHECK(readlinkat(dir, "link", buf, 4) == 4 && !memcmp(buf, "./mi!", 5));
+    CHECK(readlink(LINKS "/link", buf, sizeof(buf)) == 9 && !memcmp(buf, "./missing!", 10));
+    CHECK(FAILS(readlinkat(dir, "link", buf, 0), EINVAL));
+    CHECK(FAILS(readlinkat(dir, "link", BAD, 4), EFAULT));
+    CHECK(lchown(LINKS "/link", 0, 0) == 0 && FAILS(chown(LINKS "/link", 0, 0), ENOENT));
+    DIR *stream = opendir(LINKS);
+    CHECK(stream);
+    struct dirent *entry = readdir(stream);
+    CHECK(entry && entry->d_type == DT_LNK && entry->d_ino == st.st_ino
+          && !strcmp(entry->d_name, "link") && closedir(stream) == 0);
+    CHECK(put(LINKS "/link", "data") == 0 && contents(LINKS "/missing", "data") == 0);
+    CHECK(FAILS(readlinkat(dir, "missing", buf, sizeof(buf)), EINVAL));
+    CHECK(FAILS(stat(LINKS "/link/", &st), ENOTDIR));
+    CHECK(fchmodat(dir, "link", 0700, AT_SYMLINK_NOFOLLOW) == 0
+          && chmod(LINKS "/link", 0640) == 0 && lstat(LINKS "/link", &st) == 0
+          && (st.st_mode & 0777) == 0700 && stat(LINKS "/link", &other) == 0
+          && S_ISREG(other.st_mode) && (other.st_mode & 0777) == 0640);
+
+    CHECK(symlink(B "/sub", LINKS "/absolute") == 0
+          && symlink("absolute", LINKS "/nested") == 0);
+    CHECK(contents(LINKS "/nested/seed", "seed:b\n") == 0);
+    char *resolved = realpath(LINKS "/nested/../../mount-a/links/link", NULL);
+    CHECK(resolved && !strcmp(resolved, LINKS "/missing"));
+    free(resolved);
+    CHECK(lstat(LINKS "/nested/", &st) == 0 && S_ISDIR(st.st_mode));
+    CHECK(FAILS(symlink("x", LINKS "/nested/"), EEXIST)
+          && FAILS(symlink("x", LINKS "/missing/"), ENOTDIR));
+    CHECK(mkdirat(dir, "child", 0700) == 0 && symlinkat("..", dir, "child/up") == 0);
+    int childdir = openat(dir, "child", O_DIRECTORY);
+    CHECK(childdir >= 3 && chmod(LINKS, 0600) == 0);
+    CHECK(fstatat(childdir, "up", &st, 0) == 0 && fstat(dir, &other) == 0
+          && st.st_ino == other.st_ino && FAILS(fstatat(childdir, "up/", &st, 0), EACCES));
+    CHECK(chmod(LINKS, 0755) == 0 && close(childdir) == 0);
+    CHECK(symlink("loop2", LINKS "/loop1") == 0 && symlink("loop1", LINKS "/loop2") == 0
+          && FAILS(stat(LINKS "/loop1", &st), ELOOP) && lstat(LINKS "/loop1", &st) == 0);
+    CHECK(renameat(dir, "link", dir, "nested") == 0 && unlinkat(dir, "nested", 0) == 0
+          && contents(LINKS "/missing", "data") == 0 && contents(B "/sub/seed", "seed:b\n") == 0);
+    CHECK(symlink(SELF, LINKS "/program") == 0);
+    pid_t child = fork();
+    if (!child) {
+        char *args[] = {"vfs-case", "link-exec", NULL};
+        execve(LINKS "/program", args, NULL);
+        _exit(126);
+    }
+    CHECK(wait_ok(child) == 0);
+
+    umask(0027);
+    CHECK(mknodat(dir, "ordinary", S_IFREG | 0666, 0) == 0
+          && fstatat(dir, "ordinary", &st, 0) == 0 && S_ISREG(st.st_mode)
+          && (st.st_mode & 0777) == 0640 && FAILS(mknodat(dir, "ordinary", 0600, 0), EEXIST));
+    CHECK(stat("/dev/console", &other) == 0
+          && mknodat(dir, "console", S_IFCHR | 0666, other.st_rdev) == 0
+          && fstatat(dir, "console", &st, 0) == 0 && S_ISCHR(st.st_mode)
+          && st.st_rdev == other.st_rdev && (st.st_mode & 0777) == 0640
+          && FAILS(openat(dir, "console", O_RDWR), ENOTSUP) && isatty(STDOUT_FILENO));
+    dev_t disk = makedev(259, 12345);
+    CHECK(mknod(LINKS "/disk", S_IFBLK | 0600, disk) == 0 && stat(LINKS "/disk", &st) == 0
+          && S_ISBLK(st.st_mode) && st.st_rdev == disk && FAILS(open(LINKS "/disk", O_RDONLY), ENOTSUP));
+    CHECK(FAILS(mknodat(dir, "bad", S_IFCHR, 0), EINVAL)
+          && FAILS(mknodat(dir, "bad", S_IFDIR, 0), EINVAL)
+          && FAILS(mknodat(dir, "bad", S_IFIFO, 0), ENOTSUP)
+          && FAILS(mknodat(dir, "bad", S_IFSOCK, 0), ENOTSUP)
+          && FAILS(fstatat(dir, "bad", &st, 0), ENOENT));
+    CHECK(FAILS(symlink("x", "/no-link"), EROFS)
+          && FAILS(mknod("/dev/inert", S_IFBLK, disk), EROFS)
+          && FAILS(symlink("x", "/dev/inert"), EROFS) && FAILS(lstat("/dev/inert", &st), ENOENT));
+    CHECK(close(dir) == 0);
+    return 0;
+}
+
 #include "poll_case.h"
 
 int main(int argc, char **argv) {
@@ -843,6 +927,8 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[1], "mount-paths")) return paths();
     if (!strcmp(argv[1], "devfs")) return devfs();
     if (!strcmp(argv[1], "poll")) return poll_case();
+    if (!strcmp(argv[1], "links-and-nodes")) return links_and_nodes();
+    if (!strcmp(argv[1], "link-exec")) return 0;
     if (!strcmp(argv[1], "procfs")) return procfs();
     if (!strcmp(argv[1], "generated-instances")) return generated();
     if (!strcmp(argv[1], "writable-io")) return writable();

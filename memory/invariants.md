@@ -380,6 +380,10 @@ Changes that invalidate one require architecture review and an ADR.
   mounts a disk. Runtime mount publication is bounded and atomic under SMP;
   callbacks, path resolution, allocation and destruction stay outside its lock.
   Existing locations remain pinned; fresh traversals observe published mounts.
+- Resolve symbolic links iteratively from a pinned parent or the root.
+  Preserve the suffix and final-component rules across mount crossings.
+  Bound both expansion count and bytes. Never resolve a device number
+  from an ordinary filesystem into a live driver or mountable block view.
 - Metadata updates operate on a pinned inode under the same sleepable
   namespace lease as rename and unlink. Never reopen an FD by name or
   write through a detached directory slot. Check backend representability

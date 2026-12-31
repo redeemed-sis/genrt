@@ -97,6 +97,12 @@ pub const SYS_FCHMODAT: usize = 52;
 pub const SYS_FCHOWNAT: usize = 53;
 /// Set access and modification times, including NOW and OMIT selectors.
 pub const SYS_UTIMENSAT: usize = 54;
+/// Create a new symbolic link without resolving its target.
+pub const SYS_SYMLINKAT: usize = 55;
+/// Read a symbolic link's unmodified target without appending a NUL.
+pub const SYS_READLINKAT: usize = 56;
+/// Create a regular or special entry without opening it.
+pub const SYS_MKNODAT: usize = 57;
 
 // Picolibc <time.h> values are passed through unchanged.
 const CLOCK_REALTIME: isize = 1;
@@ -213,7 +219,8 @@ fn dispatch_other(
         SYS_RENAMEAT | SYS_TRUNCATE | SYS_FTRUNCATE | SYS_SYNC | SYS_FSYNC | SYS_MOUNT
         | SYS_UMOUNT | SYS_OPENAT | SYS_MKDIRAT | SYS_UNLINKAT | SYS_FCNTL | SYS_LSEEK
         | SYS_FSTAT | SYS_FSTATAT | SYS_FACCESSAT | SYS_POLL | SYS_UMASK | SYS_PATHCONF
-        | SYS_TTYNAME | SYS_GETCWD | SYS_REALPATH | SYS_FCHMODAT | SYS_FCHOWNAT | SYS_UTIMENSAT => {
+        | SYS_TTYNAME | SYS_GETCWD | SYS_REALPATH | SYS_FCHMODAT | SYS_FCHOWNAT | SYS_UTIMENSAT
+        | SYS_SYMLINKAT | SYS_READLINKAT | SYS_MKNODAT => {
             fs::call::dispatch(context, request);
             Ok(())
         }

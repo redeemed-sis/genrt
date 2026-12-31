@@ -10,6 +10,7 @@ use super::inode::{Dentry, Inode};
 #[cfg(feature = "qemu-test-vfs")]
 use super::vfs::Namespace;
 use crate::{
+    device::{DeviceId, DeviceKind},
     errno::{self, Errno},
     sync::{Slot, SpinLock, WaitQueue},
 };
@@ -23,12 +24,34 @@ use core::{
 struct File {
     node: Node,
     attrs: Attributes,
+    rdev: Option<DeviceId>,
     parent: u64,
     name: Vec<u8>,
     data: Vec<u8>,
 }
 struct Store {
     files: Vec<File>,
+}
+
+impl Store {
+    fn mutable_index(&self, node: Node) -> Result<usize, Errno> {
+        let index = node.id.checked_sub(16).ok_or(errno::EROFS)? as usize;
+        if self.files.get(index).is_none_or(|f| f.parent == 0) {
+            return Err(errno::ENOENT);
+        }
+        Ok(index)
+    }
+
+    fn detach(&mut self, node: Node) -> Result<(), Errno> {
+        let index = self.mutable_index(node)?;
+        if node.kind == Kind::Directory && self.files.iter().any(|f| f.parent == node.id) {
+            return Err(errno::ENOTEMPTY);
+        }
+        // Zero is never a directory ID. Keep the fixture slot until unmount:
+        // pinned inodes can still read it and indices must never be reused.
+        self.files[index].parent = 0;
+        Ok(())
+    }
 }
 
 struct Gate {
@@ -90,6 +113,7 @@ impl TestFs {
                 files: vec![File {
                     node: node(16),
                     attrs: Attributes::synthetic(0o644),
+                    rdev: None,
                     parent: 2,
                     name: b"seed".to_vec(),
                     data: format!("seed:{label}\n").into_bytes(),
@@ -241,6 +265,7 @@ impl TestFs {
                 .ok_or(errno::ENOENT)?;
             let mut stat = Stat::generated(node, file.data.len() as u64);
             stat.attrs = file.attrs;
+            stat.rdev = file.rdev;
             Ok(stat)
         })
     }
@@ -251,6 +276,8 @@ impl TestFs {
         name: &[u8],
         kind: Kind,
         permissions: u32,
+        contents: &[u8],
+        rdev: Option<DeviceId>,
     ) -> Result<Node, Errno> {
         self.store.with(|store| {
             store.files.try_reserve(1).map_err(|_| errno::ENOMEM)?;
@@ -259,13 +286,18 @@ impl TestFs {
                 kind,
             };
             let mut data = Vec::new();
-            if kind == Kind::File {
-                data.try_reserve_exact(IO_CAPACITY)
-                    .map_err(|_| errno::ENOMEM)?;
-            }
+            let capacity = if kind == Kind::File {
+                IO_CAPACITY
+            } else {
+                contents.len()
+            };
+            data.try_reserve_exact(capacity)
+                .map_err(|_| errno::ENOMEM)?;
+            data.extend_from_slice(contents);
             store.files.push(File {
                 node,
                 attrs: Attributes::synthetic(permissions),
+                rdev,
                 parent,
                 name: name.to_vec(),
                 data,
@@ -323,7 +355,10 @@ impl Backend for TestFs {
     ) -> Result<Child<Delays>, Errno> {
         #[cfg(not(test))]
         assert_task_callback();
-        let child = entry(self.insert(parent.node.id, name, Kind::File, mode)?, name);
+        let child = entry(
+            self.insert(parent.node.id, name, Kind::File, mode, &[], None)?,
+            name,
+        );
         self.creates.fetch_add(1, Ordering::Relaxed);
         if child.data.deferred {
             self.delay(Some(0));
@@ -335,8 +370,83 @@ impl Backend for TestFs {
         if self.exists(parent, name)? {
             return Err(errno::EEXIST);
         }
-        self.insert(parent.node.id, name, Kind::Directory, mode)?;
+        self.insert(parent.node.id, name, Kind::Directory, mode, &[], None)?;
         Ok(())
+    }
+
+    fn check_search(&self, directory: &Inode<Self>) -> Result<(), Errno> {
+        self.metadata(directory.node)?.check_access(1)
+    }
+
+    fn symlink(&self, parent: &Inode<Self>, name: &[u8], target: &[u8]) -> Result<(), Errno> {
+        self.insert(parent.node.id, name, Kind::Symlink, 0o777, target, None)?;
+        Ok(())
+    }
+
+    fn readlink(&self, inode: &Inode<Self>) -> Result<Vec<u8>, Errno> {
+        self.store.with(|store| {
+            let file = store
+                .files
+                .get((inode.node.id - 16) as usize)
+                .ok_or(errno::EIO)?;
+            let mut target = Vec::new();
+            target
+                .try_reserve_exact(file.data.len())
+                .map_err(|_| errno::ENOMEM)?;
+            target.extend_from_slice(&file.data);
+            Ok(target)
+        })
+    }
+
+    fn mknod(
+        &self,
+        parent: &Inode<Self>,
+        name: &[u8],
+        kind: DeviceKind,
+        id: DeviceId,
+        mode: u32,
+    ) -> Result<(), Errno> {
+        self.insert(
+            parent.node.id,
+            name,
+            Kind::Device(kind),
+            mode,
+            &[],
+            Some(id),
+        )?;
+        Ok(())
+    }
+
+    fn remove(
+        &self,
+        _: &Inode<Self>,
+        _: &Dentry,
+        _: &[u8],
+        target: &Inode<Self>,
+    ) -> Result<(), Errno> {
+        self.store.with(|store| store.detach(target.node))
+    }
+
+    fn rename(
+        &self,
+        source: &Inode<Self>,
+        _: (&Dentry, &[u8]),
+        parent: &Inode<Self>,
+        (_, name): (&Dentry, &[u8]),
+        target: Option<&Inode<Self>>,
+    ) -> Result<Vec<u8>, Errno> {
+        let stored = name.to_vec();
+        let binding = name.to_vec();
+        self.store.with(|store| {
+            let index = store.mutable_index(source.node)?;
+            if let Some(target) = target {
+                store.detach(target.node)?;
+            }
+            let file = &mut store.files[index];
+            file.parent = parent.node.id;
+            file.name = stored;
+            Ok(binding)
+        })
     }
 
     fn open(
@@ -347,6 +457,12 @@ impl Backend for TestFs {
     ) -> Result<TestFile, Errno> {
         #[cfg(not(test))]
         assert_task_callback();
+        // Only devfs can supply a live device. Matching its rdev is not enough.
+        match inode.node.kind {
+            Kind::Device(_) => return Err(errno::ENOTSUP),
+            Kind::Symlink => return Err(errno::ELOOP),
+            _ => {}
+        }
         self.opens.fetch_add(1, Ordering::Relaxed);
         self.live.fetch_add(1, Ordering::Relaxed);
         let id = inode.node.id;

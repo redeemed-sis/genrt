@@ -5,11 +5,11 @@ use super::{
     process, user,
 };
 use crate::{
-    device::DeviceKind,
+    device::{DeviceId, DeviceKind},
     errno::Errno,
     fs::{
-        backend::{FileTime, SetAttr, Stat, TimeUpdate},
-        vfs::Location,
+        backend::{FileTime, OpenFlags, SetAttr, Special, Stat, TimeUpdate},
+        vfs::{Location, creation_mode},
     },
     syscall::{SYS_FACCESSAT, SYS_FCHMODAT, SYS_FCHOWNAT, SYS_FSTAT, SYS_UTIMENSAT},
 };
@@ -23,6 +23,56 @@ const S_IFREG: u32 = 0o100000;
 const S_IFDIR: u32 = 0o040000;
 const S_IFCHR: u32 = 0o020000;
 const S_IFBLK: u32 = 0o060000;
+const S_IFLNK: u32 = 0o120000;
+const S_IFMT: u32 = 0o170000;
+const S_IFIFO: u32 = 0o010000;
+const S_IFSOCK: u32 = 0o140000;
+
+pub(super) fn mknod(request: SyscallRequest) -> Result<usize, Errno> {
+    let [fd, path, raw, device, ..] = *request.args();
+    let raw = u32::try_from(raw).map_err(|_| errno::EINVAL)?;
+    let kind = raw & S_IFMT;
+    if raw & !(S_IFMT | 0o7777) != 0 || (device != 0 && !matches!(kind, S_IFCHR | S_IFBLK)) {
+        return Err(errno::EINVAL);
+    }
+    let mode = creation_mode(raw as usize, process::current_umask(None)?);
+    let path = copy_path(path)?;
+    let base = path_base(fd as isize, &path)?;
+    let entry = match kind {
+        0 | S_IFREG => {
+            // Exclusive regular creation needs neither a free FD nor an open.
+            namespace()?.resolve(
+                base,
+                &path,
+                OpenFlags {
+                    create_mode: Some(mode),
+                    exclusive: true,
+                    ..OpenFlags::default()
+                },
+            )?;
+            return Ok(0);
+        }
+        S_IFCHR | S_IFBLK => {
+            let id = DeviceId {
+                major: (device >> 32) as u32,
+                minor: device as u32,
+            };
+            if id.major == 0 {
+                return Err(errno::EINVAL);
+            }
+            let class = if kind == S_IFCHR {
+                DeviceKind::Character
+            } else {
+                DeviceKind::Block
+            };
+            Special::Device(class, id, mode)
+        }
+        S_IFIFO | S_IFSOCK => Special::Unsupported,
+        _ => return Err(errno::EINVAL),
+    };
+    namespace()?.create_special(base, &path, entry)?;
+    Ok(0)
+}
 
 #[repr(C)]
 #[derive(Default)]
@@ -61,12 +111,13 @@ impl WireStat {
         let kind = match stat.node.kind {
             Kind::Directory => S_IFDIR,
             Kind::File => S_IFREG,
+            Kind::Symlink => S_IFLNK,
             Kind::Device(DeviceKind::Character) => S_IFCHR,
             Kind::Device(DeviceKind::Block) => S_IFBLK,
         };
         let rdev = match (stat.node.kind, stat.rdev) {
             (Kind::Device(_), Some(id)) => u64::from(id.major) << 32 | u64::from(id.minor),
-            (Kind::Directory | Kind::File, None) => 0,
+            (Kind::Directory | Kind::File | Kind::Symlink, None) => 0,
             _ => return Err(errno::EIO),
         };
         Ok(Self {

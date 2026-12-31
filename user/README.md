@@ -62,6 +62,7 @@ Plain listings still print one name per line. For example:
 Columns are type and mode, link count, numeric uid and gid, logical bytes,
 UTC modification time and name. Zero or unavailable time prints as `-`.
 Character and block devices show `c` or `b` and `major,minor` instead of bytes.
+Symbolic links show `l` and the length of the stored target, not its contents.
 Errors go to stderr; a failed entry or operand does not suppress later
 operands and the command returns nonzero. Long listings use `fstatat` on
 the actual directory, not cwd plus reconstructed pathnames.

@@ -85,6 +85,43 @@ Only the public path buffer count includes the trailing NUL. These bounds
 do not imply every spelling is legal or every new path fits after prefixing
 the directory's current absolute name.
 
+### Symbolic links and special nodes
+
+The [walker](vfs.rs) retains the containing directory and link inode
+during a backend read. Relative targets start there, not at cwd. Absolute
+targets restart at the namespace root. Append the remaining input including
+its leading slash, then continue the same iterative walk. This preserves
+mount crossings, search checks, `..` and directory requirements. At most
+40 links are followed per walk (`ELOOP`); each expanded target plus pending
+suffix must fit 4096 bytes (`ENAMETOOLONG`). No recursive link traversal.
+
+| Operation | Final symbolic link |
+| --- | --- |
+| open, stat, access, chdir, truncate, execve, realpath | Follow, including for a canonical result |
+| O_CREAT | Follow; a missing target may be created |
+| O_CREAT with O_EXCL | EEXIST, including a dangling link |
+| O_NOFOLLOW without exclusive creation | ELOOP |
+| lstat, readlink, lchown, AT_SYMLINK_NOFOLLOW metadata calls | Inspect or update the link inode itself |
+| chmod, chown, utimensat without no-follow | Follow |
+| unlink and both names of rename | Resolve parents only; remove, move or replace the named entry |
+
+Intermediate links are followed. A trailing slash during lookup requires
+a directory, so even `lstat("link/")` follows a directory link. Removing
+or renaming a link with a trailing slash does not operate on its target.
+Open descriptors always continue to identify their pinned objects.
+
+| Creation in an otherwise valid, absent slot | Regular mknod | symlink | Character/block mknod |
+| --- | --- | --- | --- |
+| ramfs, devfs, procfs, read-only FAT | EROFS | EROFS | EROFS |
+| Writable FAT32 | Exclusive regular creation | ENOTSUP | ENOTSUP |
+| Mutable testfs | Exclusive regular creation | Verbatim target | Metadata only |
+
+Device nodes on testfs never open a driver (`ENOTSUP`) or supply a block
+view, even for an existing devfs number. Only devfs registrations expose
+hardware. FIFO and socket requests are unsupported. No FAT sidecar files.
+The fixture keeps detached slots until unmount to preserve pinned identities.
+See [ADR-0120](../../../memory/decisions/ADR-0120-symbolic-links-and-special-nodes.md).
+
 ### Canonical paths
 
 [`realpath`](vfs.rs) uses the same component walk and directory search
@@ -319,7 +356,8 @@ EACCES. These are advisory checks, not authorization for later I/O or exec.
   Preferred I/O is one cluster. Count the allocated chain in 512-byte units,
   including directories and preallocation, in constant space under the
   volume lease. Bad or cyclic chains fail with EIO.
-- Device nodes report the devfs mount in `st_dev`, their local number in
+- Symbolic links report S_IFLNK and the target byte length, excluding NUL.
+- Device nodes report the containing mount in `st_dev`, their local number in
   `st_ino`, and their 32:32 major/minor in `st_rdev`. Storage nodes expose
   byte capacity and a preferred I/O size of 512; other devices have zero
   size. Both classes have zero allocated filesystem blocks.
@@ -519,8 +557,8 @@ for descriptor readiness. [ADR-0109](../../../memory/decisions/ADR-0109-devfs-ua
 retires raw UART open (28).
 
 [UMASK (43)](../../../memory/decisions/ADR-0110-file-creation-mask.md) exchanges
-the process creation mask. OPENAT with O_CREAT and MKDIRAT snapshot it before
-lookup. VFS passes the effective mode to the backend only on creation, never
+the process creation mask. OPENAT with O_CREAT, MKDIRAT and MKNODAT
+snapshot it before lookup. VFS passes the effective mode only on creation, never
 as a permission update on reopen, append or truncate. FAT32 keeps its
 synthetic modes; the writable test filesystem records the actual mode.
 
@@ -603,7 +641,7 @@ Its backend, fixtures, and protocol markers are test-only. Ordinary userspace,
 shell, SMP, and release checks continue to exercise the production ramfs root.
 
 The Pi SDHOST backend uses these same interfaces without FAT/VFS special cases.
-Forced unmount, links, credential enforcement, arbitrary Unix permissions,
+Forced unmount, hard links, credential enforcement, arbitrary Unix permissions,
 termios and a page cache remain separate work.
 
 See [ADR-0062](../../../memory/decisions/ADR-0062-mount-aware-vfs-and-shared-open-descriptions.md)

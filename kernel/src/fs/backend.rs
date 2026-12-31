@@ -26,8 +26,18 @@ pub(crate) struct Node {
 pub(crate) enum Kind {
     File,
     Directory,
+    /// An inode with an immutable, uninterpreted target pathname.
+    Symlink,
     /// Special node; the class is also available during directory enumeration.
     Device(crate::device::DeviceKind),
+}
+
+/// Non-regular entries are never created by opening a file. Device numbers
+/// describe metadata only and are not capabilities to open a driver.
+pub(super) enum Special<'a> {
+    Symlink(&'a [u8]),
+    Device(crate::device::DeviceKind, crate::device::DeviceId, u32),
+    Unsupported,
 }
 
 /// A normalized Unix timestamp; explicit file dates may precede 1970.
@@ -194,6 +204,8 @@ pub(crate) struct OpenFlags {
     pub(crate) create_mode: Option<u32>,
     /// Fail if the final name exists; valid only with create.
     pub(crate) exclusive: bool,
+    /// Reject a symbolic link as the final component of an open.
+    pub(crate) no_follow: bool,
     /// Truncate after successful open.
     pub(crate) truncate: bool,
     /// Select EOF and perform each write atomically across all opens.
@@ -282,6 +294,24 @@ pub(super) trait Backend: Send + Sync + Sized + 'static {
         _mode: u32,
     ) -> Result<Child<Self::InodeData>, Errno> {
         Err(errno::EROFS)
+    }
+    // Called after exclusive admission on a writable filesystem.
+    fn symlink(&self, _parent: &Inode<Self>, _name: &[u8], _target: &[u8]) -> Result<(), Errno> {
+        Err(errno::ENOTSUP)
+    }
+    fn mknod(
+        &self,
+        _parent: &Inode<Self>,
+        _name: &[u8],
+        _kind: crate::device::DeviceKind,
+        _id: crate::device::DeviceId,
+        _mode: u32,
+    ) -> Result<(), Errno> {
+        Err(errno::ENOTSUP)
+    }
+    // Return the pinned inode's target even if the name has been replaced.
+    fn readlink(&self, _inode: &Inode<Self>) -> Result<Vec<u8>, Errno> {
+        Err(errno::EINVAL)
     }
     /// Create a directory with the VFS-masked mode.
     fn mkdir(

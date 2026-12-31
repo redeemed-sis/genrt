@@ -35,6 +35,8 @@ pub const ENAMETOOLONG: Errno = 36;
 pub const ENOSYS: Errno = 38;
 /// An empty directory was required for removal.
 pub const ENOTEMPTY: Errno = 39;
+/// Too many symbolic link expansions or an O_NOFOLLOW final link.
+pub const ELOOP: Errno = 40;
 /// A checked arithmetic conversion cannot be represented by the target type.
 pub const EOVERFLOW: Errno = 75;
 pub const ENOTSUP: Errno = 95;

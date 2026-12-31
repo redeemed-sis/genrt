@@ -212,8 +212,8 @@ There are no per-FD protocol timeouts. See the
 Use Picolibc's `<sys/stat.h>` for `stat`, `lstat`, `fstat`, `fstatat`,
 `struct stat` and the file-type/mode macros. Use `<unistd.h>` for `access`,
 `faccessat`, F_OK and R_OK/W_OK/X_OK. Include `<fcntl.h>` for AT_FDCWD,
-AT_SYMLINK_NOFOLLOW (fstatat) and AT_EACCESS (faccessat). There are no
-symlinks or distinct effective credentials yet. All six calls return 0
+AT_SYMLINK_NOFOLLOW (fstatat) and AT_EACCESS (faccessat). Real and
+effective credentials still coincide. All six calls return 0
 or -1 with errno set. Access checks are advisory; X_OK does not parse ELF.
 
 Use `S_ISCHR` and `S_ISBLK` to identify device nodes. For those nodes,
@@ -252,6 +252,33 @@ to preserve a field or `UTIME_NOW` to sample realtime; both selectors
 ignore `tv_sec`. A null times pointer sets both to one sample. Until
 realtime reaches 1980, asking FAT32 for the current time fails with
 EOVERFLOW. See [filesystem capabilities](../../../kernel/src/fs/README.md#metadata-updates).
+
+## Links and nodes
+
+| Number | Raw name | Arguments in x0 through x3, in order |
+| --- | --- | --- |
+| 55 | SYMLINKAT | target bytes as C string, dirfd, new path |
+| 56 | READLINKAT | dirfd, path, output, capacity |
+| 57 | MKNODAT | dirfd, path, mode with type, device number |
+
+Include `<unistd.h>` for symlink, symlinkat, readlink and readlinkat.
+Include `<sys/stat.h>` for mknod and mknodat, `<sys/sysmacros.h>` for
+makedev. Path-only wrappers supply AT_FDCWD. Absolute paths ignore dirfd.
+Creation is exclusive and returns zero. Reading returns the copied byte
+count, **without** NUL. Errors are negative in the raw ABI and -1 with
+errno in C.
+
+Targets may be dangling. An empty target gives ENOENT. A zero output size
+or a non-link gives EINVAL; inaccessible user storage gives EFAULT.
+O_NOFOLLOW (raw octal 0400000) rejects a final link. Raw ELOOP (40)
+translates to Picolibc ELOOP (92). GETDENTS64 uses type 10 for DT_LNK.
+
+Mode type zero or S_IFREG requests a regular file. S_IFCHR and S_IFBLK
+take a 32:32 major/minor pair with nonzero major. Other types require a
+zero device argument. S_IFIFO and S_IFSOCK are unsupported; unknown
+bits, directory/link types and invalid device arguments give EINVAL.
+Creation permissions use the caller's umask. A link itself starts at
+0777 on testfs. See [per-backend support and lookup rules](../../../kernel/src/fs/README.md#symbolic-links-and-special-nodes).
 
 ## Directory streams and relative operations
 
@@ -317,7 +344,8 @@ takes the mask in x0, stores only `mask & 0777` and returns the previous
 mask in x0. Init starts with `0022`. Fork copies it and exec preserves it.
 `umask(0)` clears the mask as well as returning its old value.
 
-The kernel masks OPENAT's x3 for O_CREAT and MKDIRAT's x2. With `0022`,
+The kernel masks OPENAT's x3 for O_CREAT and the permission bits in x2
+for MKDIRAT and MKNODAT. With `0022`,
 file mode `0666` becomes `0644` and directory mode `0777` becomes `0755`.
 Existing files are unaffected. FAT32 does not store Unix permission bits.
 

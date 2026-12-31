@@ -35,7 +35,8 @@ STAT_FIELD(st_mtim, 88, struct timespec);
 STAT_FIELD(st_ctim, 104, struct timespec);
 #undef STAT_FIELD
 _Static_assert(S_IFREG == 0100000 && S_IFDIR == 0040000 && S_IFCHR == 0020000
-               && S_IFBLK == 0060000, "types");
+               && S_IFBLK == 0060000 && S_IFLNK == 0120000 && S_IFIFO == 0010000
+               && S_IFSOCK == 0140000 && S_IFMT == 0170000, "types");
 _Static_assert(major(makedev(UINT32_MAX, 7)) == UINT32_MAX
                && minor(makedev(7, UINT32_MAX)) == UINT32_MAX, "device numbers");
 _Static_assert(F_OK == 0 && R_OK == 4 && W_OK == 2 && X_OK == 1, "access ABI");
@@ -192,6 +193,31 @@ int umount(const char *target) {
 
 int genrt_umount_source(const char *target, const char *source) {
     return (int)genrt_syscall2(SYS_UMOUNT, (long)target, (long)source);
+}
+
+int symlinkat(const char *target, int fd, const char *path) {
+    return genrt_result(genrt_syscall3(SYS_SYMLINKAT, (long)target, raw_dirfd(fd), (long)path));
+}
+
+int symlink(const char *target, const char *path) {
+    return symlinkat(target, AT_FDCWD, path);
+}
+
+ssize_t readlinkat(int fd, const char *path, char *out, size_t capacity) {
+    return genrt_result(genrt_syscall4(SYS_READLINKAT, raw_dirfd(fd), (long)path,
+                                      (long)out, capacity));
+}
+
+ssize_t readlink(const char *path, char *out, size_t capacity) {
+    return readlinkat(AT_FDCWD, path, out, capacity);
+}
+
+int mknodat(int fd, const char *path, mode_t mode, dev_t device) {
+    return genrt_result(genrt_syscall4(SYS_MKNODAT, raw_dirfd(fd), (long)path, mode, device));
+}
+
+int mknod(const char *path, mode_t mode, dev_t device) {
+    return mknodat(AT_FDCWD, path, mode, device);
 }
 
 int renameat(int oldfd, const char *oldpath, int newfd, const char *newpath) {

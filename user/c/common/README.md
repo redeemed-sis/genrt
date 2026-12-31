@@ -114,7 +114,9 @@ and `file/..` or `file/` with `ENOTDIR` for a regular file. An empty path
 or a result [hidden by a mount](../../../kernel/src/fs/README.md#canonical-paths)
 also gives `ENOENT`. A denied directory search gives `EACCES`. Oversized
 input, components or output give `ENAMETOOLONG`, never a truncated name.
-Symbolic links are not supported.
+The VFS follows symbolic links, including relative targets across mount
+boundaries. It reports ELOOP after 40 expansions. Use [readlink](../aarch64/README.md#links-and-nodes)
+to read the stored spelling instead of the resolved path.
 
 ## Terminal identification
 
@@ -176,7 +178,7 @@ See the [raw ABI and supported objects](../aarch64/README.md#descriptor-readines
 
 Use Picolibc's `<dirent.h>`. [directory.c](directory.c) allocates DIR once
 and refills its 512-byte buffer with getdents64. It converts raw types
-2/4/6/8 to DT_CHR/DT_DIR/DT_BLK/DT_REG, validates each record and returns a stream-local
+2/4/6/8/10 to DT_CHR/DT_DIR/DT_BLK/DT_REG/DT_LNK, validates each record and returns a stream-local
 dirent. The next readdir may overwrite it. Set errno to zero before readdir:
 NULL with unchanged errno indicates EOF; errors set errno. Names are not
 truncated and do not hold children open.

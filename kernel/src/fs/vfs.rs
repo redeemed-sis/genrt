@@ -1,6 +1,6 @@
 //! Bounded mount topology. Locations pair a filesystem-local binding with its mount.
 use super::{
-    backend::{Backend, FileOps, Kind, NAME_MAX, Node, OpenFlags, SetAttr, Stat},
+    backend::{Backend, FileOps, Kind, NAME_MAX, Node, OpenFlags, SetAttr, Special, Stat},
     inode::{Dentry, Link, Rename, build_path},
 };
 use crate::{
@@ -12,6 +12,13 @@ use alloc::{boxed::Box, sync::Arc, vec::Vec};
 
 // Permanent /dev and /proc plus sixteen reusable runtime mount slots.
 const MAX_MOUNTS: usize = 2 + 16;
+const MAX_SYMLINKS: usize = 40;
+
+enum FinalLink {
+    Follow,
+    Return,
+    Reject,
+}
 
 mod table;
 use table::{MountTable, Source};
@@ -86,6 +93,9 @@ impl Location {
     }
     pub(super) fn stat(&self) -> Result<Stat, Errno> {
         self.dentry.inode.stat()
+    }
+    pub(super) fn readlink(&self) -> Result<Vec<u8>, Errno> {
+        self.dentry.inode.readlink()
     }
     pub(super) fn setattr(&self, change: SetAttr) -> Result<(), Errno> {
         self.dentry.inode.setattr(change)
@@ -270,19 +280,23 @@ impl Namespace {
         input: &[u8],
         flags: OpenFlags,
     ) -> Result<(Location, bool), Errno> {
-        self.walk(cwd, input, flags, false)
+        let last = if flags.no_follow {
+            FinalLink::Reject
+        } else {
+            FinalLink::Follow
+        };
+        self.walk(cwd, input, flags, false, last, 0)
     }
 
     /// Advisory queries check each visited directory, including before '..'.
     /// Do not turn these checks into authorization for ordinary operations.
     pub(super) fn resolve_query(&self, base: Location, path: &[u8]) -> Result<Location, Errno> {
-        // No backend has symbolic links yet. When links are added, only
-        // the following query may dereference a final link here.
-        self.resolve_nofollow(base, path)
+        self.walk(base, path, OpenFlags::default(), true, FinalLink::Follow, 0)
+            .map(|(location, _)| location)
     }
 
     pub(super) fn resolve_nofollow(&self, base: Location, path: &[u8]) -> Result<Location, Errno> {
-        self.walk(base, path, OpenFlags::default(), true)
+        self.walk(base, path, OpenFlags::default(), true, FinalLink::Return, 0)
             .map(|(location, _)| location)
     }
 
@@ -324,6 +338,8 @@ impl Namespace {
         input: &[u8],
         flags: OpenFlags,
         check_search: bool,
+        final_link: FinalLink,
+        reserved_suffix: usize,
     ) -> Result<(Location, bool), Errno> {
         if input.is_empty() {
             return Err(errno::ENOENT);
@@ -342,22 +358,36 @@ impl Namespace {
         } else {
             cwd
         };
-        let last = input.split(|b| *b == b'/').rfind(|c| !c.is_empty());
-
-        let require_directory = input.ends_with(b"/") || matches!(last, Some(b"." | b".."));
         let snapshot = self.mounts.lock().crossings();
-        let mut created = false;
-        let mut parts = input
-            .split(|b| *b == b'/')
-            .filter(|part| !part.is_empty())
-            .peekable();
-        while let Some(name) = parts.next() {
+        let mut remaining = input;
+        let mut expanded;
+        let mut followed = 0;
+        loop {
             if current.node().kind != Kind::Directory {
                 return Err(errno::ENOTDIR);
             }
-            if check_search {
+            // A terminal ".." names the parent without searching it. A
+            // remaining slash, by contrast, still requires a search.
+            if check_search && !remaining.is_empty() {
                 current.dentry.inode.check_search()?;
             }
+            while let Some(rest) = remaining.strip_prefix(b"/") {
+                remaining = rest;
+            }
+            if remaining.is_empty() {
+                // Root, a trailing slash, or a terminal "." or "..".
+                return if flags.exclusive {
+                    Err(errno::EEXIST)
+                } else {
+                    Ok((current, false))
+                };
+            }
+            let end = remaining
+                .iter()
+                .position(|&b| b == b'/')
+                .unwrap_or(remaining.len());
+            let (name, tail) = remaining.split_at(end);
+            remaining = tail;
             match name {
                 b"." => continue,
                 b".." => {
@@ -371,16 +401,14 @@ impl Namespace {
             if name.len() > NAME_MAX {
                 return Err(errno::ENAMETOOLONG);
             }
-            let mode = flags
-                .create_mode
-                .filter(|_| !require_directory && parts.peek().is_none());
+            let mode = flags.create_mode.filter(|_| tail.is_empty());
             let lookup = || {
                 current
                     .dentry
                     .inode
                     .child(&current.dentry, name, mode, flags.exclusive)
             };
-            let (dentry, new_file) = if mode.is_some() {
+            let (dentry, created) = if mode.is_some() {
                 current.mount.topology.with(|_| {
                     current.child_length(name)?;
                     lookup()
@@ -388,8 +416,51 @@ impl Namespace {
             } else {
                 lookup()?
             };
-            created = new_file;
+
+            if dentry.inode.node().kind == Kind::Symlink {
+                if tail.is_empty() {
+                    match final_link {
+                        FinalLink::Return => {
+                            return Ok((
+                                Location {
+                                    mount: current.mount,
+                                    dentry,
+                                },
+                                false,
+                            ));
+                        }
+                        FinalLink::Reject => return Err(errno::ELOOP),
+                        FinalLink::Follow => {}
+                    }
+                }
+                if followed == MAX_SYMLINKS {
+                    return Err(errno::ELOOP);
+                }
+                followed += 1;
+                // Keep the containing directory and inode pinned across the
+                // read. The unconsumed suffix includes its leading slash.
+                let mut target = dentry.inode.readlink()?;
+                drop(dentry); // Before an absolute target releases the mount.
+                if target.is_empty() || target.contains(&0) {
+                    return Err(errno::EIO);
+                }
+                if target.len() + tail.len() + reserved_suffix > GENRT_PATH_MAX {
+                    return Err(errno::ENAMETOOLONG);
+                }
+                if target.starts_with(b"/") {
+                    current = self.root();
+                }
+                target
+                    .try_reserve_exact(tail.len())
+                    .map_err(|_| errno::ENOMEM)?;
+                target.extend_from_slice(tail);
+                expanded = target;
+                remaining = &expanded;
+                continue;
+            }
+
             current = if let Some(id) = snapshot.covering(&current, dentry.inode.node()) {
+                drop(dentry);
                 self.mounts.lock().enter(id)?
             } else {
                 Location {
@@ -397,19 +468,39 @@ impl Namespace {
                     dentry,
                 }
             };
-        }
-        if require_directory {
-            if current.node().kind != Kind::Directory {
-                return Err(errno::ENOTDIR);
-            }
-            if check_search && input.ends_with(b"/") {
-                current.dentry.inode.check_search()?;
-            }
-            if flags.exclusive {
-                return Err(errno::EEXIST);
+            if tail.is_empty() {
+                return Ok((current, created));
             }
         }
-        Ok((current, created))
+    }
+
+    pub(super) fn create_special(
+        &self,
+        base: Location,
+        path: &[u8],
+        entry: Special<'_>,
+    ) -> Result<(), Errno> {
+        if let Special::Symlink(target) = &entry {
+            if target.is_empty() {
+                return Err(errno::ENOENT);
+            }
+            if target.len() > GENRT_PATH_MAX {
+                return Err(errno::ENAMETOOLONG);
+            }
+            if target.contains(&0) {
+                return Err(errno::EINVAL);
+            }
+        }
+        if path.ends_with(b"/") {
+            // A directory is required. Resolve it without creating anything.
+            self.resolve(base, path, OpenFlags::default())?;
+            return Err(errno::EEXIST);
+        }
+        let (parent, name) = self.parent_of(base, path, true)?;
+        parent.mount.topology.with(|_| {
+            parent.child_length(name)?;
+            parent.dentry.inode.create_special(name, entry)
+        })
     }
 
     fn parent_of<'a>(
@@ -440,10 +531,15 @@ impl Namespace {
             return Err(errno::ENAMETOOLONG);
         }
 
-        let parent = self.resolve(
+        // The last name and its trailing slashes are not traversed, but
+        // still count against every intermediate link expansion.
+        let (parent, _) = self.walk(
             cwd,
             if split == 0 { b"." } else { &path[..split] },
             OpenFlags::default(),
+            false,
+            FinalLink::Follow,
+            path.len() - split,
         )?;
         Ok((parent, name))
     }

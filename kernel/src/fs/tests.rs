@@ -558,6 +558,51 @@ fn unsuccessful_copy_rolls_back_file_and_directory_positions() {
 }
 
 #[test]
+fn link_target_is_pinned_across_replacement_and_mount_crossings() {
+    let (ns, _, _) = fixture();
+    let link = |name: &[u8], target: &[u8]| {
+        ns.create_special(ns.root(), name, Special::Symlink(target))
+            .unwrap()
+    };
+    link(b"/m/alias", b"sub/seed");
+    let old = ns.resolve_nofollow(ns.root(), b"/m/alias").unwrap();
+    link(b"/m/new", b"../n/sub");
+    ns.rename(ns.root(), b"/m/new", ns.root(), b"/m/alias")
+        .unwrap();
+    assert_eq!(old.readlink().unwrap(), b"sub/seed");
+    assert_eq!(old.stat().unwrap().attrs.links, 0);
+    assert_eq!(
+        ns.realpath(ns.root(), b"/m/alias/seed").unwrap(),
+        b"/n/sub/seed"
+    );
+    assert_eq!(ns.realpath(ns.root(), b"/m/alias/../..").unwrap(), b"/");
+    assert_eq!(
+        read(open(&ns, b"/m/sub/seed", flags()), 16, true),
+        b"seed:a\n"
+    );
+}
+
+#[test]
+fn link_expansion_bounds_include_the_unconsumed_suffix() {
+    let (ns, _, _) = fixture();
+    let target = vec![b'/'; crate::config::GENRT_PATH_MAX - 1];
+    ns.create_special(ns.root(), b"/m/root", Special::Symlink(&target))
+        .unwrap();
+    assert_eq!(ns.realpath(ns.root(), b"/m/root").unwrap(), b"/");
+    assert_eq!(
+        ns.realpath(ns.root(), b"/m/root/x"),
+        Err(errno::ENAMETOOLONG)
+    );
+    assert_eq!(
+        ns.create_special(ns.root(), b"/m/root/x", Special::Symlink(b"target")),
+        Err(errno::ENAMETOOLONG)
+    );
+    ns.create_special(ns.root(), b"/m/self", Special::Symlink(b"self"))
+        .unwrap();
+    assert_eq!(ns.realpath(ns.root(), b"/m/self"), Err(errno::ELOOP));
+}
+
+#[test]
 fn umask_applies_to_new_entries_only() {
     use super::vfs::{MutationKind, creation_mode};
 

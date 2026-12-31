@@ -83,4 +83,9 @@ subject = "poll"
 [[steps]]
 action = "expect_case"
 producer = "vfs-supervisor"
+subject = "links-and-nodes"
+
+[[steps]]
+action = "expect_case"
+producer = "vfs-supervisor"
 subject = "unmount-rollback"

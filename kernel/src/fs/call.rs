@@ -33,7 +33,9 @@ mod tests;
 fn prepare_open_flags(raw: usize, mode: usize) -> Result<OpenFlags, Errno> {
     const O_CREAT: usize = 0o100;
     const O_EXCL: usize = 0o200;
-    const ALLOWED: usize = 3 | O_CREAT | O_EXCL | 0o1000 | O_APPEND | O_NONBLOCK | 0o200000;
+    const O_NOFOLLOW: usize = 0o400000;
+    const ALLOWED: usize =
+        3 | O_CREAT | O_EXCL | 0o1000 | O_APPEND | O_NONBLOCK | 0o200000 | O_NOFOLLOW;
     if raw & !ALLOWED != 0 || raw & 3 == 3 || raw & O_EXCL != 0 && raw & O_CREAT == 0 {
         return Err(errno::EINVAL);
     }
@@ -43,6 +45,7 @@ fn prepare_open_flags(raw: usize, mode: usize) -> Result<OpenFlags, Errno> {
         write: raw & 3 != 0,
         create_mode: (raw & O_CREAT != 0).then(|| creation_mode(mode, mask)),
         exclusive: raw & O_EXCL != 0,
+        no_follow: raw & O_NOFOLLOW != 0,
         truncate: raw & 0o1000 != 0,
         append: raw & O_APPEND != 0,
         nonblock: raw & O_NONBLOCK != 0,
@@ -129,6 +132,27 @@ fn execute(context: &mut ActiveContext<'_>, request: SyscallRequest) -> Result<u
     match request.number() {
         SYS_FSTAT | SYS_FSTATAT | SYS_FACCESSAT => metadata::query(request),
         SYS_FCHMODAT | SYS_FCHOWNAT | SYS_UTIMENSAT => metadata::update(request),
+        SYS_MKNODAT => metadata::mknod(request),
+        SYS_SYMLINKAT => {
+            let target = copy_path(request.arg(0))?;
+            let path = copy_path(request.arg(2))?;
+            let base = path_base(request.arg(1) as isize, &path)?;
+            namespace()?.create_special(base, &path, super::backend::Special::Symlink(&target))?;
+            Ok(0)
+        }
+        SYS_READLINKAT => {
+            let [fd, path, out, capacity, ..] = *request.args();
+            if capacity == 0 {
+                return Err(errno::EINVAL);
+            }
+            let path = copy_path(path)?;
+            let base = path_base(fd as isize, &path)?;
+            let target = namespace()?.resolve_nofollow(base, &path)?.readlink()?;
+            let len = capacity.min(target.len());
+            let _copy = PreemptGuard::enter();
+            user::copy_to_user(out, &target[..len]).map_err(copy_errno)?;
+            Ok(len)
+        }
         SYS_PATHCONF => pathconf(request),
         SYS_GETCWD => {
             let cwd = process::current_cwd_dir()?.path()?;
@@ -191,7 +215,7 @@ fn execute(context: &mut ActiveContext<'_>, request: SyscallRequest) -> Result<u
                 )?;
                 match location.node().kind {
                     Kind::Directory => return Err(errno::EISDIR),
-                    Kind::Device(_) => return Err(errno::EINVAL),
+                    Kind::Device(_) | Kind::Symlink => return Err(errno::EINVAL),
                     Kind::File => {}
                 }
                 location

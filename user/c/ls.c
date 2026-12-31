@@ -18,6 +18,7 @@ static int print_long(const char *name, const struct stat *st) {
     if (S_ISDIR(mode)) bits[0] = 'd';
     if (S_ISCHR(mode)) bits[0] = 'c';
     if (S_ISBLK(mode)) bits[0] = 'b';
+    if (S_ISLNK(mode)) bits[0] = 'l';
     for (int i = 0; i < 9; i++) {
         if (mode & (0400 >> i)) bits[i + 1] = "rwx"[i % 3];
     }

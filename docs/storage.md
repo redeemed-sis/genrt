@@ -364,6 +364,11 @@ On writable FAT32, programs can switch a file between 0644 and 0444 with
 by copying a file to FAT. To preserve timestamps, apply them **after** the
 last write, then sync. See the [backend matrix](../kernel/src/fs/README.md#metadata-updates).
 
+On writable FAT32, `mknod` can create a regular file. Attempts to preserve
+a [symbolic link or device node](../kernel/src/fs/README.md#symbolic-links-and-special-nodes)
+as such return `ENOTSUP` without creating a placeholder. A read-only
+mount rejects creation with `EROFS`.
+
 The shell can inspect mounted files with `ls` and `cat`, and redirect external
 commands' stdout. This example assumes the default DATA mount succeeded:
 
@@ -723,8 +728,8 @@ See [ADR-0102](../memory/decisions/ADR-0102-file-lifecycle.md).
   are rejected with `ENOTSUP`: the pinned library always reads the first FAT
   and updates every copy. Legacy non-ASCII OEM short names without
   an LFN are unsupported; UTF-8 long names use the library's Unicode handling.
-  No GPT/extended partitions, forced unmount, page cache, permissions, links,
-  journal or crash-consistency recovery is added.
+  No GPT/extended partitions, forced unmount, page cache, arbitrary Unix
+  permissions, hard links, journal or crash-consistency recovery is added.
 
 Storage operations are outside RT benchmark measurement. IRQ/scheduler/timer
 paths allocate nothing and do not wait on the disk. Polling is confined to
