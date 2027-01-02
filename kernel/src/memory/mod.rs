@@ -5,6 +5,8 @@ use crate::sync::{OncePublication, SpinLock};
 mod frame_alloc;
 pub mod kernel_heap;
 mod map;
+#[cfg_attr(not(test), allow(dead_code))] // Shared backing for tmpfs and VM mappings.
+pub(crate) mod page_store;
 mod types;
 pub mod user;
 pub mod vm;

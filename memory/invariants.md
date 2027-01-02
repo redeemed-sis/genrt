@@ -97,6 +97,10 @@ Changes that invalidate one require architecture review and an ADR.
 ## Memory ownership
 
 - The frame allocator owns physical frames and does not imply a virtual alias.
+- Shared frames belong to one `PageStore`, not an FD or page table. A pin
+  prevents truncating any part of a covered page, not concurrent byte access.
+  Release pins in task context only after invalidating their translations.
+  Never form exclusive Rust references to bytes writable through a mapping.
 - Boot-discovered memory metadata is immutable after initialization. Runtime
   frame free-list mutation is serialized, and no protected reference escapes
   the allocator guard.

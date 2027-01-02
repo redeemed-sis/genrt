@@ -86,6 +86,10 @@ accepted ADRs remain authoritative when details differ.
 
 - The physical frame allocator is generic kernel code and returns physical
   frame ranges.
+- [PageStore](../kernel/src/memory/README.md#shared-page-storage) owns sparse
+  shared backing with a caller-provided byte budget, atomic append and
+  splittable range pins. It has host coverage but no filesystem or userspace
+  mapping consumer yet. See [ADR-0122](decisions/ADR-0122-page-store.md).
 - A fixed 16 MiB bootstrap heap is allocated from physical frames and exposed
   through the high direct map.
 - Heap allocation is permitted during bootstrap and thread context. The heap and

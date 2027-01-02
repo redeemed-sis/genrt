@@ -27,6 +27,47 @@ that lock, then zeroing/copying happens after release. Boot-discovered regions
 and the heap range use Release/Acquire immutable publication and can be read
 without holding the allocator lock.
 
+## Shared page storage
+
+Each [PageStore](page_store.rs) is a sparse byte sequence. Keep one
+`Arc<PageStore>` per object, independent of paths, opens and address spaces.
+Construct with `PageStore::new(budget)` and share the same `Arc<Budget>`
+between objects drawing from one pool. This is kernel infrastructure, not
+a mount, a mapping syscall or a replacement for `ProgramBreak`.
+
+| Operation | Contract |
+| --- | --- |
+| `read(offset, out)` | Copies up to EOF, returns a count and leaves the rest of `out` untouched. Holes read as zero without allocation. |
+| `write(offset, data)` | Returns the end offset. Allocates only missing pages intersecting nonempty input. A gap stays sparse. |
+| `append(data)` | Chooses EOF, writes and returns this append's end offset in one operation across all opens. |
+| `resize(len)` | Growth leaves holes. Shrink clears the last retained tail and frees discarded frames. `Busy` leaves the whole object unchanged. |
+| `pin(offset, len)` | Requires page-aligned start and nonzero byte length within EOF. Materializes holes and retains every touched page without changing EOF. |
+
+Kernel operations share a sleepable [slot](../sync/slot.rs). Reads and
+resident overwrites need no allocation. Writes and appends are all-or-error:
+`InvalidRange` for arithmetic or interval errors, `Quota` for budget exhaustion,
+`NoMemory` for index or frame failure. No old bytes are overwritten during
+preparation. The [budget](page_store/budget.rs) accounts once per store for
+`resident pages * PAGE_SIZE + index capacity * size_of::<Page>()`, including
+reservations in progress. It excludes allocator overhead and temporary copies
+of index metadata. Compaction is best effort; retained capacity stays charged.
+Dropping the last owner returns the frames and charge.
+
+`PagePin::frame(i)` gives the physical base of relative page `i`. It may
+sleep: obtain addresses before entering VM critical sections. No store or
+filesystem lock needs to span a page-table update. `split_off(n)` transfers
+the suffix after `n` pages without changing the backing. After invalidating
+translations, drop only the corresponding pins in task context. Unpinning
+does not discard file contents. A shrink cannot discard even part of a
+pinned page; unrelated pages can still be removed.
+
+A pin protects lifetime, not a byte snapshot. The kernel uses relaxed byte
+atomics on [pinned frames](page_store/page.rs) and ordinary copies on
+unpinned ones. Mapped writers must coordinate conflicting accesses, including
+mixed-width or non-atomic updates, with file I/O. The unused end of a mapped
+page is not protected by EOF; growth clears any gap before exposing it.
+See [ADR-0122](../../../memory/decisions/ADR-0122-page-store.md).
+
 ## Kernel mappings
 
 TTBR1 is the kernel address-space owner. Boot-owned tables establish the first

@@ -140,5 +140,6 @@ growth.
 | [0119](ADR-0119-file-metadata-updates.md) | File metadata updates | Accepted | VFS, FAT32, syscall ABI and libc | [0067](ADR-0067-resident-fat-and-canonical-file-handles.md) (clock), [0099](ADR-0099-file-metadata.md) (updates and timestamps) | [0120](ADR-0120-symbolic-links-and-special-nodes.md) (final link policy) |
 | [0120](ADR-0120-symbolic-links-and-special-nodes.md) | Symbolic links and special nodes | Accepted | VFS, syscall ABI and libc | [0099](ADR-0099-file-metadata.md), [0115](ADR-0115-realpath.md), [0119](ADR-0119-file-metadata-updates.md) (symbolic links only) | - |
 | [0121](ADR-0121-sbase.md) | Standalone sbase providers and invocation coverage | Accepted | Userspace, testing and distribution | [0085](ADR-0085-fractional-sleep.md) (parsing arithmetic) | - |
+| [0122](ADR-0122-page-store.md) | Sparse shared page storage | Accepted | Memory, frame lifetime and shared budgets | - | - |
 
 Use [`TEMPLATE.md`](TEMPLATE.md) for new decisions.
