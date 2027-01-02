@@ -67,4 +67,9 @@ subject = "direct-waits"
 [[steps]]
 action = "expect_case"
 producer = "kernel"
+subject = "keyed-waits"
+
+[[steps]]
+action = "expect_case"
+producer = "kernel"
 subject = "preemptible-waitpid"

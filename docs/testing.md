@@ -213,7 +213,9 @@ checks that tmpfs loses its marker on the same reboot that preserves FAT data.
 four CPUs before and after the stock init mounts `/dev/shm`. Two processes
 exchange mapped bytes at different addresses and through file I/O. The
 test also covers protection faults, fork, exec, unmap, unlink, quota
-rollback and final unmount.
+rollback and final unmount. The [SMP contracts](../tests/qemu/README.md)
+exercise address-based waits, including registration races, selective
+wakes, peer teardown and an SVC count for uncontended lock/unlock.
 [Host tests](../kernel/src/fs/tmpfs/tests.rs) verify quota, rollback, sparse
 tails, modes and final-close reclamation.
 See [FAT measurements](storage.md#sequential-io-measurements) for the opt-in

@@ -66,6 +66,7 @@ Changes to the image survive a reboot.
   [Scheduler design](kernel/src/sched/README.md)
 - **Processes.** Separate address spaces, static ELF loading, eager-copy
   `fork` for private pages, [shared mappings](user/c/common/README.md#shared-memory),
+  [shared-word waits](user/c/common/README.md#shared-word-waits),
   `execve` and `waitpid`. Userspace supports FP and NEON, with
   [Picolibc and TLSF](user/c/common/README.md) for the C runtime.
 - **Filesystems.** A read-only initramfs, [devfs and procfs](kernel/src/fs/README.md)

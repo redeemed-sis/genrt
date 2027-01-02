@@ -1,5 +1,6 @@
 #pragma once
 
+#include <genrt/futex.h>
 #include <stdatomic.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
@@ -67,15 +68,40 @@ static void anonymous_memory(void) {
     gtrt_pass(producer, subject);
 }
 
-/* Both sides have independent images and use different addresses. */
+/* Use one absolute deadline through notifications and registration races. */
 static int await_word(_Atomic unsigned *word, unsigned value) {
-    struct timespec now, deadline;
+    struct timespec deadline;
     if (clock_gettime(CLOCK_MONOTONIC, &deadline)) return 0;
     deadline.tv_sec += 3;
-    do {
-        if (atomic_load_explicit(word, memory_order_acquire) == value) return 1;
-    } while (!clock_gettime(CLOCK_MONOTONIC, &now) && timespec_before(&now, &deadline));
-    return 0;
+    for (;;) {
+        unsigned seen = atomic_load_explicit(word, memory_order_acquire);
+        if (seen == value) return 1;
+        if (futex_wait(word, seen, &deadline) && errno != EAGAIN) return 0;
+    }
+}
+
+static int publish_word(_Atomic unsigned *word, unsigned value) {
+    atomic_store_explicit(word, value, memory_order_release);
+    return futex_wake(word, 1) >= 0;
+}
+
+static void address_waits(void) {
+    const char *subject = "address-waits";
+    gtrt_case_start(producer, subject);
+    _Atomic unsigned *p = mmap(NULL, SHM_PAGE, SHM_RW, MAP_SHARED | MAP_ANON, -1, 0);
+    SHM_CHECK(p != MAP_FAILED);
+    struct timespec deadline = {0};
+    SHM_CHECK(futex_wait(p, 1, NULL) == -1 && errno == EAGAIN);
+    SHM_CHECK(futex_wait(p, 0, &deadline) == -1 && errno == ETIMEDOUT);
+    SHM_CHECK(futex_wake((void *)((char *)p + 1), 1) == -1 && errno == EINVAL);
+    _Atomic unsigned private_word = 0;
+    SHM_CHECK(futex_wait(&private_word, 0, NULL) == -1 && errno == EFAULT);
+    SHM_CHECK(!clock_gettime(CLOCK_MONOTONIC, &deadline));
+    deadline = timespec_add_ns(deadline, 20000000);
+    SHM_CHECK(futex_wait(p, 0, &deadline) == -1 && errno == ETIMEDOUT);
+    SHM_CHECK(!futex_wake(p, UINT32_MAX));
+    SHM_CHECK(!munmap(p, SHM_PAGE) && futex_wake(p, 1) == -1 && errno == EFAULT);
+    gtrt_pass(producer, subject);
 }
 
 static int shm_creator(void) {
@@ -84,10 +110,11 @@ static int shm_creator(void) {
     if (fd < 0 || ftruncate(fd, 2 * SHM_PAGE)) return 1;
     _Atomic unsigned *p = mmap(SHM_BASE, SHM_PAGE, SHM_RW, MAP_SHARED, fd, SHM_PAGE);
     if (p != SHM_BASE || close(fd)) return 2;
-    atomic_store_explicit(p, 1, memory_order_release);
-    if (!await_word(p, 2) || ((char *)p)[16] != 'A') return 3;
+    if (!publish_word(p, 1) || !await_word(p, 2) || ((char *)p)[16] != 'A') return 3;
     ((char *)p)[17] = 'B';
-    atomic_store_explicit(p, 3, memory_order_release);
+    /* Race notifications against registration on the peer's other VA. */
+    for (unsigned i = 3; i < 131; i += 2)
+        if (!publish_word(p, i) || !await_word(p, i + 1)) return 4;
     return 0;
 }
 
@@ -130,9 +157,11 @@ static void named_memory(void) {
     _Atomic unsigned *p = mmap(SHM_OTHER, SHM_PAGE, SHM_RW, MAP_SHARED, fd, SHM_PAGE);
     SHM_CHECK(p == SHM_OTHER && await_word(p, 1));
     SHM_CHECK(lseek(fd, SHM_PAGE + 16, SEEK_SET) == SHM_PAGE + 16 && write(fd, "A", 1) == 1);
-    atomic_store_explicit(p, 2, memory_order_release);
+    SHM_CHECK(publish_word(p, 2));
+    for (unsigned i = 3; i < 131; i += 2)
+        SHM_CHECK(await_word(p, i) && publish_word(p, i + 1));
     char byte;
-    SHM_CHECK(await_word(p, 3) && read(fd, &byte, 1) == 1 && byte == 'B'
+    SHM_CHECK(read(fd, &byte, 1) == 1 && byte == 'B'
           && wait_for_exit(child, 0));
     int ro = shm_open(SHM_NAME, O_RDONLY, 0);
     SHM_CHECK(ro >= 3 && mmap(NULL, 1, SHM_RW, MAP_SHARED, ro, 0) == MAP_FAILED

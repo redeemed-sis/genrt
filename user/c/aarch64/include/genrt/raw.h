@@ -65,6 +65,10 @@
 #define SYS_MKNODAT 57
 #define SYS_MMAP 58
 #define SYS_MUNMAP 59
+/* Aligned shared word, expected u32, absolute CLOCK_MONOTONIC timespec or NULL. */
+#define SYS_FUTEX_WAIT 60
+/* Same shared word, maximum number of successful notifications (u32). */
+#define SYS_FUTEX_WAKE 61
 /* Explicit descriptor target: fd in x0, NULL path, no other flags. */
 #define GENRT_AT_FD 0x1000
 

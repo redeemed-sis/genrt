@@ -11,12 +11,12 @@ use alloc::{collections::TryReserveError, vec::Vec};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone, Copy)]
-struct Waiters {
-    slots: [Option<WaitToken>; KERNEL_THREAD_CAPACITY],
+struct Waiters<K> {
+    slots: [Option<(WaitToken, K)>; KERNEL_THREAD_CAPACITY],
     len: usize,
 }
 
-impl Waiters {
+impl<K: Copy> Waiters<K> {
     const fn new() -> Self {
         Self {
             slots: [None; KERNEL_THREAD_CAPACITY],
@@ -24,15 +24,15 @@ impl Waiters {
         }
     }
 
-    fn push(&mut self, token: WaitToken) {
-        self.slots[self.len] = Some(token);
+    fn push(&mut self, token: WaitToken, key: K) {
+        self.slots[self.len] = Some((token, key));
         self.len += 1;
     }
 
     fn remove(&mut self, token: WaitToken) -> bool {
         if let Some(i) = self.slots[..self.len]
             .iter()
-            .position(|v| *v == Some(token))
+            .position(|v| v.is_some_and(|(t, _)| t == token))
         {
             self.slots.copy_within(i + 1..self.len, i);
             self.len -= 1;
@@ -45,17 +45,17 @@ impl Waiters {
 
 /// FIFO condition waiters. Storage covers one registration per thread.
 /// A notification grants no ownership of the resource.
-pub struct WaitQueue {
-    waiters: IrqSpinLock<Waiters>,
+pub struct WaitQueue<K = ()> {
+    waiters: IrqSpinLock<Waiters<K>>,
 }
 
-impl Default for WaitQueue {
+impl<K: Copy> Default for WaitQueue<K> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl WaitQueue {
+impl<K: Copy> WaitQueue<K> {
     /// Construct an empty queue, including in static storage.
     /// # Returns
     /// An allocation-free queue; does not block or change IRQ state.
@@ -64,7 +64,9 @@ impl WaitQueue {
             waiters: IrqSpinLock::new(Waiters::new()),
         }
     }
+}
 
+impl WaitQueue {
     /// Wait in task context without holding locks or preemption guards.
     /// # Arguments
     /// * `ready` - Bounded, nonblocking observation of synchronized owner state.
@@ -126,8 +128,8 @@ impl<'a> WaitSet<'a> {
     }
 }
 
-struct Subscriptions<'a> {
-    queues: &'a [&'a WaitQueue],
+struct Subscriptions<'a, K: Copy = ()> {
+    queues: &'a [&'a WaitQueue<K>],
     token: WaitToken,
 }
 
@@ -147,13 +149,13 @@ impl<'a> Subscriptions<'a> {
         // One active wait per thread, one slot per thread per distinct
         // queue. A winner during this loop makes later entries stale.
         for queue in queues {
-            queue.waiters.lock().push(token);
+            queue.waiters.lock().push(token, ());
         }
         Self { queues, token }
     }
 }
 
-impl Drop for Subscriptions<'_> {
+impl<K: Copy> Drop for Subscriptions<'_, K> {
     fn drop(&mut self) {
         for queue in self.queues {
             queue.waiters.lock().remove(self.token);
@@ -166,42 +168,52 @@ fn wait(queues: &[&WaitQueue], mut ready: impl FnMut() -> bool, deadline: Option
         if ready() {
             return true;
         }
-        if deadline.is_some_and(|end| time::now_counter() >= end) {
-            return false;
-        }
-        // Keep Prepared running. A producer racing the second check either
-        // published its state before it, or finds this exact registration.
-        let _irq = LocalIrqGuard::save_and_disable();
-        let prepared = sched::prepare_wait();
-        let token = prepared.token();
-        let (_subscriptions, satisfied) =
-            Subscriptions::publish_and_check(queues, token, &mut ready);
-        if satisfied {
-            // Invalidate every registration before unlinking any of them.
-            let _ = sched::cancel_wait(prepared);
-            return true;
-        }
-        if let Some(end) = deadline {
-            // A task can be preempted after the optimistic deadline check.
-            // Arbitrate with an in-flight notification on this exact wait.
-            if time::now_counter() >= end {
-                sched::complete_wait(token, WaitCause::Timeout);
-            } else {
-                time::schedule_event(end, TimedEvent::wait_deadline(token));
-            }
-        }
-        let cause = match sched::commit_wait(prepared) {
-            CommitResult::Early(cause) => cause,
-            CommitResult::Blocked(_) => sched::finish_wait(token).expect("wait not completed"),
-            CommitResult::Stale => panic!("stale wait registration"),
-        };
-        if deadline.is_some() && cause == WaitCause::Notified {
-            time::cancel_event(TimedEvent::wait_deadline(token));
-        }
-        if cause == WaitCause::Timeout {
-            return false;
+        match wait_once(deadline, |token| {
+            Subscriptions::publish_and_check(queues, token, &mut ready)
+        }) {
+            None => return true,
+            Some(WaitCause::Timeout) => return false,
+            Some(WaitCause::Notified) => continue,
         }
     }
+}
+
+// None means the condition already held. Only predicate waits retry after
+// notification; an address wait returns to its caller after one attempt.
+fn wait_once<'a, K: Copy + 'a>(
+    deadline: Option<u64>,
+    subscribe: impl FnOnce(WaitToken) -> (Subscriptions<'a, K>, bool),
+) -> Option<WaitCause> {
+    if deadline.is_some_and(|end| time::now_counter() >= end) {
+        return Some(WaitCause::Timeout);
+    }
+    let _irq = LocalIrqGuard::save_and_disable();
+    let prepared = sched::prepare_wait();
+    let token = prepared.token();
+    let (_subscriptions, satisfied) = subscribe(token);
+    if satisfied {
+        // Invalidate every registration before unlinking any of them.
+        let _ = sched::cancel_wait(prepared);
+        return None;
+    }
+    if let Some(end) = deadline {
+        // A task can be preempted after the optimistic deadline check.
+        // Arbitrate with an in-flight notification on this exact wait.
+        if time::now_counter() >= end {
+            sched::complete_wait(token, WaitCause::Timeout);
+        } else {
+            time::schedule_event(end, TimedEvent::wait_deadline(token));
+        }
+    }
+    let cause = match sched::commit_wait(prepared) {
+        CommitResult::Early(cause) => cause,
+        CommitResult::Blocked(_) => sched::finish_wait(token).expect("wait not completed"),
+        CommitResult::Stale => panic!("stale wait registration"),
+    };
+    if deadline.is_some() && cause == WaitCause::Notified {
+        time::cancel_event(TimedEvent::wait_deadline(token));
+    }
+    Some(cause)
 }
 
 impl WaitQueue {
@@ -247,11 +259,11 @@ impl WaitQueue {
             queue.len = 0;
             let token = queue.slots[0].take();
             drop(queue);
-            return token.is_some_and(notify);
+            return token.is_some_and(|(t, ())| notify(t));
         }
         let snapshot = *queue;
         drop(queue);
-        for &token in snapshot.slots[..snapshot.len].iter().flatten() {
+        for &(token, ()) in snapshot.slots[..snapshot.len].iter().flatten() {
             let claimed = self.waiters.lock().remove(token);
             if claimed && notify(token) {
                 return true;
@@ -272,7 +284,7 @@ impl WaitQueue {
         snapshot.slots[..snapshot.len]
             .iter()
             .flatten()
-            .filter(|&&t| notify(t))
+            .filter(|&&(t, ())| notify(t))
             .count()
     }
 
@@ -294,7 +306,7 @@ impl WaitQueue {
     /// True for a blocked first waiter. No nested locks or allocation.
     pub(crate) fn reader_blocked_for_test(&self) -> bool {
         let reader = self.waiters.lock().slots[0];
-        reader.is_some_and(|token| sched::blocked_for_test(token.thread()))
+        reader.is_some_and(|(token, ())| sched::blocked_for_test(token.thread()))
     }
 }
 
@@ -303,6 +315,78 @@ fn notify(token: WaitToken) -> bool {
         sched::complete_wait(token, WaitCause::Notified),
         CompletionResult::CompletedPrepared | CompletionResult::WokeBlocked
     )
+}
+
+impl<K: Copy + Eq> WaitQueue<K> {
+    /// Register once if the shared word still matches. Task context only.
+    /// # Arguments
+    /// * `key` - Stable identity borrowed from the waiting task's live mapping.
+    /// * `deadline` - Absolute counter deadline, or none for an untimed wait.
+    /// * `matches` - One non-faulting atomic load and comparison, also under lock.
+    /// # Returns
+    /// None on mismatch or the winning cause. Can block; no allocation.
+    /// # Panics
+    /// If called from IRQ or with a preemption guard held.
+    pub(crate) fn wait_if(
+        &self,
+        key: K,
+        deadline: Option<u64>,
+        matches: impl Fn() -> bool,
+    ) -> Option<WaitCause> {
+        if !matches() {
+            return None;
+        }
+        let queues = [self];
+        wait_once(deadline, |token| {
+            let mut queue = self.waiters.lock();
+            // The final comparison and insertion are indivisible to wake_n.
+            // Unlike an arbitrary readiness predicate this load cannot sleep.
+            let changed = !matches();
+            if !changed {
+                queue.push(token, key);
+            }
+            (
+                Subscriptions {
+                    queues: &queues,
+                    token,
+                },
+                changed,
+            )
+        })
+    }
+
+    /// Notify up to `count` matching wait_if registrations from a FIFO snapshot.
+    /// Subscriptions remain task-owned until the winning cause is consumed.
+    /// # Arguments
+    /// * `key` - Exact identity to select.
+    /// * `count` - Maximum successful completions.
+    /// # Returns
+    /// Notification wins. Bounded by thread capacity, no allocation or sleep.
+    pub(crate) fn wake_n(&self, key: K, count: usize) -> usize {
+        self.wake_n_with(key, count, notify)
+    }
+
+    fn wake_n_with(
+        &self,
+        key: K,
+        count: usize,
+        mut notify: impl FnMut(WaitToken) -> bool,
+    ) -> usize {
+        if count == 0 {
+            return 0;
+        }
+        // Select under the queue lock, but leave the exact tokens visible
+        // until their tasks unsubscribe. If one waker stalls before notifying,
+        // another must still be able to beat the deadline. The scheduler
+        // consumes a token only once, even across competing snapshots.
+        let snapshot = *self.waiters.lock();
+        snapshot.slots[..snapshot.len]
+            .iter()
+            .flatten()
+            .filter(|&&(token, k)| k == key && notify(token))
+            .take(count)
+            .count()
+    }
 }
 
 /// Latched completion of one operation. The owner retains the payload.
@@ -428,7 +512,7 @@ mod tests {
         assert_eq!(rx.waiters.lock().len, 1);
         assert!(rx.wake_one_with(|t| t == first));
         let tx_subscription = Subscriptions::publish(&set.queues[1..], first);
-        tx.waiters.lock().push(peer);
+        tx.waiters.lock().push(peer, ());
         assert!(tx.wake_one_with(|t| t == peer));
         drop((rx_subscription, tx_subscription));
         assert_eq!(rx.waiters.lock().len, 0);
@@ -439,7 +523,7 @@ mod tests {
         let registrations = Subscriptions::publish(&set.queues, first);
         assert!(!rx.wake_one_with(|t| {
             assert_eq!(t, first);
-            rx.waiters.lock().push(retry);
+            rx.waiters.lock().push(retry, ());
             false
         }));
         drop(registrations);
@@ -447,6 +531,41 @@ mod tests {
         assert_eq!(tx.waiters.lock().len, 0);
         assert!(set.wait_until(None, || true));
         assert!(!set.wait_until(Some(0), || false));
+    }
+
+    #[test]
+    fn keyed_wake_counts_only_matching_live_attempts_in_fifo_order() {
+        let queue = WaitQueue::new();
+        let token = |slot| {
+            WaitToken::for_profile_test(ThreadId::new(slot, 1), CpuId::from_index(0).unwrap(), 1)
+        };
+        let key = (1, 16);
+        for (i, k) in [(1, 8), key, (2, 16), key, key, key]
+            .into_iter()
+            .enumerate()
+        {
+            queue.waiters.lock().push(token(i), k);
+        }
+        let mut winners = Vec::new();
+        assert_eq!(
+            queue.wake_n_with(key, 2, |t| {
+                if t == token(1) {
+                    return false;
+                } // timeout won
+                winners.push(t);
+                true
+            }),
+            2
+        );
+        assert_eq!(winners, [token(3), token(4)]);
+        // A second waker must still see an attempt selected by a stalled
+        // first waker. Simulate the scheduler awarding it to the second.
+        let wins = queue.wake_n_with((2, 16), 1, |selected| {
+            assert_eq!(selected, token(2));
+            assert_eq!(queue.wake_n_with((2, 16), 1, |t| t == selected), 1);
+            false
+        });
+        assert_eq!(wins, 0);
     }
 
     #[test]
@@ -459,7 +578,7 @@ mod tests {
         let first = token(1, 1);
         let retry = token(2, 2);
         for t in [expired, first, token(2, 1), token(3, 1)] {
-            queue.waiters.lock().push(t);
+            queue.waiters.lock().push(t, ());
         }
         let mut winner = None;
         assert!(queue.wake_one_with(|t| {
@@ -473,7 +592,7 @@ mod tests {
         assert_eq!(
             queue.wake_all_with(|t| {
                 if t == token(2, 1) {
-                    queue.waiters.lock().push(retry);
+                    queue.waiters.lock().push(retry, ());
                 }
                 true
             }),

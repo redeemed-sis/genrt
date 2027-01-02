@@ -11,6 +11,7 @@ mod exec;
 mod fault;
 mod files;
 mod fork;
+pub(crate) mod futex;
 mod id;
 mod image;
 mod lifecycle;

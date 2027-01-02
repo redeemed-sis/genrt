@@ -283,6 +283,53 @@ Shrinking a file through a mapped page fails with `EBUSY`.
 [Placement and lifetime](../../../kernel/src/memory/README.md#dynamic-mappings)
 are per process; use offsets inside shared data and synchronize explicitly.
 
+## Shared word waits
+
+[`<genrt/futex.h>`](../include/genrt/futex.h) provides two genrt extensions.
+Use a naturally aligned 32-bit atomic in a readable `MAP_SHARED` mapping.
+Peers may map the same word at different addresses. Do not mix file I/O or
+non-atomic updates with synchronization on the same bytes.
+
+```c
+#include <errno.h>
+#include <genrt/futex.h>
+
+/* One-way publication: initialize ready to 0 before sharing. */
+int await_ready(const _Atomic uint32_t *ready, const struct timespec *end) {
+    while (!atomic_load_explicit(ready, memory_order_acquire)) {
+        if (futex_wait(ready, 0, end) < 0 && errno != EAGAIN)
+            return -1;
+    }
+    return 0;
+}
+
+int publish_ready(_Atomic uint32_t *ready) {
+    /* Finish writing the payload first. */
+    atomic_store_explicit(ready, 1, memory_order_release);
+    return futex_wake(ready, UINT32_MAX);
+}
+```
+
+`futex_wait` returns 0 on a notification, not ownership or proof of a change.
+It returns -1 with `EAGAIN` if the observed value no longer matches, or
+`ETIMEDOUT` if the absolute `CLOCK_MONOTONIC` deadline wins. Recheck the
+predicate after a notification or mismatch; reuse the original deadline.
+NULL means no deadline. `futex_wake` changes no data and returns the number
+notified, up to the supplied count. Zero wakes nobody. Both calls return
+-1 on errors; see [raw ABI](../aarch64/README.md#shared-word-waits).
+
+This example always notifies. A mutex can avoid **both** calls without
+contention by atomically distinguishing free, held and possibly contended
+states, as in the [SMP probe](../../../tests/qemu/user/wakeup_probe.c).
+An ordinary store alone never wakes a sleeper. Use a sequence counter for
+repeated transitions if cycling back to the old value would hide an event.
+
+Neither a timeout nor a quiet peer proves owner death. For crash recovery
+use a finite deadline and a supervisor that can confirm exit (for example
+by reaping its child), invalidate the old generation, repair or replace the
+object and notify surviving waiters. Peer exit alone does not wake them.
+There is no priority inheritance, robust-owner recovery or signal cancellation.
+
 ## Dynamic allocation
 
 Picolibc's `<stdlib.h>` provides `malloc`, `calloc`, `realloc`

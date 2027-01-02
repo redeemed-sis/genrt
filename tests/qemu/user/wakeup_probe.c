@@ -4,7 +4,53 @@
 #include <time.h>
 #include <unistd.h>
 #include <genrt/affinity.h>
+#include <genrt/futex.h>
+#include <sys/mman.h>
 #include <syscall.h>
+
+/* The SMP kernel counts every SVC between these mapping calls. State 0
+ * means free, 1 owned, 2 owned with potential sleepers. */
+static int uncontended_lock(void) {
+    _Atomic uint32_t *lock = mmap(NULL, sizeof(*lock), PROT_READ | PROT_WRITE,
+                                   MAP_SHARED | MAP_ANON, -1, 0);
+    if (lock == MAP_FAILED) return 1;
+    for (unsigned i = 0; i < 1024; ++i) {
+        uint32_t free = 0;
+        if (!atomic_compare_exchange_strong_explicit(lock, &free, 1, memory_order_acquire,
+                                                     memory_order_relaxed)) {
+            while (atomic_exchange_explicit(lock, 2, memory_order_acquire)) {
+                if (futex_wait(lock, 2, NULL) && errno != EAGAIN) return 1;
+            }
+        }
+        if (atomic_exchange_explicit(lock, 0, memory_order_release) == 2 &&
+            futex_wake(lock, 1) < 0) return 1;
+    }
+    return munmap(lock, sizeof(*lock));
+}
+
+/* Keep the second page as evidence that the peer's wake finished during
+ * the first page's wait. The SMP kernel gates that wake on parent block. */
+static int recycled_address(void) {
+    size_t page = GENRT_PAGE_SIZE;
+    int flags = MAP_SHARED | MAP_ANON, rw = PROT_READ | PROT_WRITE;
+    _Atomic uint32_t *p = mmap(NULL, 2 * page, rw, flags, -1, 0);
+    if (p == MAP_FAILED || sched_setforkaffinity(3)) return 1;
+    _Atomic uint32_t *ack = p + page / sizeof(*p);
+    pid_t child = fork();
+    if (child == 0) {
+        if (munmap(p, page) || mmap(p, page, rw, flags, -1, 0) != p ||
+            futex_wake(p, UINT32_MAX) != 0) _exit(1);
+        atomic_store_explicit(ack, 1, memory_order_release);
+        _exit(0);
+    }
+    struct timespec end;
+    int status;
+    if (child < 0 || clock_gettime(CLOCK_MONOTONIC, &end)) return 1;
+    end.tv_sec++;
+    return futex_wait(p, 0, &end) != -1 || errno != ETIMEDOUT ||
+           !atomic_load_explicit(ack, memory_order_acquire) ||
+           waitpid(child, &status, 0) != child || status || munmap(p, 2 * page);
+}
 
 /* The kernel coordinator is blocked on process_join. This is the only runnable
  * non-idle thread during each sleep: every wake must retain its immutable root.
@@ -15,6 +61,7 @@ int main(void) {
      * CPU1 cannot exit until an exact join. CPU2 cannot exit until wait()
      * blocks, so picking the first live child would deadlock this probe. */
     if (sched_setforkaffinity(1) == 0) {
+        if (uncontended_lock()) return 1;
         pid_t first = fork();
         if (first == 0) return 37;
         if (first < 0 || sched_setforkaffinity(2)) return 1;
@@ -33,6 +80,7 @@ int main(void) {
         if (child < 0 || waitpid(child, &status, 0) != child
             || !WIFSIGNALED(status) || WTERMSIG(status) != SIGABRT || guard != 0x12345678)
             return 1;
+        if (recycled_address()) return 1;
         /* CPU3 may only set the wall clock while CPU0 is asleep. Check
          * both the original monotonic deadline and the new calendar time
          * before entering any other blocking call. */

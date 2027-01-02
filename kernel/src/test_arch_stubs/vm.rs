@@ -117,6 +117,12 @@ extern "C" fn arch_translate_user_va(root: usize, va: usize, out: *mut usize) ->
 extern "C" fn arch_phys_to_virt(pa: usize) -> usize {
     pa
 }
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn arch_load_shared_u32(alias: usize) -> u32 {
+    // SAFETY: host VM fixtures use exclusive, aligned frame storage.
+    unsafe { (alias as *const u32).read() }
+}
 #[unsafe(no_mangle)]
 extern "C" fn arch_query_user_mapping(
     _root_pa: usize,

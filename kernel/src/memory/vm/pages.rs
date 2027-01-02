@@ -144,7 +144,7 @@ impl DataPages {
         Self { root }
     }
 
-    fn mapped_pa(&self, va: VirtAddr) -> PhysAddr {
+    pub(super) fn mapped_pa(&self, va: VirtAddr) -> PhysAddr {
         translate(self.root, va).expect("missing owned data page")
     }
 

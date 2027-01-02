@@ -6,6 +6,8 @@ Accepted
 
 Partially superseded by [ADR-0095](ADR-0095-blocking-vfs.md)
 for the temporary VFS wait exception only.
+For keyed address waits only, [ADR-0125](ADR-0125-shared-word-waits.md)
+supersedes the registration and detach-before-notify rules.
 
 ## Context
 

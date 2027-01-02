@@ -561,6 +561,7 @@ int main(int argc, char **argv) {
     secondary_monotonic_sleep();
     secondary_rtbench();
     anonymous_memory();
+    address_waits();
     tmpfs_diskless();
     named_memory();
     gtrt_done(producer, "smp-userspace-contract");

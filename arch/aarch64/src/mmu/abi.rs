@@ -6,6 +6,29 @@
 
 use core::ptr::write_volatile;
 
+/// Read a shared word in one acquire operation, including on read-only EL0 maps.
+/// # Arguments
+/// * `alias` - Aligned kernel direct-map address of the pinned word.
+/// # Returns
+/// One 32-bit sample. No allocation, blocking or change of interrupt state.
+/// # Safety
+/// The caller must keep all four bytes mapped as coherent Normal memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn arch_load_shared_u32(alias: usize) -> u32 {
+    let value;
+    // SAFETY: the aligned access stays within the pinned frame. Do not form
+    // a Rust AtomicU32 over bytes also accessible through byte-wide usercopy.
+    unsafe {
+        core::arch::asm!(
+            "ldar {value:w}, [{alias}]",
+            value = out(reg) value,
+            alias = in(reg) alias,
+            options(nostack, preserves_flags),
+        );
+    }
+    value
+}
+
 use super::hva::{
     UserMapFlags, VmError, VmFlags, activate_user_address_space, clear_user_address_space,
     create_user_address_space, destroy_user_address_space, drop_boot_identity_mapping, hva_to_phys,

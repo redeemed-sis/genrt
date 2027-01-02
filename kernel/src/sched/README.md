@@ -228,6 +228,14 @@ or process-table scan in scheduler or timer IRQ code.
   Cancel or consume the winner before removing registrations, one lock at
   a time. Reuse the sources and absolute deadline on spurious wakes.
   Single-queue waits pass one stack reference to the same algorithm.
+- [Shared-word waits](../process/futex.rs) use a single keyed FIFO, not a
+  WaitSet. Only a pinned atomic comparison runs under its queue lock before
+  insertion. The same one-attempt helper owns the timer and scheduler
+  handoff, but notification returns to EL0 instead of retrying a predicate.
+  Select matching tokens in FIFO order from a snapshot. The waiting task
+  unlinks its token; competing notifications and deadlines arbitrate in
+  the scheduler. Only successful notifications consume the wake budget.
+  See [ADR-0125](../../../memory/decisions/ADR-0125-shared-word-waits.md).
 - Publish resource changes under their own synchronization before notification.
   A wake grants no ownership. Mailbox send/receive retry the ring operation
   under its lock, preserving the original deadline if another caller wins.

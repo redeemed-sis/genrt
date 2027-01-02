@@ -422,7 +422,8 @@ pub(crate) fn commit_wait(prepared: PreparedWait) -> CommitResult {
 
 /// Attempt first-wins completion of one exact external wait token.
 ///
-/// The owner must claim the token and release its owner lock before this call.
+/// The owner must select the exact token and release its owner lock first.
+/// Keyed snapshots may overlap: only the first completion wins.
 /// The function takes short local IRQ exclusion itself, allocates nothing, and
 /// never acquires an external owner lock.
 ///

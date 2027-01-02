@@ -355,6 +355,9 @@ accepted ADRs remain authoritative when details differ.
 - [WaitSet](decisions/ADR-0108-descriptor-readiness.md) waits on several
   distinct queues with a single scheduler wait and optional absolute deadline.
   Single-queue waits share the algorithm without building a source list.
+- [Shared-word waits](decisions/ADR-0125-shared-word-waits.md) use the
+  same one-shot handoff with a fixed keyed FIFO. The [C interface](../user/c/common/README.md#shared-word-waits)
+  supports shared anonymous and tmpfs mappings across independent images.
 
 ## Processes and userspace
 

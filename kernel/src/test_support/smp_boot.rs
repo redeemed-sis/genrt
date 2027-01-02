@@ -50,6 +50,7 @@ scenario::kernel_test_suite! {
         "cross-cpu-mailbox-wake" => cross_cpu_mailbox_wake,
         "per-cpu-timer-deadlines" => per_cpu_timer_deadlines,
         "direct-waits" => direct_waits,
+        "keyed-waits" => keyed_waits,
         "preemptible-waitpid" => preemptible_waitpid,
     ],
 }
@@ -737,7 +738,84 @@ fn wait_any() -> ScenarioResult {
     Ok(())
 }
 
+fn keyed_waits() -> ScenarioResult {
+    static QUEUE: WaitQueue<usize> = WaitQueue::new();
+    let deadline = time::now_counter() + time::ms_to_counts(WORKER_TIMEOUT_MS);
+    // Inject a producer immediately after the optimistic load. The wake
+    // finds no waiter; the locked recheck must prevent a stranded sleep.
+    let word = AtomicUsize::new(0);
+    let outcome = QUEUE.wait_if(0, Some(deadline), || {
+        let seen = word.load(Ordering::Acquire);
+        if seen == 0 {
+            word.store(1, Ordering::Release);
+            assert_eq!(QUEUE.wake_n(0, 1), 0);
+        }
+        seen == 0
+    });
+    if outcome.is_some() {
+        return Err("MISSED_RECHECK");
+    }
+
+    // Order the registrations so the oldest waiter belongs to another
+    // key. A wake is a one-shot notification even with an unchanged word.
+    let mut tasks = [None; 3];
+    for (i, task) in tasks.iter_mut().enumerate() {
+        let id = spawn_on(cpu_id(i + 1), |arg| {
+            let key = usize::from(arg.as_usize() != 1);
+            let end = time::now_counter() + time::ms_to_counts(WORKER_TIMEOUT_MS);
+            usize::from(QUEUE.wait_if(key, Some(end), || true) == Some(sched::WaitCause::Notified))
+        })?;
+        *task = Some(id);
+        while !sched::blocked_for_test(id) {
+            if time::now_counter() >= deadline {
+                return Err("KEYED_REGISTRATION");
+            }
+            sched::msleep(1);
+        }
+    }
+    let [other, first, second] = tasks.map(Option::unwrap);
+    if QUEUE.wake_n(1, 0) != 0
+        || QUEUE.wake_n(1, 1) != 1
+        || sched::blocked_for_test(first)
+        || !sched::blocked_for_test(second)
+        || !sched::blocked_for_test(other)
+        || QUEUE.wake_n(1, 2) != 1
+        || QUEUE.wake_n(0, 1) != 1
+    {
+        return Err("KEYED_SELECT");
+    }
+    for task in [other, first, second] {
+        if sched::thread_join(task) != Ok(1) {
+            return Err("KEYED_TIMEOUT");
+        }
+    }
+    Ok(())
+}
+
 static WAITPID_ENTRIES: AtomicUsize = AtomicUsize::new(0);
+static PROBE_ENTRIES: AtomicUsize = AtomicUsize::new(0);
+static LOCK_ENTRIES: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+/// Count SVC dispatches between the probe's first mmap and munmap before fork.
+/// # Arguments
+/// * `number` - Raw syscall selector of the current EL0 entry.
+/// # Returns
+/// Nothing. Test-only atomic accounting, no allocation or wait.
+pub(crate) fn count_probe_entry(number: usize) {
+    if LOCK_ENTRIES.load(Ordering::Relaxed) != usize::MAX {
+        return;
+    }
+    match number {
+        crate::syscall::SYS_MMAP => PROBE_ENTRIES.store(0, Ordering::Relaxed),
+        crate::syscall::SYS_MUNMAP => {
+            LOCK_ENTRIES.store(PROBE_ENTRIES.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+        _ => {
+            PROBE_ENTRIES.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 static SYSCALL_PEER: AtomicUsize = AtomicUsize::new(0);
 
 /// Force an IRQ-driven switch inside the parent's waitpid handler.
@@ -788,13 +866,13 @@ pub(crate) fn gate_child_exit() {
     }
 }
 
-/// Hold the CPU3 clock setter until CPU0 commits its absolute sleep.
+/// Hold the CPU3 setter or waker until CPU0 commits its wait.
 /// # Returns
 /// After bounded test-only task sleeps, without allocation or nested locks.
 /// # Panics
 /// If the parent is missing or never blocks before the test deadline.
-pub(crate) fn gate_clock_update() {
-    let parent = crate::process::parent_thread_for_test().expect("clock probe parent");
+pub(crate) fn gate_parent_sleep() {
+    let parent = crate::process::parent_thread_for_test().expect("probe parent");
     let limit = time::uptime_ms() + WORKER_TIMEOUT_MS;
     while !sched::blocked_for_test(parent) {
         assert!(time::uptime_ms() < limit, "parent did not sleep");
@@ -805,10 +883,13 @@ pub(crate) fn gate_clock_update() {
 fn preemptible_waitpid() -> ScenarioResult {
     let pid = crate::process::spawn_first_user_process().map_err(|_| "SPAWN_PARENT")?;
     if crate::process::process_join(pid) != Ok(crate::process::ProcessExitStatus::Exited(0))
-        // Wait-any, exact join, ECHILD, abort, clock setter, already-exited child.
-        || WAITPID_ENTRIES.load(Ordering::Relaxed) != 6
+        // Wait-any, exact join, ECHILD, abort, address reuse, clock setter, zombie.
+        || WAITPID_ENTRIES.load(Ordering::Relaxed) != 7
     {
         return Err("WAITPID_RESUME");
+    }
+    if LOCK_ENTRIES.load(Ordering::Relaxed) != 0 {
+        return Err("UNCONTENDED_SYSCALL");
     }
     if !sched::stack_margin_for_test() {
         return Err("STACK_MARGIN");

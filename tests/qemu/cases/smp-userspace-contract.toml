@@ -116,6 +116,11 @@ subject = "anonymous-memory"
 [[steps]]
 action = "expect_case"
 producer = "smp-api-supervisor"
+subject = "address-waits"
+
+[[steps]]
+action = "expect_case"
+producer = "smp-api-supervisor"
 subject = "tmpfs-diskless"
 
 [[steps]]

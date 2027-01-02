@@ -264,9 +264,14 @@ Changes that invalidate one require architecture review and an ADR.
   metadata. Join results live separately. Explicit waits consume the winning
   cause exactly once on the resumed task's stack.
 - Never block in interrupt context or while holding a spinlock or preemption
-  guard. Check a condition again after queue registration outside both queue
+  guard. Recheck ordinary predicates after registration outside both queue
   and scheduler locks. Publish before notification, claim under resource
   ownership and retain the original absolute deadline across retries.
+- [Address waits](decisions/ADR-0125-shared-word-waits.md) retain a mapping
+  pin through deregistration. Compare the aligned word and register under
+  one queue lock, without usercopy, translation walks or a PageStore lease.
+  Notify by backing identity and byte offset, never by VA alone. Keyed
+  wake snapshots can overlap; only the waiter unlinks its registration.
 - Completion signals are latched with release/acquire ordering. Timeout ends
   the wait only. Quiesce the producer and pending IRQs before exclusive reset.
 - [Wait sets](decisions/ADR-0108-descriptor-readiness.md) publish one exact
@@ -276,8 +281,8 @@ Changes that invalidate one require architecture review and an ADR.
 - EL0 sleep may hold scheduler ownership across its bounded exact timer
   publication and commit; the nested time lock is released before selection.
   No usercopy or allocation occurs while this scheduler guard is held.
-- Condition owners publish tokens before scheduler commit and claim them before
-  completion. No mailbox, process, thread, console, or time-owner lock crosses
+- Condition owners publish tokens before scheduler commit and select them
+  under queue ownership. No mailbox, process, thread, console, or time-owner lock crosses
   scheduler commit/completion, and the scheduler never calls back into those
   owners while mutating lifecycle state.
 - Condition payload and loser cleanup remain owner-specific. Scheduler wait

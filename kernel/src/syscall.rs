@@ -107,6 +107,10 @@ pub const SYS_MKNODAT: usize = 57;
 pub const SYS_MMAP: usize = 58;
 /// Detach user mappings over a page interval.
 pub const SYS_MUNMAP: usize = 59;
+/// Park once while a mapped shared word still matches.
+pub const SYS_FUTEX_WAIT: usize = 60;
+/// Notify up to the supplied number of waiters on a shared word.
+pub const SYS_FUTEX_WAKE: usize = 61;
 
 // Picolibc <time.h> values are passed through unchanged.
 const CLOCK_REALTIME: isize = 1;
@@ -153,6 +157,8 @@ pub fn dispatch(
     context: &mut ActiveContext<'_>,
     request: SyscallRequest,
 ) -> Result<(), DispatchError> {
+    #[cfg(feature = "qemu-test-smp-boot")]
+    crate::test_support::smp_boot::count_probe_entry(request.number());
     if request.number() == SYS_CLOCK_NANOSLEEP {
         sys_clock_nanosleep(context, request);
         return Ok(());
@@ -205,6 +211,10 @@ fn dispatch_other(
                 process::munmap_current(request.arg(0), request.arg(1))
             };
             context.set_syscall_result(errno::syscall_ret(result));
+            Ok(())
+        }
+        SYS_FUTEX_WAIT | SYS_FUTEX_WAKE => {
+            context.set_syscall_result(errno::syscall_ret(sys_futex(request)));
             Ok(())
         }
         SYS_BRK => {
@@ -411,9 +421,28 @@ fn sys_clock_settime(request: SyscallRequest) -> Result<usize, errno::Errno> {
         copy_timespec_from_user(request.arg(1))?
     };
     #[cfg(feature = "qemu-test-smp-boot")]
-    crate::test_support::smp_boot::gate_clock_update();
+    crate::test_support::smp_boot::gate_parent_sleep();
     time::realtime::set(unix);
     Ok(0)
+}
+
+fn sys_futex(request: SyscallRequest) -> Result<usize, errno::Errno> {
+    let value = u32::try_from(request.arg(1)).map_err(|_| errno::EINVAL)?;
+    if request.number() == SYS_FUTEX_WAKE {
+        #[cfg(feature = "qemu-test-smp-boot")]
+        crate::test_support::smp_boot::gate_parent_sleep();
+        return process::futex::wake(request.arg(0), value);
+    }
+    let deadline = if request.arg(2) == 0 {
+        None
+    } else {
+        let ts = {
+            let _guard = crate::sync::preempt::PreemptGuard::enter();
+            copy_timespec_from_user(request.arg(2))?
+        };
+        Some(time::monotonic_time_to_counter(ts.seconds, ts.nanoseconds).map_err(time_errno)?)
+    };
+    process::futex::wait(request.arg(0), value, deadline)
 }
 
 fn sys_clock_nanosleep(context: &mut ActiveContext<'_>, request: SyscallRequest) {

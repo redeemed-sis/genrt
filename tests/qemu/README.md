@@ -174,6 +174,9 @@ remain uninstrumented and reject diagnostic kernel markers.
   competing consumers, timed waits, stale signals and cross-CPU thread/IRQ
   notification. It also mixes single-queue and wait-any tasks, checks an
   early two-source race and verifies both queues after timeout.
+  `keyed-waits` injects a wake between the optimistic load and registration,
+  then verifies that a limited wake skips another key and leaves remaining
+  waiters blocked even when every word is unchanged.
   `dma-lifecycle` uses test-only device status and an actual
   CPU0 timer IRQ to complete a blocked CPU1 transfer. A second wait combines
   a peripheral fault and DMA completion: cancel on the independent fault,
@@ -184,7 +187,12 @@ remain uninstrumented and reject diagnostic kernel markers.
   entry per call. CPU2 exits only after the parent blocks in `wait`;
   CPU1 stays alive until an exact join. The fixture also exercises
   `ECHILD`, a remote abort and `wait(NULL)` on an already published exit.
-  CPU3 also changes realtime after CPU0 blocks in an absolute monotonic
+  Before forking, the [probe](user/wakeup_probe.c) performs 1024 uncontended
+  lock/unlock pairs. The SMP test kernel counts all SVC entries between
+  the first mmap and munmap and requires zero. A CPU3 child reuses the
+  parent's virtual address for another store. It cannot issue wake until
+  the parent blocks; its notification must miss and only the deadline
+  may complete the wait. CPU3 also changes realtime after CPU0 blocks in an absolute monotonic
   sleep but before its deadline. CPU0 checks the deadline on return.
   Both this and `kernel-contract`
   sample prefilled stack margins; the pass threshold is 4 KiB remaining.
@@ -244,6 +252,9 @@ remain uninstrumented and reject diagnostic kernel markers.
   [Shared memory](user/shared_memory.h) checks private vs shared fork,
   faults and unmapping before init, then independently opened mappings at
   different addresses, exec, unlink, quota and unmount after init.
+  `address-waits` verifies mismatch, timeout, invalid addresses and unmap.
+  `named-memory` exchanges 64 rounds of
+  notifications at different bases using bounded [shared-word waits](../../user/c/common/README.md#shared-word-waits).
   `wait-any` checks concurrent fork/exec batches,
   foreign and stale PIDs, status-pointer retry and unsupported selectors.
   [`realtime-clock`](user/realtime.h) verifies the boot epoch, calendar

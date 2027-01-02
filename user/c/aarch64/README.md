@@ -295,6 +295,21 @@ use GENRT_AT_SHM (-101) with one relative component. The kernel resolves and
 pins the tmpfs root at `/dev/shm`; there is no public shm syscall. Ordinary
 negative public dirfds cannot select this base.
 
+## Shared word waits
+
+| Number | Raw name | Arguments from x0 | Success |
+| --- | --- | --- | --- |
+| 60 | FUTEX_WAIT | word address, expected u32, absolute monotonic timespec pointer or NULL | 0 on notification |
+| 61 | FUTEX_WAKE | word address, maximum notification count (u32) | number notified |
+
+Both require four-byte alignment and a readable shared mapping. The value
+and count are zero-extended. Negative errno: EINVAL for misalignment,
+oversized x1 or invalid timespec, EFAULT for inaccessible deadline or
+missing/private mapping, EOVERFLOW for an unrepresentable deadline.
+WAIT copies the deadline once. A mismatched initial load returns EAGAIN
+even for an expired valid deadline. Timeout returns ETIMEDOUT. No wake
+credit survives a call. See [C usage](../common/README.md#shared-word-waits).
+
 ## Directory streams and relative operations
 
 **Rebuild all static ELFs and initramfs with the kernel.** The previous raw

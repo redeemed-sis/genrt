@@ -72,6 +72,13 @@ mixed-width or non-atomic updates, with file I/O. The unused end of a mapped
 page is not protected by EOF; growth clears any gap before exposing it.
 See [ADR-0122](../../../memory/decisions/ADR-0122-page-store.md).
 
+[Shared-word waits](../process/futex.rs) resolve the borrowed mapping
+to its PageStore identity and byte offset, including a split mapping's
+backing offset. The sole thread retains the image and its existing mapping
+pin until deregistration. The [AArch64 hook](../../../arch/aarch64/src/mmu/abi.rs)
+samples a word with one aligned acquire load on the direct map, never four
+byte loads or a store lease in the queue critical section.
+
 ## Kernel mappings
 
 TTBR1 is the kernel address-space owner. Boot-owned tables establish the first

@@ -32,6 +32,34 @@ struct Shared {
     location: Option<Location>,
 }
 
+unsafe extern "C" {
+    fn arch_load_shared_u32(alias: usize) -> u32;
+}
+
+/// Borrowing the mapping keeps its page pin and backing identity live.
+pub(crate) struct SharedWord<'a> {
+    pub(super) store: &'a Arc<PageStore>,
+    offset: usize,
+    alias: usize,
+}
+
+impl SharedWord<'_> {
+    /// Identify this word independently of the caller's virtual address.
+    /// # Returns
+    /// Store identity and byte offset. Valid only while borrowed; no allocation or wait.
+    pub(crate) fn key(&self) -> (usize, usize) {
+        (Arc::as_ptr(self.store) as usize, self.offset)
+    }
+
+    /// Sample the word with acquire ordering, including with IRQs masked.
+    /// # Returns
+    /// One aligned value. No user pointer walk, allocation, or blocking.
+    pub(crate) fn load(&self) -> u32 {
+        // SAFETY: the borrowed image pins the aligned, directly mapped frame.
+        unsafe { arch_load_shared_u32(self.alias) }
+    }
+}
+
 impl Mapping {
     fn split_off(&mut self, at: usize) -> Self {
         let pages = (at - self.range.start) / PAGE_SIZE;
@@ -169,18 +197,28 @@ impl UserRegions {
         Ok(start)
     }
 
-    /// Retain the backing identity of a shared address, independent of user VA.
+    /// Resolve a word while the sole image owner holds its dynamic mappings.
     /// # Arguments
-    /// * `va` - One byte in this process image.
+    /// * `va` - Address of a four-byte word in a readable shared mapping.
     /// # Returns
-    /// Store and byte offset, or none for private/unmapped memory. No wait or allocation.
-    #[allow(dead_code)] // Address-based waits consume this key in #76.
-    pub(crate) fn shared_byte(&self, va: usize) -> Option<(Arc<PageStore>, usize)> {
+    /// A word tied to the mapping pin. No wait or allocation.
+    /// # Errors
+    /// EINVAL for misalignment; EFAULT for private or unmapped addresses.
+    pub(crate) fn shared_word(&self, va: usize) -> Result<SharedWord<'_>, Errno> {
+        if !va.is_multiple_of(size_of::<u32>()) {
+            return Err(errno::EINVAL);
+        }
+        // Every mapping is page-aligned and readable. An aligned word
+        // containing one mapped byte therefore lies entirely in that page.
         let index = self.mappings.partition_point(|m| m.range.end <= va);
-        let mapping = self.mappings.get(index)?;
-        let delta = va.checked_sub(mapping.range.start)?;
-        let (store, offset) = mapping.shared.as_ref()?.pin.backing();
-        Some((store.clone(), offset + delta))
+        let mapping = self.mappings.get(index).ok_or(errno::EFAULT)?;
+        let delta = va.checked_sub(mapping.range.start).ok_or(errno::EFAULT)?;
+        let (store, offset) = mapping.shared.as_ref().ok_or(errno::EFAULT)?.pin.backing();
+        Ok(SharedWord {
+            store,
+            offset: offset + delta,
+            alias: crate::memory::phys_to_kernel_va(self.pages.mapped_pa(va)),
+        })
     }
 
     /// Remove only mmap-owned pages in a range, ignoring unmapped holes.
