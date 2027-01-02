@@ -10,6 +10,28 @@
 
 static const char *producer = "smp-api-supervisor";
 
+static void check(int ok, const char *subject) {
+    if (!ok) gtrt_fail(producer, subject, "ASSERT");
+}
+
+#include "temporary_files.h"
+
+static void tmpfs_diskless(void) {
+    const char *subject = "tmpfs-diskless";
+    gtrt_case_start(producer, subject);
+    struct stat root, tmp;
+    check(stat("/", &root) == 0 && stat("/tmp", &tmp) == 0
+          && tmp.st_dev == root.st_dev && mkdir("/tmp/before", 0700) == -1
+          && errno == EROFS, subject);
+    run_init(subject);
+    check(stat("/tmp", &tmp) == 0 && tmp.st_dev != root.st_dev
+          && mkdir("/outside", 0700) == -1 && errno == EROFS, subject);
+    text_file("/tmp/boot-mounts", "tmpfs on /tmp type tmpfs (rw)\n", subject);
+    check(unlink("/tmp/boot-mounts") == 0, subject);
+    temporary_pairs(subject, "/tmp");
+    gtrt_pass(producer, subject);
+}
+
 static int wait_for_exit(pid_t child, int expected) {
     int status = 0;
     return waitpid(child, &status, 0) == child && WIFEXITED(status)
@@ -533,5 +555,6 @@ int main(int argc, char **argv) {
     realtime_clock();
     secondary_monotonic_sleep();
     secondary_rtbench();
+    tmpfs_diskless();
     gtrt_done(producer, "smp-userspace-contract");
 }

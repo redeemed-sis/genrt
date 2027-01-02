@@ -1,11 +1,10 @@
 #include "mount_command.h"
 #include <sys/stat.h>
 
-static int mount_one(const char *source, const char *target, const char *type,
-                     unsigned long flags) {
-    int result = mount(source, target, type, flags, NULL);
+static int mount_one(const struct mount_entry *entry) {
+    int result = mount_apply(entry);
     if (result < 0) {
-        dprintf(2, "mount: %s on %s: %s\n", source, target, mount_error(result));
+        dprintf(2, "mount: %s on %s: %s\n", entry->source, entry->target, mount_error(result));
         return 1;
     }
     return 0;
@@ -39,6 +38,7 @@ static int same_object(const char *a, const char *b) {
 
 static int same_mount(const struct mount_entry *a, const struct mount_entry *b) {
     return (!strcmp(a->type, b->type) || (mount_fat_type(a->type) && mount_fat_type(b->type)))
+        && a->flags == b->flags && a->size == b->size
         && same_object(a->source, b->source) && same_object(a->target, b->target);
 }
 
@@ -52,18 +52,12 @@ static int mount_all(const struct mount_table *config, const char *type) {
         const struct mount_entry *entry = &config->entries[i];
         if (entry->noauto || (type && strcmp(entry->type, type))) continue;
         int satisfied = 0;
-        for (unsigned j = 0; !satisfied && j < active.count; j++) {
-            const struct mount_entry *current = &active.entries[j];
-            unsigned long flags = 0;
-            if (same_mount(entry, current)
-                && !mount_options(current->options, &flags, NULL)
-                && flags == entry->flags) satisfied = 1;
-        }
+        for (unsigned j = 0; !satisfied && j < active.count; j++)
+            satisfied = same_mount(entry, &active.entries[j]);
         for (unsigned j = 0; !satisfied && j < i; j++)
-            if (applied[j] && same_mount(entry, &config->entries[j])
-                && entry->flags == config->entries[j].flags) satisfied = 1;
+            satisfied = applied[j] && same_mount(entry, &config->entries[j]);
         if (!satisfied) {
-            int failed = mount_one(entry->source, entry->target, entry->type, entry->flags);
+            int failed = mount_one(entry);
             applied[i] = !failed;
             status |= failed;
         }
@@ -72,9 +66,20 @@ static int mount_all(const struct mount_table *config, const char *type) {
     return status;
 }
 
+static int mount_explicit(struct mount_entry entry, char *type, char *options) {
+    if (type) entry.type = type;
+    if (options) {
+        entry.options = options;
+        if (mount_options(&entry, 0)) {
+            dprintf(2, "mount: invalid options: %s\n", options);
+            return 2;
+        }
+    }
+    return mount_one(&entry);
+}
+
 int main(int argc, char **argv) {
-    const char *type = NULL, *options = NULL;
-    unsigned long flags = 0;
+    char *type = NULL, *options = NULL;
     int all = 0, option;
     opterr = 0;
     while ((option = getopt(argc, argv, "at:o:")) != -1) {
@@ -86,12 +91,11 @@ int main(int argc, char **argv) {
     int operands = argc - optind;
     if (operands > 2 || (all && (operands || options))
         || (!operands && options) || (operands == 2 && !type)) goto usage;
-    if (options && mount_options(options, &flags, NULL)) {
-        dprintf(2, "mount: invalid options: %s\n", options);
-        return 2;
-    }
     if (!all && !operands) return mount_list(type);
-    if (operands == 2) return mount_one(argv[optind], argv[optind + 1], type, flags);
+    if (operands == 2) {
+        struct mount_entry entry = {.source = argv[optind], .target = argv[optind + 1]};
+        return mount_explicit(entry, type, options);
+    }
 
     struct mount_table config;
     if (mount_load("mount", FSTAB_PATH, 1, &config)) return 1;
@@ -106,8 +110,7 @@ int main(int argc, char **argv) {
             dprintf(2, "mount: %s: %s in %s\n", path,
                     found == -ENOENT ? "not found" : "ambiguous match", FSTAB_PATH);
         else
-            status = mount_one(entry->source, entry->target, type ? type : entry->type,
-                               options ? flags : entry->flags);
+            status = mount_explicit(*entry, type, options);
     }
     free(config.text);
     return status;

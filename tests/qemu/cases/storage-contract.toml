@@ -123,6 +123,11 @@ subject = "persistence"
 [[steps]]
 action = "expect_case"
 producer = "storage-supervisor"
+subject = "tmpfs-lifecycle"
+
+[[steps]]
+action = "expect_case"
+producer = "storage-supervisor"
 subject = "dynamic-mounts"
 
 [[steps]]

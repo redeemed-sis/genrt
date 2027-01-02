@@ -1,6 +1,7 @@
 #pragma once
 
 #include <genrt/limits.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mount.h>
@@ -16,6 +17,7 @@
 struct mount_entry {
     char *source, *target, *type, *options;
     unsigned long flags;
+    size_t size;
     unsigned line;
     int noauto;
 };
@@ -53,14 +55,26 @@ static inline int mount_option_is(const char *option, size_t length, const char 
     return length == strlen(key) && !memcmp(option, key, length);
 }
 
-static inline int mount_options(const char *option, unsigned long *flags, int *noauto) {
+static inline int mount_options(struct mount_entry *entry, int fstab) {
+    const char *option = entry->options;
+    int size_seen = 0;
     for (;;) {
         const char *comma = strchr(option, ',');
         size_t length = comma ? (size_t)(comma - option) : strlen(option);
-        if (mount_option_is(option, length, "ro")) *flags = MS_RDONLY;
-        else if (mount_option_is(option, length, "rw")) *flags = 0;
-        else if (noauto && mount_option_is(option, length, "noauto")) *noauto = 1;
-        else if (!mount_option_is(option, length, "defaults")) return -EINVAL;
+        if (mount_option_is(option, length, "ro")) entry->flags = MS_RDONLY;
+        else if (mount_option_is(option, length, "rw")) entry->flags = 0;
+        else if (fstab && mount_option_is(option, length, "noauto")) entry->noauto = 1;
+        else if (!strcmp(entry->type, "tmpfs") && length > 5 && !memcmp(option, "size=", 5)) {
+            if (size_seen) return -EINVAL;
+            size_seen = 1;
+            entry->size = 0;
+            for (size_t i = 5; i < length; i++) {
+                unsigned digit = (unsigned)(option[i] - '0');
+                if (digit > 9 || entry->size > (SIZE_MAX - digit) / 10) return -EINVAL;
+                entry->size = entry->size * 10 + digit;
+            }
+            if (!entry->size) return -EINVAL;
+        } else if (!mount_option_is(option, length, "defaults")) return -EINVAL;
         if (!comma) return 0;
         option = comma + 1;
     }
@@ -106,14 +120,16 @@ static inline int mount_table_parse(struct mount_table *table, size_t length,
             };
             /* Renaming an ancestor may lengthen an existing mount path
              * beyond the syscall input limit. It must still be listable. */
-            if (entry->target[0] != '/' || (fstab && (entry->source[0] != '/'
-                || strlen(entry->source) > GENRT_PATH_MAX
-                || strlen(entry->target) > GENRT_PATH_MAX))) return -EINVAL;
+            if (entry->target[0] != '/') return -EINVAL;
+            int tmpfs = !strcmp(entry->type, "tmpfs");
             if (fstab) {
-                if (!mount_fat_type(entry->type)) return -ENOTSUP;
-                if (mount_options(entry->options, &entry->flags, &entry->noauto))
+                if (!tmpfs && !mount_fat_type(entry->type)) return -ENOTSUP;
+                if ((tmpfs ? strcmp(entry->source, "tmpfs") : entry->source[0] != '/')
+                    || strlen(entry->source) > GENRT_PATH_MAX || strlen(entry->target) > GENRT_PATH_MAX)
                     return -EINVAL;
             }
+            if ((fstab || tmpfs || mount_fat_type(entry->type)) && mount_options(entry, fstab))
+                return -EINVAL;
             for (unsigned i = 4; i < 6; i++)
                 for (const char *p = fields[i]; *p; p++)
                     if (*p != '0') return -EINVAL;

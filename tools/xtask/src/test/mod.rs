@@ -421,7 +421,8 @@ fn prepare_test_initramfs(
                 test_namespace.join("init-input"),
                 b"printenv PATH HOME USER LOGNAME > /mnt/disk/BOOTENV.TXT\nexit\n",
             )?;
-            let mut fstab = String::from("/dev/disk0p1 /mnt/disk vfat defaults 0 0\n");
+            let mut fstab =
+                String::from("tmpfs /tmp tmpfs rw 0 0\n/dev/disk0p1 /mnt/disk vfat defaults 0 0\n");
             if matches!(image, cases::InitImage::StorageVerify) {
                 // Both init and mount -a must continue past this missing disk.
                 fstab.push_str("/dev/disk31p1 /mnt/disk/EXTRA vfat ro 0 0\n");
@@ -504,6 +505,16 @@ fn prepare_test_initramfs(
             workflow::build_user_program(profile, "test_api_supervisor", true)?
         }
         cases::InitImage::SmpUserspaceContract => {
+            workflow::stage_contract_programs(&root, "userspace", users)?;
+            fs::create_dir_all(root.join("etc"))?;
+            fs::copy(
+                PathBuf::from(workflow::DEFAULT_INITRAMFS_ROOT).join("etc/fstab"),
+                root.join("etc/fstab"),
+            )?;
+            fs::write(
+                test_namespace.join("init-input"),
+                b"mount -t tmpfs > /tmp/boot-mounts\nexit\n",
+            )?;
             let test_dir = test_namespace.join("bin");
             fs::create_dir_all(&test_dir)?;
             fs::write(test_namespace.join("invalid-elf"), b"not an executable")?;

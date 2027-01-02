@@ -405,7 +405,10 @@ negative errno. Lengths are signed 64-bit byte counts.
 
 `mount(source, target, type, flags, data)` uses `SYS_MOUNT=23` and x0 through
 x4 in that order. `<sys/mount.h>` supports VFS partition paths, absolute existing
-directories, `vfat`/`fat32`, zero or `MS_RDONLY=1`, and NULL data. Success returns
+directories, `vfat`/`fat32`, zero or `MS_RDONLY=1`, and NULL data.
+For [tmpfs](../../../docs/storage.md#temporary-storage), x0 and x2 both name
+`tmpfs`. The same target and flag rules apply; x4 may also point to a
+NUL-terminated `size=<bytes>` option. No disk is claimed. Success returns
 zero; failures return direct negative errno. Bad pointers yield `-EFAULT`,
 unsupported types `-ENOTSUP`, unsupported flags/data `-EINVAL`, and conflicting
 or repeated mounts `-EBUSY`. The namespace is global; all processes may mount

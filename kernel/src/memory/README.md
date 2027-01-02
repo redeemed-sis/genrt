@@ -32,8 +32,9 @@ without holding the allocator lock.
 Each [PageStore](page_store.rs) is a sparse byte sequence. Keep one
 `Arc<PageStore>` per object, independent of paths, opens and address spaces.
 Construct with `PageStore::new(budget)` and share the same `Arc<Budget>`
-between objects drawing from one pool. This is kernel infrastructure, not
-a mount, a mapping syscall or a replacement for `ProgramBreak`.
+between objects drawing from one pool.
+[Tmpfs](../fs/README.md#temporary-filesystems) uses one pool per mount.
+PageStore does not map memory or replace `ProgramBreak`.
 
 | Operation | Contract |
 | --- | --- |
@@ -51,7 +52,10 @@ preparation. The [budget](page_store/budget.rs) accounts once per store for
 `resident pages * PAGE_SIZE + index capacity * size_of::<Page>()`, including
 reservations in progress. It excludes allocator overhead and temporary copies
 of index metadata. Compaction is best effort; retained capacity stays charged.
-Dropping the last owner returns the frames and charge.
+Dropping the last owner returns the frames and charge. Across all budgets,
+heap-only charges and index bytes together may consume at most half the
+bootstrap heap. The shared check returns `NoMemory` and rolls back an
+unsatisfied reservation; it never charges physical frame bytes to the heap.
 
 `PagePin::frame(i)` gives the physical base of relative page `i`. It may
 sleep: obtain addresses before entering VM critical sections. No store or

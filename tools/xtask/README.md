@@ -203,7 +203,7 @@ Create a separate empty data image explicitly:
 ```bash
 cargo xtask disk-create --output target/data.raw --size-mib 128 --label GENRT
 mkdir -p target/storage-root/etc
-printf '/dev/disk0p1 /mnt/disk vfat defaults 0 0\n' > target/storage-root/etc/fstab
+printf 'tmpfs /tmp tmpfs rw 0 0\n/dev/disk0p1 /mnt/disk vfat defaults 0 0\n' > target/storage-root/etc/fstab
 cargo xtask run-aarch64 --cpus 4 --disk target/data.raw \
   --initramfs-root target/storage-root
 ```
@@ -213,10 +213,11 @@ creates one FAT32 partition; `mkfs.fat` chooses cluster size. The parent must
 exist and support hard links; existing output
 entries, including symlinks, are never replaced. Formatting is bounded and
 staged privately before publication. No kernel, initramfs or fstab is installed.
-Mounts follow `/etc/fstab` entries in initramfs. The default image requests the
-first two partitions of disk0 at `/mnt/disk` (read-only) and `/mnt/disk/DATA`
-(read-write); absent or
-unsuitable partitions warn on stderr without preventing shell startup.
+Mounts follow `/etc/fstab` entries in initramfs. The default image mounts
+[temporary storage](../../docs/storage.md#temporary-storage) at `/tmp`, then
+requests the first two partitions of disk0 at `/mnt/disk` (read-only) and
+`/mnt/disk/DATA` (read-write). Absent or unsuitable partitions warn on
+stderr without preventing shell startup.
 See [disk preparation](../../docs/storage.md#create-a-data-disk) for dependencies
 and host-side file copying. `disk-create` does not change test fixture or release
 composition.
@@ -246,7 +247,7 @@ terminal and wait for QEMU to exit. See
   upstream notices in `usr/share/licenses/`. Missing files, stray files and
   unexpected directories fail the build. Custom `--initramfs-root` trees
   and test fixtures do not use this stock list.
-- Both production and test staging create `/dev`, `/proc` and `/mnt/disk`.
+- Both production and test staging create `/dev`, `/proc`, `/tmp` and `/mnt/disk`.
   The kernel mounts devfs and procfs before EL0. Device nodes and reports
   are not archive payloads.
 - Serialization is repeated and compared where release identity depends on it.

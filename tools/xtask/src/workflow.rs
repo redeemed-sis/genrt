@@ -1012,6 +1012,7 @@ fn build_initramfs_with_provenance(
     }
     fs::create_dir_all(staging.join("dev"))?;
     fs::create_dir_all(staging.join("proc"))?;
+    fs::create_dir_all(staging.join("tmp"))?;
     fs::create_dir_all(staging.join("mnt/disk"))?;
     let staged_init = staging.join("init");
     if staged_init.exists() {

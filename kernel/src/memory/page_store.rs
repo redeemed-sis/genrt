@@ -69,6 +69,14 @@ impl PageStore {
         self.state.with(|state| state.len)
     }
 
+    /// Sample logical size and resident data together for filesystem metadata.
+    /// # Returns
+    /// Byte length and resident frame count, excluding holes and index storage.
+    /// May sleep for the task lease; no allocation or IRQ changes.
+    pub(crate) fn usage(&self) -> (usize, usize) {
+        self.state.with(|state| (state.len, state.pages.len()))
+    }
+
     /// Read into kernel staging, synthesizing zeroes for absent pages.
     /// # Arguments
     /// * `offset` - First logical byte.
@@ -322,9 +330,8 @@ impl State {
             .ok_or(StoreError::InvalidRange)?;
         let bytes = count
             .checked_mul(PAGE_SIZE)
-            .and_then(|n| n.checked_add(index))
             .ok_or(StoreError::InvalidRange)?;
-        self.charge.resize(bytes)
+        self.charge.resize_storage(bytes, index)
     }
 
     fn refund(&mut self) {

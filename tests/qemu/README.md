@@ -95,7 +95,11 @@ remain uninstrumented and reject diagnostic kernel markers.
 - `user-fault`: test-enabled kernel coordinator that joins a faulting EL0
   process and verifies exact fault classification and frame return with a live heap.
 - `storage-contract`: production kernel on four CPUs with two test disks and a
-  test-only supervisor. `raw-devices` compares a mounted FAT boot sector with
+  test-only supervisor. `tmpfs-lifecycle` checks sparse reopen, unlink with
+  a live FD, recreation, append, rename, enumeration, mount options, isolated
+  quotas, busy mounts, read-only rejection and empty remount. A tmpfs marker
+  disappears between boots while FAT data persists.
+  `raw-devices` compares a mounted FAT boot sector with
   its physical disk and checks patterned reads from non-FAT slot 3 on disk1,
   capacities, EOF, shared offsets and write rejection. The host compares the
   complete second image after each boot. Other cases check mount paths, multi-cluster
@@ -234,7 +238,10 @@ remain uninstrumented and reject diagnostic kernel markers.
   across exec, remote process lifecycle, production `taskset` placement,
   concurrent hostname snapshots while CPU1 alternates short and full names,
   owner-local absolute sleep on a secondary CPU, and a short production
-  `taskset 1 rtbench` run. `wait-any` checks concurrent fork/exec batches,
+  `taskset 1 rtbench` run. `tmpfs-diskless` runs the real initializer with
+  stock fstab and the production shell, checks `mount` output in `/tmp`, then
+  verifies [concurrent temporary creation and cleanup](user/temporary_files.h).
+  `wait-any` checks concurrent fork/exec batches,
   foreign and stale PIDs, status-pointer retry and unsupported selectors.
   [`realtime-clock`](user/realtime.h) verifies the boot epoch, calendar
   formatting, rejected updates and two-way time changes across CPUs 0 and 1.
@@ -275,8 +282,8 @@ remain uninstrumented and reject diagnostic kernel markers.
 
 Kernel contracts use scenario-specific Cargo features. System contracts use the
 byte-identical production kernel with a controlled test initramfs.
-The VFS case is explicitly test-enabled, not evidence that a writable backend
-is shipped in the ordinary production kernel.
+The VFS case uses testfs fixtures. The production kernel includes tmpfs
+and FAT32, never testfs.
 
 ## Machine protocol
 

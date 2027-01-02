@@ -14,6 +14,8 @@ int main(int argc, char **argv) {
     int result = 1;
     if (found == -EBUSY) {
         dprintf(2, "umount: %s: ambiguous mount\n", operand);
+    } else if (!found && !strcmp(operand, entry->source) && !strcmp(entry->type, "tmpfs")) {
+        dprintf(2, "umount: tmpfs: specify the mountpoint\n");
     } else {
         /* Let the kernel resolve mountpoint spellings not present in the table. */
         int raw = found == 0 && !strcmp(operand, entry->source)

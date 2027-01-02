@@ -16,6 +16,7 @@ pub(crate) mod read;
 pub(crate) mod testfs;
 #[cfg(test)]
 pub(crate) mod tests;
+mod tmpfs;
 pub mod vfs;
 
 /// Mount devfs and procfs on the initramfs root and register devices in the init task.

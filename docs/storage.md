@@ -1,11 +1,46 @@
-# FAT32 storage
+# Storage and mounts
 
-Storage is optional on AArch64 QEMU `virt` and Raspberry Pi 3B+. The readonly initramfs remains `/`;
-`/init` reads `/etc/fstab` from that initramfs and requests runtime FAT32 mounts.
+Disk storage is optional on AArch64 QEMU `virt` and Raspberry Pi 3B+. The
+read-only initramfs remains `/`. The stock `/etc/fstab` tells `/init` to mount
+an empty tmpfs at `/tmp` before requesting the FAT32 mounts.
 No disk is mounted implicitly by the kernel. Missing disks produce warnings
 for configured mount requests but do not prevent shell startup.
 QEMU uses virtio; Pi uses an experimental SDHC-only SDHOST PIO driver. See the
 [Pi runtime storage procedure](../arch/aarch64/platform/raspberrypi-3b-plus/README.md#runtime-microsd-access).
+
+## Temporary storage
+
+Use `/tmp` for scratch files even without a disk. Every tmpfs mount is
+independent. Unmounting it or restarting the system loses all its contents.
+There is no swap or writeback. Use a writable FAT32 partition for persistent
+files. If mounting `/tmp` fails, init warns and continues; the underlying
+directory stays read-only. There is no fallback to microSD.
+
+```sh
+mount -t tmpfs
+mkdir /tmp/work
+mount -t tmpfs -o size=8388608 tmpfs /tmp/work
+echo transient > /tmp/work/example
+umount /tmp/work
+rmdir /tmp/work
+```
+
+`size=` sets the mount's byte budget (positive decimal, no suffix). If omitted,
+there is no per-mount limit: files draw from the available physical frames.
+An explicit limit reserves no memory. The example allows 8 MiB
+including [metadata](../kernel/src/fs/README.md#temporary-filesystems).
+Sparse holes cost no data pages. An unlinked open file still consumes space
+until the last reference is released. Quota exhaustion returns `ENOSPC`;
+physical or index allocation can fail earlier with `ENOMEM`. To leave room
+for other kernel users, aggregate tmpfs metadata and PageStore indexes
+across mounts may use up to half the kernel heap (currently 8 MiB).
+
+The root mode is `0777`. Creation records the mode after umask; there is no
+sticky-bit protection or multi-user isolation. A read-only instance rejects
+writes. To restore a fresh stock mount after `umount /tmp`, run
+`mount -t tmpfs tmpfs /tmp`. By contrast, `mount -a -t tmpfs` skips an
+already matching mount and keeps its files. Use the mountpoint for unmounts:
+multiple instances can have the same source name.
 
 ## Block devices
 
@@ -64,36 +99,38 @@ It neither opens FAT32 volumes nor reads or parses fstab during
 bootstrap. `/init` validates the entire `/etc/fstab`, applies automatic entries
 in order using `mount()`, then execs `/bin/shell` in the same process.
 
-- Missing or empty configuration requests no disk mounts, even with a disk.
+- Missing or empty configuration requests no mounts, including tmpfs.
 - Invalid or unreadable configuration reports an error and stops initialization.
 - A failed `mount()` prints its source, target, line and errno to stderr as a
   warning. Init still attempts every remaining automatic entry and starts the
   shell, even when all mounts fail. There is no alternate-disk fallback.
 - Earlier successful mounts remain installed after a later mount failure;
   there is no whole-fstab rollback.
-- The default `user/initramfs/etc/fstab` requests `/dev/disk0p1` at `/mnt/disk`
-  read-only and `/dev/disk0p2` at `/mnt/disk/DATA` read-write. This protects the
-  Pi firmware/U-Boot partition by default. Use a distinct
-  initramfs source tree to override it; an empty/comments-only file omits mounts.
+- The stock `user/initramfs/etc/fstab` requests tmpfs first. It then requests
+  `/dev/disk0p1` at `/mnt/disk` read-only and `/dev/disk0p2` at `/mnt/disk/DATA`
+  read-write. This protects the Pi firmware/U-Boot partition. Use a custom
+  initramfs source tree with just the tmpfs row to omit disk requests.
 - A file named `/fstab` on a FAT32 partition has no special meaning.
 
 The supported six-field format is:
 
 ```fstab
 # source          mountpoint       type   options   dump pass
+tmpfs             /tmp             tmpfs  rw        0    0
 /dev/disk0p1      /mnt/disk        vfat   ro        0    0
 /dev/disk0p2      /mnt/disk/DATA   vfat   rw        0    0
 ```
 
-Both source and target in fstab must be absolute paths. Init does not parse
-disk numbers. The kernel resolves the source through VFS and claims the
-partition itself, so a different spelling cannot bypass a busy mount.
+Mountpoints must be absolute paths. For tmpfs, both source and type are
+the literal `tmpfs`. For FAT32, init passes an absolute source path without
+parsing disk numbers. The kernel resolves that path through VFS and claims
+the partition itself, so a different spelling cannot bypass a busy mount.
 
-Only FAT32 (`vfat` or `fat32`) is supported. Options are `defaults`, `rw`, `ro`,
+FAT32 (`vfat` or `fat32`) and tmpfs accept `defaults`, `rw`, `ro`,
 and `noauto`; `defaults` uses read-write access subject to physical write
-protection. `noauto` skips automatic mounting. Both final fields must be zero:
-automatic dump and fsck are not implemented. The file is limited to 16 KiB and
-16 entries. A second attempt to mount an already claimed partition returns
+protection. Only tmpfs accepts `size=`. `noauto` skips automatic mounting.
+Both final fields must be zero: automatic dump and fsck are not implemented.
+The file is limited to 16 KiB and 16 entries. A second attempt to mount an already claimed partition returns
 `EBUSY`; init warns and proceeds to the next entry.
 Blank lines and comments are accepted; octal escapes such as `\040` encode
 spaces within fields. Up to 32 discovered disks can be registered at boot.
@@ -119,6 +156,7 @@ With the default two-partition layout, `mount` shows:
 initramfs on / type ramfs (ro)
 devfs on /dev type devfs (rw)
 procfs on /proc type proc (rw)
+tmpfs on /tmp type tmpfs (rw)
 /dev/disk0p1 on /mnt/disk type vfat (ro)
 /dev/disk0p2 on /mnt/disk/DATA type vfat (rw)
 ```
@@ -145,6 +183,8 @@ mount -a
 
 Two operands require `-t`; `-o rw` requests writable media. One operand
 selects a unique source or target in `/etc/fstab`, including `noauto` entries.
+An explicit `-o` overrides only the requested properties: `-o ro` preserves
+an existing `size=` and `-o size=8192` preserves an existing `ro`.
 `mount -a` skips `noauto` and satisfied entries, continues after individual
 errors and exits nonzero if any attempt failed. `umount` resolves device names
 against the live table instead and rejects ambiguous matches. Neither command
@@ -162,13 +202,16 @@ int umount(const char *target);
 
 This Linux-shaped genrt subset accepts a path to a FAT32 primary partition
 (absolute or relative to cwd), an existing absolute
-directory, `vfat` or `fat32`, flags zero or `MS_RDONLY`, and NULL data. Errors are
+directory, `vfat` or `fat32`, flags zero or `MS_RDONLY`, and NULL data.
+For `tmpfs`, the same flags and target rules apply. No device is resolved;
+data is NULL or a NUL-terminated `size=<bytes>` string. Errors are
 direct negative errno values. Non-storage inodes return `EINVAL`; whole disks
 and unsupported partition types return `ENOTSUP`. Failed mounts release
 claims, including when target lookup or publication fails. All
 processes may request global mounts until a credentials model exists.
-The namespace permits 16 mounts beyond the root, devfs and procfs. Duplicate partitions, duplicate
-targets, root replacement and mounts hiding existing child mounts are rejected.
+The namespace permits 16 runtime mounts beyond the root, devfs and procfs.
+The stock `/tmp` uses one slot. Duplicate partitions, duplicate targets, root
+replacement and mounts hiding existing child mounts are rejected.
 Existing cwd/open descriptions retain their old pinned location; fresh absolute
 lookups see the new mount. There are no per-process namespaces.
 
@@ -176,9 +219,9 @@ lookups see the new mount. There are no per-process namespaces.
 `-EINVAL`. Root, devfs, procfs, active users (including cwd and directory FDs),
 nested mounts and a concurrent removal yield `-EBUSY`. The kernel closes
 admission while synchronizing. Success reveals the underlying directory and
-releases the claim, not the device node. On failure it returns the sync error
-and keeps the filesystem attached. A transient final flush failure can be
-retried; unmount does not repair a damaged or permanently failed device.
+releases the partition claim or discards the tmpfs instance. On failure it
+returns the sync error and keeps the filesystem attached. A transient final
+flush failure can be retried; unmount does not repair a damaged device.
 
 ## Create a data disk
 
@@ -187,7 +230,7 @@ Run from the repository root:
 ```bash
 cargo xtask disk-create --output target/data.raw --size-mib 128 --label GENRT
 mkdir -p target/storage-root/etc
-printf '/dev/disk0p1 /mnt/disk vfat defaults 0 0\n' > target/storage-root/etc/fstab
+printf 'tmpfs /tmp tmpfs rw 0 0\n/dev/disk0p1 /mnt/disk vfat defaults 0 0\n' > target/storage-root/etc/fstab
 cargo xtask run-aarch64 --cpus 4 --disk target/data.raw \
   --initramfs-root target/storage-root
 ```
@@ -306,6 +349,7 @@ belongs in the separately selected initramfs source tree.
 The supplied `examples/storage/initramfs/etc/fstab` contains:
 
 ```fstab
+tmpfs /tmp tmpfs rw 0 0
 /dev/disk0p1 /mnt/disk      vfat defaults 0 0
 /dev/disk0p2 /mnt/disk/DATA vfat rw       0 0
 ```

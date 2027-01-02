@@ -49,7 +49,7 @@ static int mount_filesystems(void) {
     for (unsigned i = 0; i < config.count; i++) {
         const struct mount_entry *entry = &config.entries[i];
         if (entry->noauto) continue;
-        int result = mount(entry->source, entry->target, entry->type, entry->flags, NULL);
+        int result = mount_apply(entry);
         if (result < 0) {
             dprintf(2, "init: warning: /etc/fstab:%u: %s on %s: %s\n",
                     entry->line, entry->source, entry->target, mount_error(result));

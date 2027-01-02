@@ -88,8 +88,8 @@ accepted ADRs remain authoritative when details differ.
   frame ranges.
 - [PageStore](../kernel/src/memory/README.md#shared-page-storage) owns sparse
   shared backing with a caller-provided byte budget, atomic append and
-  splittable range pins. It has host coverage but no filesystem or userspace
-  mapping consumer yet. See [ADR-0122](decisions/ADR-0122-page-store.md).
+  splittable range pins. Tmpfs uses the storage and budget; user mappings
+  are not implemented. See [ADR-0122](decisions/ADR-0122-page-store.md).
 - A fixed 16 MiB bootstrap heap is allocated from physical frames and exposed
   through the high direct map.
 - Heap allocation is permitted during bootstrap and thread context. The heap and
@@ -469,7 +469,11 @@ accepted ADRs remain authoritative when details differ.
   `0022`, copy on fork and survive exec. FAT32 does not persist Unix modes.
 - [mkstemp and mkdtemp](../user/c/common/README.md#temporary-files-and-directories)
   use exclusive open and mkdir in a caller-selected writable directory.
-  They require no new syscall or default temporary mount.
+  The stock `/init` mounts [tmpfs](decisions/ADR-0123-tmpfs.md) at `/tmp`
+  before disk entries. Each instance has its own sparse stores and quota.
+  Only an explicit `size=` limits the mount in bytes; otherwise it draws
+  from the shared frame pool without reserving memory.
+  Detaching by target or rebooting discards contents. No disk fallback.
 - [Directory streams](decisions/ADR-0100-directory-streams.md) use batched
   getdents64 and directory rewind over the leased OFD. Picolibc DIR holds
   read-ahead for ls and shell completion. Conventional open, mkdir, unlink
@@ -496,8 +500,8 @@ accepted ADRs remain authoritative when details differ.
   at `/dev` before EL0. The independent append-only device registry supports
   character and block nodes. [Disks and partitions](decisions/ADR-0105-block-devices.md)
   are read-only raw block nodes with byte offsets and capacities. Device opens
-  use normal VFS descriptions, including both UART nodes. Sixteen runtime
-  mount slots remain available.
+  use normal VFS descriptions, including both UART nodes. The sixteen runtime
+  slots are shared by virtual mounts and disk partitions.
 - [procfs](decisions/ADR-0104-procfs.md) is mounted at `/proc` before
   namespace publication, including diskless boots. `uptime`, `version`,
   `meminfo`, `cpuinfo` and `mounts` are read-only per-open reports. Kernel providers
@@ -505,14 +509,15 @@ accepted ADRs remain authoritative when details differ.
   binary snapshots, stream records or accept bounded commands. No production
   control is registered. See the [provider guide](../kernel/src/fs/README.md#generated-files).
 - Registration checks primary MBR slots once. Invalid layouts leave only
-  the disk. `mount=23` resolves a partition path through VFS, requires an
-  absolute existing target directory and accepts `vfat`/`fat32`,
-  flags zero or readonly, and NULL data. SMP-safe publication retains
+  the disk. `mount=23` requires an existing absolute target directory and
+  flags zero or readonly. `vfat`/`fat32` resolves a partition path through
+  VFS with NULL data. `tmpfs` uses its type as the source, without a disk,
+  and accepts NULL or a `size=<bytes>` string. SMP-safe publication retains
   old cwd/OFD references and rejects conflicts and duplicate partition caches.
   `/init` reads `/etc/fstab` from initramfs and execs `/bin/shell` afterward.
-  Missing/empty configuration mounts no disks; malformed or unreadable input
-  stops initialization. The default fstab requests disk0 partitions 1 and 2 at
-  `/mnt/disk` read-only and `/mnt/disk/DATA` read-write. Mount failures warn on
+  Missing or empty fstab skips all entries; malformed or unreadable input
+  stops initialization. After tmpfs, init requests disk0 partitions 1 and 2
+  at `/mnt/disk` read-only and `/mnt/disk/DATA` read-write. Failures warn on
   stderr and do not skip later entries or shell startup, even when all fail.
   No disk-root fstab or fallback remains. See
   [ADR-0073](decisions/ADR-0073-best-effort-init-mounts.md).

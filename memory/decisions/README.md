@@ -84,7 +84,7 @@ growth.
 
 | [0071](ADR-0071-unified-descriptors-and-shell-redirection.md) | Unified descriptors and shell output redirection | Accepted | FD ownership/endpoint waits/dup ABI/shell | [0019](ADR-0019-readonly-ramfs-and-fd-table.md) (reserved stdio), [0020](ADR-0020-uart-stdin-and-shell.md) (stdin-specific restart), [0022](ADR-0022-fork-exec-waitpid-echo.md) (shell redirection) | [0082](ADR-0082-text-uart-admission.md) (text write admission), [0095](ADR-0095-blocking-vfs.md) (endpoint wait registration and restart), [0100](ADR-0100-directory-streams.md) (unconditional exec inheritance), [0109](ADR-0109-devfs-uart.md) (anonymous stdio and endpoint ownership) |
 
-| [0072](ADR-0072-runtime-mounts-and-userspace-init.md) | Runtime mounts and userspace initialization | Accepted | Namespace publication/mount ABI/init policy | [0062](ADR-0062-mount-aware-vfs-and-shared-open-descriptions.md) (boot-only mutation), [0070](ADR-0070-fstab-boot-mounts-and-shared-disks.md) (fstab/fallback policy) | [0073](ADR-0073-best-effort-init-mounts.md) (mount failure/default policy), [0095](ADR-0095-blocking-vfs.md) (mount continuation storage), [0103](ADR-0103-devfs.md) (initial namespace), [0105](ADR-0105-block-devices.md) (disk lookup and duplicate admission), [0107](ADR-0107-dynamic-unmount.md) (mount lifetime) |
+| [0072](ADR-0072-runtime-mounts-and-userspace-init.md) | Runtime mounts and userspace initialization | Accepted | Namespace publication/mount ABI/init policy | [0062](ADR-0062-mount-aware-vfs-and-shared-open-descriptions.md) (boot-only mutation), [0070](ADR-0070-fstab-boot-mounts-and-shared-disks.md) (fstab/fallback policy) | [0073](ADR-0073-best-effort-init-mounts.md) (mount failure/default policy), [0095](ADR-0095-blocking-vfs.md) (mount continuation storage), [0103](ADR-0103-devfs.md) (initial namespace), [0105](ADR-0105-block-devices.md) (disk lookup and duplicate admission), [0107](ADR-0107-dynamic-unmount.md) (mount lifetime), [0123](ADR-0123-tmpfs.md) (mount sources, types and data) |
 
 | [0073](ADR-0073-best-effort-init-mounts.md) | Best-effort init mounts | Accepted | Userspace boot/mount failure policy | [0072](ADR-0072-runtime-mounts-and-userspace-init.md) (mount failure/default policy) | - |
 
@@ -141,5 +141,6 @@ growth.
 | [0120](ADR-0120-symbolic-links-and-special-nodes.md) | Symbolic links and special nodes | Accepted | VFS, syscall ABI and libc | [0099](ADR-0099-file-metadata.md), [0115](ADR-0115-realpath.md), [0119](ADR-0119-file-metadata-updates.md) (symbolic links only) | - |
 | [0121](ADR-0121-sbase.md) | Standalone sbase providers and invocation coverage | Accepted | Userspace, testing and distribution | [0085](ADR-0085-fractional-sleep.md) (parsing arithmetic) | - |
 | [0122](ADR-0122-page-store.md) | Sparse shared page storage | Accepted | Memory, frame lifetime and shared budgets | - | - |
+| [0123](ADR-0123-tmpfs.md) | Detachable tmpfs and temporary storage | Accepted | VFS, mount ABI, boot and memory budgets | [0072](ADR-0072-runtime-mounts-and-userspace-init.md) (mount sources, types and data) | - |
 
 Use [`TEMPLATE.md`](TEMPLATE.md) for new decisions.

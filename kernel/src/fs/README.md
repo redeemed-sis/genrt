@@ -2,7 +2,8 @@
 
 The mount-aware VFS separates pathname, descriptor, and process policy from
 filesystem backends. The production root is readonly initramfs-backed ramfs;
-userspace can mount FAT32 partitions from QEMU virtio or Pi microSD.
+userspace can mount independent tmpfs instances and FAT32 partitions from
+QEMU virtio or Pi microSD.
 `/init` reads `/etc/fstab` from initramfs; there is no implicit disk mount.
 The writable test backend is enabled only for controlled tests.
 
@@ -21,6 +22,7 @@ The writable test backend is enabled only for controlled tests.
 | `ramfs`, `initramfs` | Readonly archive adapter and deterministic boot indexing |
 | `devfs` | Flat view of the [kernel device registry](../device.rs) at `/dev` |
 | [procfs](procfs/mod.rs) | Nested, kernel-published reports and controls at `/proc` |
+| [tmpfs](tmpfs/mod.rs) | Volatile directories, sparse files and per-mount accounting |
 | `fat` | Leased FAT32 operations, stable nodes and sector adaptation |
 | `mounts` | Source lookup, block claims and mount publication |
 | `testfs` (test-only) | Independent writable/generated instances and blocking I/O fixture |
@@ -36,9 +38,11 @@ The namespace has room for 16 more mounts beyond the root, devfs and procfs.
 Mountpoint crossing and conflict checks use filesystem-instance/node identity,
 so FAT case and short-name aliases cannot bypass a mounted filesystem.
 
-`mount(source, target, type, flags, data)` resolves the source from root or cwd.
-It requires a registered FAT32 partition, an absolute
-existing directory, `vfat`/`fat32`, flags zero or `MS_RDONLY`, and NULL data.
+`mount(source, target, type, flags, data)` requires an existing absolute
+target directory and flags zero or `MS_RDONLY`. For `vfat`/`fat32`, resolve
+a registered partition from root or cwd and require NULL data. For `tmpfs`,
+require the literal source `tmpfs` and NULL or `size=<bytes>` data; do not
+resolve a device. Each instance consumes one runtime slot.
 There is no credentials model yet: every process can request global mounts.
 Root replacement is unsupported. Partition reservation, path
 resolution and filesystem construction are preemptible task work; no
@@ -61,7 +65,9 @@ temporary pins. Open descriptions drop private state before releasing locations.
 requires exclusive ownership, then closes admission. A stale crossing, active
 user or second removal returns `EBUSY`; no wait for readers. The writable
 backend synchronizes with **both locks released**. Failure reopens admission;
-success removes the entry and drops it outside the locks, releasing the claim.
+success drops the entry outside the locks, releasing the partition claim
+or discarding the virtual instance. A reusable label cannot serve as the
+device-source guard for an unmount.
 FAT retries only interrupted final metadata publication before further work,
 or a final device barrier on the next unmount. Failed payload and namespace
 mutations stay latched. See [ADR-0107](../../../memory/decisions/ADR-0107-dynamic-unmount.md).
@@ -112,8 +118,8 @@ Open descriptors always continue to identify their pinned objects.
 
 | Creation in an otherwise valid, absent slot | Regular mknod | symlink | Character/block mknod |
 | --- | --- | --- | --- |
-| ramfs, devfs, procfs, read-only FAT | EROFS | EROFS | EROFS |
-| Writable FAT32 | Exclusive regular creation | ENOTSUP | ENOTSUP |
+| ramfs, devfs, procfs, read-only FAT or tmpfs | EROFS | EROFS | EROFS |
+| Writable FAT32 or tmpfs | Exclusive regular creation | ENOTSUP | ENOTSUP |
 | Mutable testfs | Exclusive regular creation | Verbatim target | Metadata only |
 
 Device nodes on testfs never open a driver (`ENOTSUP`) or supply a block
@@ -206,6 +212,32 @@ EOF and writes atomically across independent opens.
 retains its immutable indexes, rejects duplicate/conflicting archive paths,
 and enumerates immediate children in deterministic sorted order. File bytes
 continue to borrow the original archive, without copying them into VFS storage.
+
+## Temporary filesystems
+
+A [tmpfs instance](tmpfs/mod.rs) owns a root, a monotonic inode counter and
+a [directory index](tmpfs/directory.rs) sorted by parent ID and stored name.
+Each entry retains its typed child, never a VFS dentry or a parent pointer.
+Closing the last description of a linked object cannot erase it. Unlink or
+replacement releases the name, not an open file. Recreating it assigns a new ID.
+The VFS serializes binding changes and handles directory and mount pins.
+
+All opens of a regular file share one
+[PageStore](../memory/README.md#shared-page-storage).
+Append chooses EOF under its task lease. The object's metadata lease orders
+signed offset checks, writes, truncate and stat. Seek positions, status flags
+and reusable staging remain on open descriptions. Shrink releases discarded
+pages; a re-extended tail and sparse gaps read as zero.
+
+One mount budget covers the root and all object values, the store value for
+each file, stored name bytes, directory and page index capacities, and resident
+data frames. Neither holes nor aliases add data charges. Quota follows an
+unlinked object until its last reference disappears. Allocator overhead, Arc
+headers, transient copies and generic VFS objects are outside this accounting.
+Budget exhaustion yields `ENOSPC`; metadata pressure or fallible allocation
+failure yields `ENOMEM`. No disk sync, swap, or background reclamation is needed.
+See [configuration](../../../docs/storage.md#temporary-storage) and
+[ADR-0123](../../../memory/decisions/ADR-0123-tmpfs.md).
 
 ## Device nodes
 
@@ -344,6 +376,9 @@ EACCES. These are advisory checks, not authorization for later I/O or exec.
   The generated archive still has fixed ownership and zero mtime. All is
   read-only regardless of mode. File size is payload length. Preferred I/O
   is 4096 bytes; per-object allocation is unavailable (zero blocks).
+- Tmpfs records masked creation permissions and the fixed user and group.
+  The root starts at 0777. Block size is one page; `st_blocks` counts only
+  resident data in 512-byte units. Write and truncate update modification time.
 - FAT32 synthesizes uid/gid 0, 0755 directories and 0644 files. A linked
   object has one link; a detached file has zero regardless of open count.
   Read-only mounts/media clear write bits, as does a regular file's FAT
@@ -379,10 +414,10 @@ inode never redirects to a replacement.
 
 | Backend | Mode | Owner/group | Access and modification times |
 | --- | --- | --- | --- |
-| ramfs, devfs, procfs, read-only FAT mount or media | EROFS | EROFS | EROFS |
+| ramfs, devfs, procfs, read-only tmpfs or FAT mount or media | EROFS | EROFS | EROFS |
 | Writable FAT regular file | 0644 or 0444 | 0 or unchanged | UTC day / two seconds |
 | Writable FAT directory | 0755 only | 0 or unchanged | As above, except root has no slot |
-| Mutable testfs entries | 0000 through 0777 | Existing IDs or unchanged | Signed seconds and nanoseconds |
+| Writable tmpfs or mutable testfs entries | 0000 through 0777 | Existing IDs or unchanged | Signed seconds and nanoseconds |
 
 Read-only policy applies even to identical requests. On writable objects,
 an unchanged supported value succeeds. Each ID of -1 preserves that field;
@@ -560,7 +595,7 @@ retires raw UART open (28).
 the process creation mask. OPENAT with O_CREAT, MKDIRAT and MKNODAT
 snapshot it before lookup. VFS passes the effective mode only on creation, never
 as a permission update on reopen, append or truncate. FAT32 keeps its
-synthetic modes; the writable test filesystem records the actual mode.
+synthetic modes; tmpfs and the writable test filesystem record the actual mode.
 
 `lseek` (27) acts on the shared regular-file description. Directories support
 only a reset to cookie zero via `lseek(fd, 0, SEEK_SET)`. `O_CREAT | O_EXCL`

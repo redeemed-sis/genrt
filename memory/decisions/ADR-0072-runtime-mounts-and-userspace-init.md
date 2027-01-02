@@ -4,6 +4,9 @@
 
 Accepted
 
+Partially superseded by [ADR-0123](ADR-0123-tmpfs.md) for virtual sources,
+the filesystem allowlist and optional tmpfs mount data.
+
 Partially superseded by [ADR-0107](ADR-0107-dynamic-unmount.md) for runtime
 mount lifetime and reclamation.
 

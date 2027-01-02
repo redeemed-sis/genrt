@@ -214,10 +214,10 @@ cache supplies synthetic results.
 
 Include `<stdlib.h>` and pass a writable array ending in at least six
 `X` characters. The [adapter](temporary.c) replaces the trailing run in
-place. For example, with the default writable DATA mount:
+place. For example, on a stock diskless boot:
 
 ```c
-char path[] = "/mnt/disk/DATA/log-XXXXXX";
+char path[] = "/tmp/log-XXXXXX";
 int fd = mkstemp(path);
 ```
 
@@ -225,15 +225,17 @@ int fd = mkstemp(path);
 a directory and returns the same array or NULL. Invalid templates set
 EINVAL. Use a fresh template for each call. The caller chooses the parent:
 relative paths use cwd, and neither function consults TMPDIR or creates
-`/tmp`. The stock initramfs is read-only. Files on FAT32 are persistent;
+`/tmp`. The stock initializer mounts
+[volatile storage](../../../docs/storage.md#temporary-storage) there over a
+read-only archive directory. Files on FAT32 are persistent;
 close descriptors and remove unwanted entries with unlink or rmdir.
 
 The monotonic clock selects a starting name, not a secret. Each attempt
 uses one exclusive open (O_RDWR | O_CREAT | O_EXCL, 0600) or mkdir (0700).
 Only EEXIST advances to another candidate, up to TMP_MAX attempts (32 in
 this sysroot). The kernel applies [umask](../aarch64/README.md#file-creation-mask)
-once. FAT32 synthesizes permissions; the requested modes do not provide
-Unix access isolation on that backend.
+once. Tmpfs records the resulting mode. FAT32 synthesizes permissions; the
+requested modes do not provide Unix access isolation on that backend.
 
 ## Dynamic allocation
 

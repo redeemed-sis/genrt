@@ -39,6 +39,8 @@ static int read_pattern(int fd, size_t length) {
     return read(fd, bytes, 1) == 0;
 }
 
+#include "temporary_files.h"
+
 static void contents(const char *subject, const char *path, const char *expected);
 
 static void boot_mount_policy(int writing) {
@@ -50,19 +52,7 @@ static void boot_mount_policy(int writing) {
     check((open("/mnt/disk/SUB/seed.txt", O_RDONLY) == -1 && errno == ENOENT), subject);
     struct stat lower, current;
     check(fstat(covered, &lower) == 0 && S_ISDIR(lower.st_mode), subject);
-    pid_t initializer = fork();
-    check(initializer >= 0, subject);
-    if (initializer == 0) {
-        int input = open("/.__genrt_test__/init-input", O_RDONLY);
-        if (input < 0 || dup2(input, 0) != 0) _exit(125);
-        if (input != 0) close(input);
-        char *argv[] = {"init", NULL};
-        execve("/.__genrt_test__/bin/init", argv, NULL);
-        _exit(126);
-    }
-    int init_status = -1;
-    check(waitpid(initializer, &init_status, 0) == initializer
-          && WIFEXITED(init_status) && WEXITSTATUS(init_status) == 0, subject);
+    run_init(subject);
     /* The covered directory and cwd remain valid rather than being rewritten. */
     check(!realpath(".", NULL) && errno == ENOENT, subject);
     check(fpathconf(covered, _PC_NAME_MAX) == NAME_MAX
@@ -472,15 +462,7 @@ static void exclusive_creation(int writing) {
           && close(fd) == 0, subject);
 }
 
-static void text_file(const char *path, const char *expected, const char *subject) {
-    char bytes[256];
-    int fd = open(path, O_RDONLY);
-    size_t length = strlen(expected);
-    check(fd >= 3 && length <= sizeof(bytes)
-          && read(fd, bytes, sizeof(bytes)) == (ssize_t)length
-          && memcmp(bytes, expected, length) == 0 && fsync(fd) == 0
-          && close(fd) == 0, subject);
-}
+
 
 static void temporary_creation(void) {
     const char *subject = "temporary-creation";
@@ -490,47 +472,7 @@ static void temporary_creation(void) {
     check(mkstemp(ro_file) == -1 && errno == EROFS, subject);
     check(mkdtemp(ro_dir) == NULL && errno == EROFS, subject);
 
-    /* Keep all entries until both creators finish. The inherited descriptor
-     * collects one pair of paths per child in a single shared-offset write. */
-    static const char pattern[] = "/mnt/disk/temporary-XXXXXX";
-    struct paths { char file[sizeof(pattern)], dir[sizeof(pattern)]; };
-    char report[] = "/mnt/disk/temporary-000000";
-    int out = open(report, O_CREAT | O_EXCL | O_RDWR, 0600);
-    check(out >= 3 && write(out, "keep", 4) == 4, subject);
-    pid_t children[2];
-    for (int i = 0; i < 2; ++i) {
-        check(sched_setforkaffinity(i + 1) == 0, subject);
-        children[i] = fork();
-        check(children[i] >= 0, subject);
-        if (children[i] == 0) {
-            struct paths paths;
-            memcpy(paths.file, pattern, sizeof(pattern));
-            memcpy(paths.dir, pattern, sizeof(pattern));
-            int fd = mkstemp(paths.file);
-            char byte;
-            if (fd < 0 || write(fd, "T", 1) != 1 || lseek(fd, 0, SEEK_SET) != 0
-                || read(fd, &byte, 1) != 1 || byte != 'T' || close(fd) != 0) _exit(1);
-            if (mkdtemp(paths.dir) != paths.dir) _exit(2);
-            _exit(write(out, &paths, sizeof(paths)) == sizeof(paths) ? 0 : 3);
-        }
-    }
-    for (int i = 0; i < 2; ++i) {
-        int status;
-        check(waitpid(children[i], &status, 0) == children[i]
-              && WIFEXITED(status) && WEXITSTATUS(status) == 0, subject);
-    }
-    char marker[4];
-    check(lseek(out, 0, SEEK_SET) == 0 && read(out, marker, 4) == 4
-          && !memcmp(marker, "keep", 4), subject);
-    for (int i = 0; i < 2; ++i) {
-        struct paths paths;
-        struct stat st;
-        check(read(out, &paths, sizeof(paths)) == sizeof(paths), subject);
-        text_file(paths.file, "T", subject);
-        check(stat(paths.dir, &st) == 0 && S_ISDIR(st.st_mode)
-              && unlink(paths.file) == 0 && rmdir(paths.dir) == 0, subject);
-    }
-    check(close(out) == 0 && unlink(report) == 0, subject);
+    temporary_pairs(subject, "/mnt/disk");
     gtrt_pass(PRODUCER, subject);
 }
 
@@ -1032,12 +974,77 @@ static void file_metadata(int writing) {
     gtrt_pass(PRODUCER, subject);
 }
 
+static void tmpfs_lifecycle(void) {
+    const char *subject = "tmpfs-lifecycle";
+    gtrt_case_start(PRODUCER, subject);
+    const char *path = "/tmp/live";
+    struct stat root, old, current;
+    /* No tmpfs contents may survive the FAT persistence reboot. */
+    check(stat("/tmp", &root) == 0 && access("/tmp/volatile", F_OK) == -1
+          && errno == ENOENT, subject);
+    mode_t mask = umask(0027);
+    int fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0666);
+    umask(mask);
+    off_t gap = 1LL << 30;
+    check(fd >= 3 && lseek(fd, gap, SEEK_SET) == gap && write(fd, "abc", 3) == 3
+          && fstat(fd, &old) == 0 && (old.st_mode & 0777) == 0640
+          && old.st_size == gap + 3 && old.st_blocks == 8 && close(fd) == 0, subject);
+    fd = open(path, O_RDWR);
+    int append = open(path, O_WRONLY | O_APPEND);
+    check(fd >= 3 && append >= 3 && write(append, "d", 1) == 1 && close(append) == 0
+          && ftruncate(fd, gap + 1) == 0 && ftruncate(fd, gap + 4) == 0
+          && unlink(path) == 0 && fstat(fd, &old) == 0 && !old.st_nlink, subject);
+    int replacement = open(path, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    check(replacement >= 3 && fstat(replacement, &current) == 0 && old.st_ino != current.st_ino
+          && write(replacement, "new", 3) == 3 && close(replacement) == 0, subject);
+    char bytes[5];
+    check(lseek(fd, gap - 1, SEEK_SET) == gap - 1 && read(fd, bytes, 5) == 5
+          && !memcmp(bytes, "\0a\0\0\0", 5) && umount("/tmp") == -GENRT_EBUSY
+          && close(fd) == 0, subject);
+    check(chdir("/tmp") == 0 && umount("/tmp") == -GENRT_EBUSY && chdir("/") == 0, subject);
+    run_program(subject, "/bin/mount", ARGS("mount", "-a", "-t", "tmpfs"), 0, "", "");
+    run_program(subject, "/bin/umount", ARGS("umount", "tmpfs"), 1, "",
+                "umount: tmpfs: specify the mountpoint\n");
+    check(genrt_umount_source("/tmp", "tmpfs") == -GENRT_EBUSY, subject);
+    text_file(path, "new", subject);
+
+    check(mkdir("/tmp/inner", 0700) == 0, subject);
+    run_program(subject, "/bin/mount",
+                ARGS("mount", "-t", "tmpfs", "-o", "size=8192", "tmpfs", "/tmp/inner"), 0, "", "");
+    check(stat("/tmp/inner", &current) == 0 && current.st_dev != root.st_dev
+          && umount("/tmp") == -GENRT_EBUSY, subject);
+    run_program(subject, "/bin/mount", ARGS("mount", "-t", "tmpfs"), 0,
+                "tmpfs on /tmp type tmpfs (rw)\ntmpfs on /tmp/inner type tmpfs (rw,size=8192)\n", "");
+    fd = open("/tmp/inner/live", O_CREAT | O_EXCL | O_RDWR, 0600);
+    check(fd >= 3 && write(fd, "x", 1) == 1 && lseek(fd, 4096, SEEK_SET) == 4096
+          && write(fd, "y", 1) == -1 && errno == ENOSPC && close(fd) == 0, subject);
+    text_file("/tmp/inner/live", "x", subject);
+    text_file(path, "new", subject);
+    check(umount("/tmp/inner") == 0 && rename(path, "/tmp/inner/moved") == 0
+          && rmdir("/tmp/inner") == -1 && errno == ENOTEMPTY, subject);
+    DIR *dir = opendir("/tmp/inner");
+    struct dirent *entry = dir ? readdir(dir) : NULL;
+    check(entry && entry->d_type == DT_REG && !strcmp(entry->d_name, "moved")
+          && !readdir(dir) && closedir(dir) == 0, subject);
+    check(rename("/tmp/inner/moved", path) == 0 && rmdir("/tmp/inner") == 0, subject);
+    run_program(subject, "/bin/umount", ARGS("umount", "/tmp"), 0, "", "");
+    check(mount("tmpfs", "/tmp", "tmpfs", MS_RDONLY, NULL) == 0
+          && access(path, F_OK) == -1 && errno == ENOENT
+          && open(path, O_CREAT | O_WRONLY, 0600) == -1 && errno == EROFS
+          && mkdir(path, 0700) == -1 && errno == EROFS && umount("/tmp") == 0, subject);
+    run_program(subject, "/bin/mount", ARGS("mount", "-t", "tmpfs", "tmpfs", "/tmp"), 0, "", "");
+    fd = open("/tmp/volatile", O_CREAT | O_EXCL | O_WRONLY, 0600);
+    check(fd >= 3 && write(fd, "lost", 4) == 4 && close(fd) == 0, subject);
+    gtrt_pass(PRODUCER, subject);
+}
+
 static void dynamic_mounts(int writing) {
     const char *subject = "dynamic-mounts";
     char *parent = "/mnt/disk", *target = "/mnt/disk/EXTRA", *source = "/dev/disk0p2";
     const char *seed = "/mnt/disk/EXTRA/seed.txt";
     const char *rows = "initramfs / ramfs ro 0 0\ndevfs /dev devfs rw 0 0\nprocfs /proc proc rw 0 0\n"
-                       "/dev/disk0p1 /mnt/disk vfat rw 0 0\n/dev/disk0p2 /mnt/disk/EXTRA vfat ro 0 0\n";
+                       "/dev/disk0p1 /mnt/disk vfat rw 0 0\n/dev/disk0p2 /mnt/disk/EXTRA vfat ro 0 0\n"
+                       "tmpfs /tmp tmpfs rw 0 0\n";
     gtrt_case_start(PRODUCER, subject);
     check(umount(NULL) == -GENRT_EFAULT && umount("/") == -GENRT_EBUSY
           && umount("/dev") == -GENRT_EBUSY && umount("/proc") == -GENRT_EBUSY
@@ -1146,6 +1153,7 @@ int main(int argc, char **argv) {
     check(alias >= 3 && lseek(alias, 0, SEEK_CUR) == PERSIST_BYTES && close(alias) == 0, subject);
     check(fsync(fd) == 0 && close(fd) == 0, subject);
     gtrt_pass(PRODUCER, subject);
+    tmpfs_lifecycle();
     dynamic_mounts(writing);
     gtrt_case_start(PRODUCER, "storage-poweroff");
     gtrt_terminal(PRODUCER, "storage-poweroff", "POWER_OFF");

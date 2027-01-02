@@ -384,6 +384,12 @@ Changes that invalidate one require architecture review and an ADR.
   mounts a disk. Runtime mount publication is bounded and atomic under SMP;
   callbacks, path resolution, allocation and destruction stay outside its lock.
   Existing locations remain pinned; fresh traversals observe published mounts.
+- A [tmpfs](decisions/ADR-0123-tmpfs.md) source label is neither a block
+  claim nor an instance identity. Detach by mountpoint. Store typed children
+  independently of weak VFS caches. Linked names and live opens retain the
+  same object and budget; replacement never redirects an existing open.
+  Charge persistent metadata against the shared heap allowance as well as
+  the mount budget. Data frames consume only the latter. Never spill to disk.
 - Resolve symbolic links iteratively from a pinned parent or the root.
   Preserve the suffix and final-component rules across mount crossings.
   Bound both expansion count and bytes. Never resolve a device number

@@ -265,9 +265,10 @@ the system initializer by default; the shell resides at `/bin/shell`.
 The kernel mounts [devfs](../kernel/src/fs/README.md#device-nodes) at `/dev`
 before `/init`. Disk and partition paths support read-only raw access, seek
 and byte-capacity queries through `stat` or `fstat`.
-`user/initramfs/etc/fstab` requests `/dev/disk0p1` read-only at `/mnt/disk`
+`user/initramfs/etc/fstab` requests [tmpfs](../docs/storage.md#temporary-storage)
+at `/tmp` first, then `/dev/disk0p1` read-only at `/mnt/disk`
 and `/dev/disk0p2` read-write at `/mnt/disk/DATA`. Diskless boot continues
-with warnings; use an empty or comments-only fstab to omit these attempts.
+with warnings; keep just the tmpfs row to omit disk requests.
 The kernel parses the archive and loads ELF segments; QEMU
 does not set the userspace PC.
 
@@ -304,7 +305,9 @@ does not set the userspace PC.
   `fsync(fd)` through `<unistd.h>`. File requests are not capped at 1024 bytes;
   short results still require the usual retry loop. See [storage](../docs/storage.md).
 - `<sys/mount.h>` exposes the Linux-shaped genrt subset: partition paths,
-  absolute existing targets, `vfat`/`fat32`, flags zero or `MS_RDONLY`, NULL data.
+  `vfat`/`fat32` with NULL data, or source and type `tmpfs` with optional
+  `size=<bytes>` data. Targets are existing absolute directories; flags are
+  zero or `MS_RDONLY`.
   Both `mount` and `umount(target)` return direct negative errno, not libc
   `errno`. Mount changes are global; there is no privilege enforcement.
 - `<genrt/affinity.h>` exposes fixed CPU sets and immutable process-affinity queries.

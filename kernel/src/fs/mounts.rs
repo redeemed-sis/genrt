@@ -1,11 +1,24 @@
-//! Resolve a real source inode, claim its sector view and publish one mount.
+//! Select a new virtual instance or claim the resolved partition's sector view.
 
 use super::{
     fat::Fat,
+    tmpfs::TmpFs,
     vfs::{Location, Namespace},
 };
 use crate::errno::{self, Errno};
-use alloc::sync::Arc;
+use alloc::{sync::Arc, vec::Vec};
+
+fn tmpfs_limit(data: &[u8]) -> Result<usize, Errno> {
+    let bytes = data.strip_prefix(b"size=").ok_or(errno::EINVAL)?;
+    if bytes.len() > usize::MAX.ilog10() as usize + 1 || !bytes.iter().all(u8::is_ascii_digit) {
+        return Err(errno::EINVAL);
+    }
+    core::str::from_utf8(bytes)
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .filter(|&n| n > 0)
+        .ok_or(errno::EINVAL)
+}
 
 pub(super) fn mount(
     namespace: &Namespace,
@@ -14,13 +27,24 @@ pub(super) fn mount(
     target: &[u8],
     fstype: &[u8],
     flags: usize,
-    data: usize,
+    data: Option<Vec<u8>>,
 ) -> Result<(), Errno> {
-    if flags > 1 || data != 0 || !target.starts_with(b"/") || target.contains(&0) {
+    if flags > 1 || !target.starts_with(b"/") || target.contains(&0) {
         return Err(errno::EINVAL);
     }
     if target.len() > crate::config::GENRT_PATH_MAX {
         return Err(errno::ENAMETOOLONG);
+    }
+    if fstype == b"tmpfs" {
+        if source != b"tmpfs" {
+            return Err(errno::EINVAL);
+        }
+        let limit = data.as_deref().map(tmpfs_limit).transpose()?;
+        let fs = Arc::new(TmpFs::new(flags == 1, limit)?);
+        return namespace.mount_virtual(target, fs, b"tmpfs", data);
+    }
+    if data.is_some() {
+        return Err(errno::EINVAL);
     }
     if !matches!(fstype, b"vfat" | b"fat32") {
         return Err(errno::ENOTSUP);
@@ -178,7 +202,7 @@ mod tests {
     }
 
     fn call(ns: &Namespace, source: &[u8], target: &[u8], flags: usize) -> Result<(), Errno> {
-        mount(ns, ns.root(), source, target, b"vfat", flags, 0)
+        mount(ns, ns.root(), source, target, b"vfat", flags, None)
     }
     fn resolve(ns: &Namespace, path: &[u8]) -> Result<Location, Errno> {
         ns.resolve(ns.root(), path, Default::default())

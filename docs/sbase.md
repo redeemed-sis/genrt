@@ -7,11 +7,11 @@ utility needs a kernel dispatch hook, writable root or host libc.
 
 ## Using the commands
 
-On a system with writable DATA, use a fresh directory:
+Use a fresh directory on the stock [tmpfs](storage.md#temporary-storage):
 
 ```sh
-mkdir /mnt/disk/DATA/demo
-cd /mnt/disk/DATA/demo
+mkdir /tmp/demo
+cd /tmp/demo
 echo hello > sample
 cp sample copy
 mv copy saved
@@ -22,8 +22,8 @@ mktemp -p . scratch.XXXXXX
 ```
 
 `mktemp` prints the created name. Remove that file by name when done.
-Set `TMPDIR` or name a writable location explicitly; the default image
-does not provide `/tmp`. `init` supplies `PATH=/bin`, `HOME=/`, `USER=root`
+Use a writable DATA directory instead if the result must survive a reboot.
+`init` supplies `PATH=/bin`, `HOME=/`, `USER=root`
 and `LOGNAME=root`. `env`, `which` and child processes see the inherited
 environment. The shell still has its own command lookup and grammar;
 there is no requirement for pipes or shell quoting.

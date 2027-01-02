@@ -4,8 +4,9 @@
 
 #define MS_RDONLY 1UL
 
-/* Supports partition paths, absolute existing directories, vfat/fat32,
- * 0/MS_RDONLY and NULL data. Returns zero or direct negative errno. */
+/* Use a partition path for vfat/fat32 or "tmpfs" for a new tmpfs instance.
+ * The target is an absolute existing directory. Flags: 0/MS_RDONLY.
+ * Data: NULL, or "size=<bytes>" on tmpfs. Returns zero or negative errno. */
 static inline int mount(const char *source, const char *target,
                         const char *filesystemtype, unsigned long mountflags,
                         const void *data) {

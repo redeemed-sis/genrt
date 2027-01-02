@@ -27,7 +27,8 @@ cargo xtask run-aarch64
 ```
 
 QEMU uses your terminal as the serial console. No disk is required:
-`/init` warns about the two missing FAT32 mounts and starts the shell.
+`/init` mounts a writable [RAM-backed `/tmp`](docs/storage.md#temporary-storage),
+warns about the two missing FAT32 mounts and starts the shell.
 Try these commands at the `root@genrt:/#` prompt:
 
 ```sh

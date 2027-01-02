@@ -256,12 +256,17 @@ fn execute(context: &mut ActiveContext<'_>, request: SyscallRequest) -> Result<u
             Ok(0)
         }
         SYS_MOUNT => {
-            if request.arg(3) > 1 || request.arg(4) != 0 {
+            if request.arg(3) > 1 {
                 return Err(errno::EINVAL);
             }
             let source = copy_path(request.arg(0))?;
             let target = copy_path(request.arg(1))?;
             let fstype = copy_path(request.arg(2))?;
+            let data = match request.arg(4) {
+                0 => None,
+                ptr if fstype == b"tmpfs" => Some(copy_path(ptr)?),
+                _ => return Err(errno::EINVAL),
+            };
 
             mount(
                 namespace()?,
@@ -270,7 +275,7 @@ fn execute(context: &mut ActiveContext<'_>, request: SyscallRequest) -> Result<u
                 &target,
                 &fstype,
                 request.arg(3),
-                request.arg(4),
+                data,
             )?;
             Ok(0)
         }

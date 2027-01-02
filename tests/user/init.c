@@ -74,7 +74,8 @@ int init_test_dprintf(int fd, const char *format, ...) {
     return 0;
 }
 long genrt_syscall5(long nr, long source, long target, long type, long flags, long data) {
-    if (nr != SYS_MOUNT || !source || !type || data || (flags != 0 && flags != MS_RDONLY)) return -22;
+    if (nr != SYS_MOUNT || !source || !type || (flags != 0 && flags != MS_RDONLY)) return -22;
+    if (data && (strcmp((char *)type, "tmpfs") || strcmp((char *)data, "size=8192"))) return -22;
     if (mounts < 2) snprintf(mounted[mounts], sizeof(mounted[0]), "%s", (char *)target);
     unsigned attempt = (unsigned)mounts++;
     return fail_mount & (1u << attempt) ? -GENRT_EIO : 0;
@@ -161,6 +162,10 @@ int main(void) {
     CHECK(init_program_main() == 1 && executed == 1 && mounts == 0 && closed == 1);
     reset("/dev/disk0p1 /mnt/disk vfat rw 0 0\ninvalid\n");
     CHECK(init_program_main() == 1 && mounts == 0 && executed == 0);
+    reset("tmpfs /tmp tmpfs size=8192,rw 0 0\n/dev/disk0p1 /mnt/disk vfat ro 0 0\n");
+    fail_mount = 1;
+    CHECK(init_program_main() == 1 && mounts == 2 && executed && stderr_only && warnings == 1);
+    CHECK(strstr(warning_text[0], "tmpfs on /tmp") && !strcmp(mounted[1], "/mnt/disk"));
     for (int failures = 1; failures <= 3; failures++) {
         reset("/dev/disk0p1 /mnt/disk vfat rw 0 0\n/dev/disk0p2 /mnt/disk/DATA vfat rw 0 0\n");
         fail_mount = failures;
@@ -179,6 +184,9 @@ int main(void) {
     CHECK(parse("/dev/controller /a vfat rw 0 0\n/dev/./controller /b vfat ro 0 0") == 0);
     CHECK(parse("/dev/disk32p5 /a vfat rw 0 0") == 0);
     const char *bad[] = {
+        "tmpfs /tmp vfat rw 0 0", "/dev/disk0p1 /tmp tmpfs rw 0 0",
+        "tmpfs /tmp tmpfs size=0 0 0", "tmpfs /tmp tmpfs size=1G 0 0",
+        "/dev/disk0p1 /a vfat size=8192 0 0",
         "/dev/disk0p1 /a ext4 rw 0 0", "/dev/disk0p1 /a vfat rw 0 1",
         "/dev/disk0p1 /a vfat unknown 0 0", "/dev/disk0p1 relative vfat rw 0 0",
         "relative /a vfat rw 0 0", "/dev/disk0p1 /a\\400 vfat rw 0 0"

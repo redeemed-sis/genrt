@@ -205,6 +205,12 @@ The [temporary creation host test](../tests/user/temporary.c) checks template
 validation, exclusive creation flags, requested modes, collision retries,
 exhaustion and error propagation. The [QEMU storage case](../tests/qemu/README.md)
 exercises both public functions on writable and read-only FAT32.
+Four-CPU `smp-userspace-contract` also runs the production initializer and
+shell without a disk. `tmpfs-diskless` checks the mount report and concurrent
+`mkstemp`/`mkdtemp` creation and cleanup. `tmpfs-lifecycle` in `storage-contract`
+checks that tmpfs loses its marker on the same reboot that preserves FAT data.
+[Host tests](../kernel/src/fs/tmpfs/tests.rs) verify quota, rollback, sparse
+tails, modes and final-close reclamation.
 See [FAT measurements](storage.md#sequential-io-measurements) for the opt-in
 Linux host benchmark and standalone board executable. Timing is not a CI gate.
 It also copies the production sleep ELF to FAT, syncs it, and executes the

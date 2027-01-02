@@ -12,6 +12,11 @@ pub(super) enum Source {
         kind: &'static [u8],
         readonly: bool,
     },
+    Virtual {
+        kind: &'static [u8],
+        readonly: bool,
+        option: Option<Vec<u8>>,
+    },
 }
 
 struct Attachment {
@@ -173,6 +178,35 @@ impl Namespace {
         )
     }
 
+    /// Publish an independent, detachable instance without claiming a device.
+    /// # Arguments
+    /// * `target` - Existing absolute directory.
+    /// * `backend` - Fresh instance for this mount only.
+    /// * `kind` - Reusable source label and filesystem type.
+    /// * `option` - Validated, whitespace-free configuration for the report.
+    /// # Returns
+    /// Success after publication. May allocate and sleep in task context.
+    /// # Errors
+    /// Resolution, mount conflict or capacity errors leave no attachment.
+    pub(in crate::fs) fn mount_virtual<B: Backend>(
+        &self,
+        target: &[u8],
+        backend: Arc<B>,
+        kind: &'static [u8],
+        option: Option<Vec<u8>>,
+    ) -> Result<(), Errno> {
+        let readonly = backend.readonly();
+        self.install(
+            target,
+            backend,
+            Source::Virtual {
+                kind,
+                readonly,
+                option,
+            },
+        )
+    }
+
     fn install<B: Backend>(
         &self,
         path: &[u8],
@@ -277,12 +311,14 @@ impl Namespace {
         if !Arc::ptr_eq(&location.dentry, &location.mount.root) {
             return Err(errno::EINVAL);
         }
-        let Source::Device { path, .. } = &location.mount.source else {
-            return Err(errno::EBUSY);
-        };
-        // A device lookup in userspace must never detach a replacement disk.
-        if expected_source.is_some_and(|expected| expected != path) {
-            return Err(errno::EBUSY);
+        // A virtual label is reusable, never a stable device lookup guard.
+        match &location.mount.source {
+            Source::Kernel { .. } => return Err(errno::EBUSY),
+            Source::Virtual { .. } if expected_source.is_some() => return Err(errno::EBUSY),
+            Source::Device { path, .. } if expected_source.is_some_and(|s| s != path) => {
+                return Err(errno::EBUSY);
+            }
+            _ => {}
         }
         let device = location.device();
         drop(location);
@@ -366,17 +402,22 @@ impl Namespace {
 
 impl Mount {
     fn append_row(&self, out: &mut Vec<u8>) -> Result<(), Errno> {
-        let (source, kind, readonly) = match &self.source {
+        let (source, kind, readonly, option) = match &self.source {
             Source::Kernel {
                 name,
                 kind,
                 readonly,
-            } => (*name, *kind, *readonly),
+            } => (*name, *kind, *readonly, None),
             Source::Device {
                 path,
                 kind,
                 readonly,
-            } => (path.as_slice(), *kind, *readonly),
+            } => (path.as_slice(), *kind, *readonly, None),
+            Source::Virtual {
+                kind,
+                readonly,
+                option,
+            } => (*kind, *kind, *readonly, option.as_deref()),
         };
         let path = match &self.covered {
             Some(at) => build_path(at.components(), true)?,
@@ -387,14 +428,21 @@ impl Mount {
         } else {
             b"/"
         };
-        out.try_reserve(4 * (source.len() + target.len()) + kind.len() + 10)
-            .map_err(|_| errno::ENOMEM)?;
+        out.try_reserve(
+            4 * (source.len() + target.len()) + kind.len() + 11 + option.map_or(0, <[u8]>::len),
+        )
+        .map_err(|_| errno::ENOMEM)?;
         escape(out, source);
         out.push(b' ');
         escape(out, target);
         out.push(b' ');
         out.extend_from_slice(kind);
-        out.extend_from_slice(if readonly { b" ro 0 0\n" } else { b" rw 0 0\n" });
+        out.extend_from_slice(if readonly { b" ro" } else { b" rw" });
+        if let Some(option) = option {
+            out.push(b',');
+            out.extend_from_slice(option);
+        }
+        out.extend_from_slice(b" 0 0\n");
         Ok(())
     }
 }

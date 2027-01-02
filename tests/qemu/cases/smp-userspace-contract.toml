@@ -107,3 +107,8 @@ subject = "secondary-monotonic-sleep"
 action = "expect_case"
 producer = "smp-api-supervisor"
 subject = "secondary-rtbench"
+
+[[steps]]
+action = "expect_case"
+producer = "smp-api-supervisor"
+subject = "tmpfs-diskless"
