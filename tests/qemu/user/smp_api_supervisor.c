@@ -26,7 +26,8 @@ static void tmpfs_diskless(void) {
     run_init(subject);
     check(stat("/tmp", &tmp) == 0 && tmp.st_dev != root.st_dev
           && mkdir("/outside", 0700) == -1 && errno == EROFS, subject);
-    text_file("/tmp/boot-mounts", "tmpfs on /tmp type tmpfs (rw)\n", subject);
+    text_file("/tmp/boot-mounts", "tmpfs on /tmp type tmpfs (rw)\n"
+             "tmpfs on /dev/shm type tmpfs (rw)\n", subject);
     check(unlink("/tmp/boot-mounts") == 0, subject);
     temporary_pairs(subject, "/tmp");
     gtrt_pass(producer, subject);
@@ -63,6 +64,8 @@ static struct timespec timespec_add_ns(struct timespec value, long ns) {
     }
     return value;
 }
+
+#include "shared_memory.h"
 
 static int await_hostname(const char *expected) {
     char node[GENRT_UTSNAME_LEN + 1];
@@ -512,6 +515,8 @@ static void exec_arguments(void) {
 
 int main(int argc, char **argv) {
     if (!allocator_ready(argc, argv)) return 79;
+    if (argc == 2 && !strcmp(argv[1], "--shm-creator")) return shm_creator();
+    if (argc == 2 && !strcmp(argv[1], "--shm-exec")) return shm_exec();
     if (argc == 3 && !strcmp(argv[1], "--args")) return check_exec_args(argv);
     if (argc == 2 && strcmp(argv[1], "--heap-exec") == 0) {
         return heap_after_exec();
@@ -555,6 +560,8 @@ int main(int argc, char **argv) {
     realtime_clock();
     secondary_monotonic_sleep();
     secondary_rtbench();
+    anonymous_memory();
     tmpfs_diskless();
+    named_memory();
     gtrt_done(producer, "smp-userspace-contract");
 }

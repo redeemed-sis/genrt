@@ -14,9 +14,11 @@ use core::ops::Range;
 use crate::test_arch_stubs::vm::{alloc_frame, free_frame};
 
 unsafe extern "C" {
+    fn arch_reserve_user_page(root_pa: usize, va: usize) -> u64;
     fn arch_map_user_page(root_pa: usize, va: usize, pa: usize, flags: u64) -> u64;
     fn arch_sync_user_mappings(root_pa: usize);
-    fn arch_unmap_user_page(root_pa: usize, va: usize) -> usize;
+    fn arch_retire_user_page(root_pa: usize, va: usize);
+    fn arch_reclaim_user_page(root_pa: usize, va: usize) -> usize;
     fn arch_translate_user_va(root_pa: usize, va: usize, out_pa: *mut usize) -> u64;
     fn arch_query_user_mapping(root_pa: usize, va: usize, out_info: *mut UserMappingInfo) -> u64;
 }
@@ -124,13 +126,14 @@ pub fn query_user_mapping(aspace: AddressSpaceId, va: VirtAddr) -> Option<UserMa
         readable: false,
         writable: false,
         executable: false,
+        shared: false,
     };
     // SAFETY: caller stabilizes the root and the output is live.
     let status = unsafe { arch_query_user_mapping(aspace.root_pa(), va, &mut info) };
     (status == 0).then_some(info)
 }
 
-/// Writable, non-executable data mappings in a single exclusively held root.
+/// Non-executable data mappings in a single exclusively held root.
 /// The page tables are the frame ownership record, not a second frame list.
 pub(super) struct DataPages {
     pub(super) root: PhysAddr,
@@ -145,55 +148,126 @@ impl DataPages {
         translate(self.root, va).expect("missing owned data page")
     }
 
-    /// Install a page-aligned interval under exclusive ownership. No new
-    /// translation is used until the complete batch has been synchronized.
-    pub(super) fn install(
+    pub(super) fn install_private(
         &mut self,
         range: Range<VirtAddr>,
         source: Option<&Self>,
+        flags: UserMapFlags,
+    ) -> Result<(), VmError> {
+        self.install(range, flags, |va| {
+            let pa = alloc_frame().ok_or(VmError::OutOfFrames)?;
+            if let Some(parent) = source {
+                memory::copy_phys_range(parent.mapped_pa(va), pa, PAGE_SIZE);
+            } else {
+                memory::zero_phys_range(FrameRange {
+                    start: pa,
+                    end: pa + PAGE_SIZE,
+                });
+            }
+            Ok(pa)
+        })
+    }
+
+    // Reserve all intermediate tables before materializing any shared holes.
+    // Success leaves only non-fallible leaf publication after pinning.
+    pub(super) fn reserve_shared(&mut self, range: Range<VirtAddr>) -> Result<(), VmError> {
+        #[cfg(not(test))]
+        let _guard = crate::sync::preempt::PreemptGuard::enter();
+        let start = range.start;
+        for va in range.step_by(PAGE_SIZE) {
+            // SAFETY: the owner has selected a disjoint, aligned user range.
+            if let Err(error) = vm_result(unsafe { arch_reserve_user_page(self.root, va) }) {
+                self.remove(start..va, false);
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn publish_shared(
+        &mut self,
+        range: Range<VirtAddr>,
+        frames: &[PhysAddr],
+        flags: UserMapFlags,
+    ) {
+        assert_eq!(range.len() / PAGE_SIZE, frames.len());
+        let flags = flags.union(UserMapFlags::SHARED);
+        #[cfg(not(test))]
+        let _guard = crate::sync::preempt::PreemptGuard::enter();
+        for (va, &pa) in range.step_by(PAGE_SIZE).zip(frames) {
+            // SAFETY: all tables reserved under the same exclusive owner,
+            // frames pinned, and no store lease spans a translation edit.
+            vm_result(unsafe { arch_map_user_page(self.root, va, pa, flags.bits()) })
+                .expect("reserved user leaf");
+        }
+        // SAFETY: all covered translations are installed before returning.
+        unsafe { arch_sync_user_mappings(self.root) };
+    }
+
+    fn install(
+        &mut self,
+        range: Range<VirtAddr>,
+        flags: UserMapFlags,
+        mut frame: impl FnMut(VirtAddr) -> Result<PhysAddr, VmError>,
     ) -> Result<(), VmError> {
         if range.is_empty() {
             return Ok(());
         }
+        #[cfg(not(test))]
+        let _guard = crate::sync::preempt::PreemptGuard::enter();
         let start = range.start;
         for va in range.step_by(PAGE_SIZE) {
-            if let Err(error) = self.install_page(va, source) {
-                self.remove(start..va);
+            let result = frame(va).and_then(|pa| {
+                // SAFETY: exclusive root and freshly allocated frame.
+                let mapped =
+                    vm_result(unsafe { arch_map_user_page(self.root, va, pa, flags.bits()) });
+                if mapped.is_err() {
+                    free_frame(pa);
+                }
+                mapped
+            });
+            if let Err(error) = result {
+                self.remove(start..va, true);
                 return Err(error);
             }
         }
-        // SAFETY: the owner excludes handoff and user access throughout the
-        // batch. The architecture skips invalidation for an unpublished child.
+        // SAFETY: no handoff between the first edit and this publication.
         unsafe { arch_sync_user_mappings(self.root) };
         Ok(())
     }
 
-    fn install_page(&mut self, va: VirtAddr, source: Option<&Self>) -> Result<(), VmError> {
-        let pa = alloc_frame().ok_or(VmError::OutOfFrames)?;
-        if let Some(parent) = source {
-            memory::copy_phys_range(parent.mapped_pa(va), pa, PAGE_SIZE);
-        } else {
-            memory::zero_phys_range(FrameRange {
-                start: pa,
-                end: pa + PAGE_SIZE,
-            });
-        }
-        // SAFETY: fresh frame, checked page interval and exclusive active or
-        // staged root. WRITE alone is user-accessible and non-executable.
-        if let Err(error) =
-            vm_result(unsafe { arch_map_user_page(self.root, va, pa, UserMapFlags::WRITE.bits()) })
-        {
-            free_frame(pa);
-            return Err(error);
-        }
-        Ok(())
+    pub(super) fn remove(&mut self, range: Range<VirtAddr>, owned: bool) {
+        self.detach(core::iter::once((range, owned)));
     }
 
-    pub(super) fn remove(&mut self, range: Range<VirtAddr>) {
-        for va in range.step_by(PAGE_SIZE).rev() {
-            // SAFETY: uniquely owned leaf. Invalidation completes before reuse.
-            let pa = unsafe { arch_unmap_user_page(self.root, va) };
-            free_frame(pa);
+    // Descend so a dense table still has live entries at the front
+    // during the backend's empty-table checks.
+    // The second pass follows invalid descriptors; no temporary allocation
+    // is required even on rollback or exit under memory pressure.
+    pub(super) fn detach(&mut self, ranges: impl Iterator<Item = (Range<VirtAddr>, bool)> + Clone) {
+        #[cfg(not(test))]
+        let _guard = crate::sync::preempt::PreemptGuard::enter();
+        let mut changed = false;
+        for (range, _) in ranges.clone() {
+            for va in range.step_by(PAGE_SIZE).rev() {
+                // SAFETY: exclusive root and disjoint, mapped intervals.
+                unsafe { arch_retire_user_page(self.root, va) };
+                changed = true;
+            }
+        }
+        if !changed {
+            return;
+        }
+        // SAFETY: no frame or pin was released during retirement.
+        unsafe { arch_sync_user_mappings(self.root) };
+        for (range, owned) in ranges {
+            for va in range.step_by(PAGE_SIZE).rev() {
+                // SAFETY: replay exactly the synchronized retirement set.
+                let pa = unsafe { arch_reclaim_user_page(self.root, va) };
+                if owned {
+                    free_frame(pa);
+                }
+            }
         }
     }
 

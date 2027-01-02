@@ -34,7 +34,7 @@ pub(crate) use access::{
 pub(crate) use affinity::process_affinity;
 pub(crate) use exec::{copy_exec_args_from_user, execve_current};
 pub(crate) use fork::{fork_current, set_fork_affinity_current};
-pub(crate) use image::brk_current;
+pub(crate) use image::{brk_current, mmap_current, munmap_current};
 #[cfg(feature = "qemu-test-smp-boot")]
 pub(crate) use lifecycle::{
     parent_thread_for_test, parent_waiting_for_test, zombie_child_for_test,

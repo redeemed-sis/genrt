@@ -75,6 +75,11 @@ impl Location {
             .with(|_| self.dentry.inode.withdraw(node, &mut remove))
     }
 
+    pub(super) fn is_tmpfs_root(&self) -> bool {
+        matches!(self.mount.source, Source::Virtual { kind: b"tmpfs", .. })
+            && Arc::ptr_eq(&self.mount.root, &self.dentry)
+    }
+
     pub(super) fn device(&self) -> u64 {
         self.mount.device
     }

@@ -20,7 +20,7 @@ The writable test backend is enabled only for controlled tests.
 | [sync::Slot](../sync/slot.rs) | Blocking ownership transfer without keeping a lock across I/O |
 | `read` | Owned fixed-length file capture through ordinary OFD transactions |
 | `ramfs`, `initramfs` | Readonly archive adapter and deterministic boot indexing |
-| `devfs` | Flat view of the [kernel device registry](../device.rs) at `/dev` |
+| `devfs` | [Device registry](../device.rs) and the empty `/dev/shm` mountpoint |
 | [procfs](procfs/mod.rs) | Nested, kernel-published reports and controls at `/proc` |
 | [tmpfs](tmpfs/mod.rs) | Volatile directories, sparse files and per-mount accounting |
 | `fat` | Leased FAT32 operations, stable nodes and sector adaptation |
@@ -228,6 +228,12 @@ Append chooses EOF under its task lease. The object's metadata lease orders
 signed offset checks, writes, truncate and stat. Seek positions, status flags
 and reusable staging remain on open descriptions. Shrink releases discarded
 pages; a re-extended tail and sparse gaps read as zero.
+
+A shared mapping checks access on one retained open description. It pins the
+same store and location independently of the FD and cursor. Truncation that
+discards any mapped byte fails with `EBUSY`. The reserved devfs directory
+`/dev/shm` is empty unless mounted. [Named memory](../../../user/c/common/README.md#shared-memory)
+uses openat/unlinkat under the verified tmpfs root, never a second registry.
 
 One mount budget covers the root and all object values, the store value for
 each file, stored name bytes, directory and page index capacities, and resident

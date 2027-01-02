@@ -28,6 +28,9 @@ const DESC_NG: u64 = 1 << 11;
 pub(super) const DESC_PXN: u64 = 1 << 53;
 pub(super) const DESC_UXN: u64 = 1 << 54;
 const DESC_AP_USER: u64 = 1 << 6;
+// Software-only leaf bit; distinct from hardware cache shareability.
+const DESC_SW_SHARED: u64 = 1 << 55;
+const DESC_RESERVED: u64 = 1 << 56;
 const DESC_AP_RO: u64 = 1 << 7;
 pub(super) const DESC_SH_INNER: u64 = 0b11 << 8;
 pub(super) const DESC_ADDR_MASK: u64 = 0x0000_ffff_ffff_f000;
@@ -205,6 +208,7 @@ impl VmFlags {
 pub(super) struct UserMapFlags(u64);
 
 impl UserMapFlags {
+    pub const SHARED: Self = Self(1 << 3);
     pub const WRITE: Self = Self(1 << 1);
     pub const EXECUTE: Self = Self(1 << 2);
 
@@ -225,6 +229,7 @@ pub(super) struct UserMappingInfo {
     pub readable: bool,
     pub writable: bool,
     pub executable: bool,
+    pub shared: bool,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -589,6 +594,23 @@ pub(super) unsafe fn destroy_user_address_space(root_pa: PhysAddr) -> Result<(),
     Ok(())
 }
 
+/// Prepare an absent page without publishing a usable translation.
+/// # Safety
+/// Caller owns this root and must later install or retire the reservation.
+pub(super) unsafe fn reserve_user_page(root_pa: PhysAddr, va: VirtAddr) -> Result<(), VmError> {
+    require_runtime_tables()?;
+    validate_user_page(va, 0)?;
+    let table = ensure_user_l3_table(root_pa, va)?;
+    let index = l3_index(va);
+    if table.read(index) != 0 {
+        return Err(VmError::AlreadyMapped);
+    }
+    // Invalid to hardware; other reservations in the same table keep it
+    // reachable until they too have been committed or retired.
+    table.write(index, DESC_RESERVED);
+    Ok(())
+}
+
 /// Install one absent leaf. The caller synchronizes the complete batch before
 /// allowing access to a live root, or unmaps the partial batch on failure.
 pub(super) unsafe fn map_user_page(
@@ -623,44 +645,62 @@ pub(super) unsafe fn sync_user_mappings(root_pa: PhysAddr) {
     }
 }
 
-/// Remove a known heap leaf and prune empty tables, without allocating.
-/// # Arguments
-/// * `root_pa` - Exclusively mutable TTBR0 root.
-/// * `va` - Aligned address of an owned heap page.
-/// # Returns
-/// The data frame, reusable after local invalidation.
-/// # Panics
-/// Panics if the caller's ownership record has no corresponding page.
+/// Invalidate one leaf while retaining its frame address for the second pass.
 /// # Safety
-/// Only the owner CPU may walk a live root; no concurrent software walks.
-pub(super) unsafe fn unmap_user_page(root_pa: PhysAddr, va: VirtAddr) -> PhysAddr {
+/// Caller owns the root and excludes handoff through sync and reclamation.
+pub(super) unsafe fn retire_user_page(root_pa: PhysAddr, va: VirtAddr) {
+    let (tables, indices) = user_walk(root_pa, va, false);
+    let leaf = tables[3].read(l3_index(va));
+    assert!(is_page_desc(leaf) || leaf == DESC_RESERVED);
+    let retired = if leaf == DESC_RESERVED {
+        DESC_TABLE
+    } else {
+        leaf & !DESC_VALID
+    };
+    tables[3].write(l3_index(va), retired);
+    // Retire empty parents in the same TLB batch. Nonzero invalid
+    // descriptors keep the walk available to the software reclaimer.
+    for level in (0..3).rev() {
+        let child = tables[level + 1];
+        if (0..TABLE_ENTRIES).any(|i| {
+            let entry = child.read(i);
+            entry & DESC_VALID != 0 || entry == DESC_RESERVED
+        }) {
+            break;
+        }
+        let parent = tables[level];
+        let index = indices[level];
+        parent.write(index, parent.read(index) & !DESC_VALID);
+    }
+}
+
+fn user_walk(root_pa: PhysAddr, va: VirtAddr, retired: bool) -> ([MappedPageTable; 4], [usize; 3]) {
     let indices = [l0_index(va), l1_index(va), l2_index(va)];
     let mut tables = [MappedPageTable::from_pa(root_pa); 4];
     for (level, index) in indices.into_iter().enumerate() {
         let desc = tables[level].read(index);
-        assert!(is_table_desc(desc));
+        assert!(is_table_desc(desc) || (retired && desc & DESC_TABLE != 0));
         tables[level + 1] = MappedPageTable::from_pa(desc_pa(desc));
     }
-    let leaf = tables[3].read(l3_index(va));
-    assert!(is_page_desc(leaf));
-    tables[3].write(l3_index(va), 0);
+    (tables, indices)
+}
 
-    // Break the entire empty suffix before reusing *any* of its frames.
-    let mut retired = [0; 3];
-    let mut count = 0;
+/// # Safety
+/// The owner has synchronized all retired leaves and their parent tables.
+pub(super) unsafe fn reclaim_user_page(root_pa: PhysAddr, va: VirtAddr) -> PhysAddr {
+    let (tables, indices) = user_walk(root_pa, va, true);
+    let leaf = tables[3].read(l3_index(va));
+    assert_eq!(leaf & (DESC_VALID | DESC_TABLE), DESC_TABLE);
+    tables[3].write(l3_index(va), 0);
     for level in (0..3).rev() {
         if !tables[level + 1].is_empty() {
             break;
         }
         let parent = tables[level];
-        retired[count] = desc_pa(parent.read(indices[level]));
-        count += 1;
+        let desc = parent.read(indices[level]);
+        assert_eq!(desc & DESC_VALID, 0);
         parent.write(indices[level], 0);
-    }
-    // SAFETY: exclusive owner; no detached frame is reusable until this returns.
-    unsafe { sync_user_mappings(root_pa) };
-    for &pa in &retired[..count] {
-        kernel::memory::free_frame(pa);
+        kernel::memory::free_frame(desc_pa(desc));
     }
     desc_pa(leaf)
 }
@@ -835,6 +875,9 @@ const fn user_page_desc(pa: usize, flags: UserMapFlags) -> u64 {
         | DESC_NG
         | (ATTR_NORMAL_WB << 2);
 
+    if flags.contains(UserMapFlags::SHARED) {
+        desc |= DESC_SW_SHARED;
+    }
     if !flags.contains(UserMapFlags::WRITE) {
         desc |= DESC_AP_RO;
     }
@@ -1042,6 +1085,7 @@ fn user_mapping_info_from_desc(desc: u64, va: VirtAddr) -> UserMappingInfo {
         readable: user && access_flag,
         writable,
         executable: user && desc & DESC_UXN == 0,
+        shared: desc & DESC_SW_SHARED != 0,
     }
 }
 

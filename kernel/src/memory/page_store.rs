@@ -35,6 +35,7 @@ pub(crate) struct PageStore {
 
 struct State {
     len: usize,
+    anonymous: bool,
     pages: Vec<Page>, // Sorted by logical page number, holes omitted.
     charge: Charge,
 }
@@ -56,10 +57,29 @@ impl PageStore {
         Self {
             state: Slot::new(State {
                 len: 0,
+                anonymous: false,
                 pages: Vec::new(),
                 charge: Charge::new(budget),
             }),
         }
+    }
+
+    /// Construct unnamed backing. Unmapped pages without peer pins are discarded.
+    /// # Arguments
+    /// * `length` - Rounded size of the new mapping.
+    /// # Returns
+    /// A sparse store, with its control data charged to the global metadata limit.
+    /// Task context only; allocates without holding locks.
+    /// # Errors
+    /// Fails with `NoMemory` on metadata pressure.
+    pub(crate) fn anonymous(length: usize) -> Result<Arc<Self>, StoreError> {
+        let store = Self::new(Arc::new(Budget::new(usize::MAX)));
+        store.state.with(|state| {
+            state.len = length;
+            state.anonymous = true;
+            state.reserve(0, 0)
+        })?;
+        Ok(Arc::new(store))
     }
 
     /// Observe the logical byte length, including holes.
@@ -189,6 +209,48 @@ impl PageStore {
 }
 
 impl PagePin {
+    /// Resolve the object and first byte of this interval.
+    /// # Returns
+    /// Stable backing identity and aligned byte offset without waiting or allocating.
+    pub(crate) fn backing(&self) -> (&Arc<PageStore>, usize) {
+        (&self.store, self.pages.start * PAGE_SIZE)
+    }
+
+    /// Acquire an independent mapping of an already pinned interval.
+    /// # Returns
+    /// A second pin without touching any data, including partial tails.
+    /// May wait for the lease; does not allocate.
+    pub(crate) fn duplicate(&self) -> Self {
+        self.store.state.with(|state| {
+            let first = state.lower_bound(self.pages.start);
+            for page in &mut state.pages[first..first + self.pages.len()] {
+                page.pins += 1;
+            }
+        });
+        Self {
+            store: self.store.clone(),
+            pages: self.pages.clone(),
+        }
+    }
+
+    /// Snapshot pinned frames for one translation batch.
+    /// # Arguments
+    /// * `out` - Scratch space for exactly the pinned pages.
+    /// # Returns
+    /// Nothing; may wait for the lease, without allocation.
+    /// # Panics
+    /// If scratch space and pin intervals disagree.
+    pub(crate) fn frames(&self, out: &mut [PhysAddr]) {
+        assert_eq!(out.len(), self.pages.len());
+        self.store.state.with(|state| {
+            let first = state.lower_bound(self.pages.start);
+            for (dest, page) in out.iter_mut().zip(&state.pages[first..]) {
+                *dest = page.pa;
+            }
+        });
+    }
+
+    #[cfg(test)]
     /// Look up a frame before entering the VM update critical section.
     /// # Arguments
     /// * `index` - Zero-based page index relative to this pin.
@@ -230,8 +292,14 @@ impl Drop for PagePin {
     fn drop(&mut self) {
         self.store.state.with(|state| {
             let first = state.lower_bound(self.pages.start);
+            let mut discard = false;
             for page in &mut state.pages[first..first + self.pages.len()] {
                 page.pins -= 1;
+                discard |= page.pins == 0;
+            }
+            if state.anonymous && discard {
+                state.pages.retain(|page| page.pins != 0);
+                state.compact();
             }
         });
     }
@@ -325,8 +393,14 @@ impl State {
     }
 
     fn reserve(&mut self, count: usize, capacity: usize) -> Result<(), StoreError> {
+        let overhead = if self.anonymous {
+            size_of::<PageStore>() + size_of::<Budget>()
+        } else {
+            0
+        };
         let index = capacity
             .checked_mul(size_of::<Page>())
+            .and_then(|bytes| bytes.checked_add(overhead))
             .ok_or(StoreError::InvalidRange)?;
         let bytes = count
             .checked_mul(PAGE_SIZE)

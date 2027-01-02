@@ -2,7 +2,7 @@
 
 Disk storage is optional on AArch64 QEMU `virt` and Raspberry Pi 3B+. The
 read-only initramfs remains `/`. The stock `/etc/fstab` tells `/init` to mount
-an empty tmpfs at `/tmp` before requesting the FAT32 mounts.
+independent tmpfs instances at `/tmp` and `/dev/shm` before requesting FAT32 mounts.
 No disk is mounted implicitly by the kernel. Missing disks produce warnings
 for configured mount requests but do not prevent shell startup.
 QEMU uses virtio; Pi uses an experimental SDHC-only SDHOST PIO driver. See the
@@ -15,6 +15,12 @@ independent. Unmounting it or restarting the system loses all its contents.
 There is no swap or writeback. Use a writable FAT32 partition for persistent
 files. If mounting `/tmp` fails, init warns and continues; the underlying
 directory stays read-only. There is no fallback to microSD.
+
+Use [shm_open](../user/c/common/README.md#shared-memory) for named shared
+objects. The mountpoint `/dev/shm` is an empty directory on devfs before
+init mounts tmpfs there. If that mount fails, named operations fail;
+anonymous mappings do not need any mount. A mapping keeps its mount busy
+even after close and unlink.
 
 ```sh
 mount -t tmpfs
@@ -109,7 +115,7 @@ in order using `mount()`, then execs `/bin/shell` in the same process.
 - The stock `user/initramfs/etc/fstab` requests tmpfs first. It then requests
   `/dev/disk0p1` at `/mnt/disk` read-only and `/dev/disk0p2` at `/mnt/disk/DATA`
   read-write. This protects the Pi firmware/U-Boot partition. Use a custom
-  initramfs source tree with just the tmpfs row to omit disk requests.
+  initramfs source tree with just the two tmpfs rows to omit disk requests.
 - A file named `/fstab` on a FAT32 partition has no special meaning.
 
 The supported six-field format is:
@@ -117,6 +123,7 @@ The supported six-field format is:
 ```fstab
 # source          mountpoint       type   options   dump pass
 tmpfs             /tmp             tmpfs  rw        0    0
+tmpfs             /dev/shm         tmpfs  rw        0    0
 /dev/disk0p1      /mnt/disk        vfat   ro        0    0
 /dev/disk0p2      /mnt/disk/DATA   vfat   rw        0    0
 ```
@@ -157,6 +164,7 @@ initramfs on / type ramfs (ro)
 devfs on /dev type devfs (rw)
 procfs on /proc type proc (rw)
 tmpfs on /tmp type tmpfs (rw)
+tmpfs on /dev/shm type tmpfs (rw)
 /dev/disk0p1 on /mnt/disk type vfat (ro)
 /dev/disk0p2 on /mnt/disk/DATA type vfat (rw)
 ```
@@ -350,6 +358,7 @@ The supplied `examples/storage/initramfs/etc/fstab` contains:
 
 ```fstab
 tmpfs /tmp tmpfs rw 0 0
+tmpfs /dev/shm tmpfs rw 0 0
 /dev/disk0p1 /mnt/disk      vfat defaults 0 0
 /dev/disk0p2 /mnt/disk/DATA vfat rw       0 0
 ```

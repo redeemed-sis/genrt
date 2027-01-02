@@ -64,9 +64,20 @@ pub(crate) fn bytes(pa: usize) -> [u8; PAGE_SIZE] {
 }
 
 #[unsafe(no_mangle)]
+extern "C" fn arch_reserve_user_page(root: usize, va: usize) -> u64 {
+    LEAVES.with_borrow_mut(|entries| match entries.entry((root, va)) {
+        alloc::collections::btree_map::Entry::Vacant(slot) => {
+            slot.insert(0);
+            0
+        }
+        _ => ALREADY_MAPPED,
+    })
+}
+
+#[unsafe(no_mangle)]
 extern "C" fn arch_map_user_page(root: usize, va: usize, pa: usize, _flags: u64) -> u64 {
     LEAVES.with_borrow_mut(|entries| {
-        if entries.contains_key(&(root, va)) {
+        if entries.get(&(root, va)).is_some_and(|&pa| pa != 0) {
             return ALREADY_MAPPED;
         }
         entries.insert((root, va), pa);
@@ -80,7 +91,12 @@ extern "C" fn arch_sync_user_mappings(_root: usize) {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn arch_unmap_user_page(root: usize, va: usize) -> usize {
+extern "C" fn arch_retire_user_page(root: usize, va: usize) {
+    LEAVES.with_borrow(|entries| assert!(entries.contains_key(&(root, va))));
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn arch_reclaim_user_page(root: usize, va: usize) -> usize {
     LEAVES.with_borrow_mut(|entries| entries.remove(&(root, va)).expect("unmapped page"))
 }
 

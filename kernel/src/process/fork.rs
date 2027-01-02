@@ -84,6 +84,9 @@ pub(crate) fn set_fork_affinity_current(raw_cpu: isize) -> Result<(), errno::Err
 /// Panics if a reserved child process slot disappears after publication begins;
 /// that would violate process-table lock ownership and slot reservation.
 pub(crate) fn fork_current(context: &mut ActiveContext<'_>) -> Result<usize, errno::Errno> {
+    // Keep the scheduler's borrowed parent stack stable until copied.
+    // Shared pins acquired later may wait and must remain preemptible.
+    let copying = crate::sync::preempt::PreemptGuard::enter();
     let snapshot = fork_snapshot_current()?;
     let child_pid = allocate_process_slot(
         Some(snapshot.parent_pid),
@@ -104,7 +107,10 @@ pub(crate) fn fork_current(context: &mut ActiveContext<'_>) -> Result<usize, err
         )?);
         // SAFETY: the current parent thread cannot be reaped while it synchronously clones its stack.
         stack = Some(unsafe { (&*snapshot.stack).clone_into(child_aspace) }.map_err(vm_errno)?);
-        super::image::with_current_brk(|parent| child_aspace.clone_brk(parent))?;
+        drop(copying);
+        super::image::with_current_regions(|parent| {
+            child_aspace.clone_regions(parent).map_err(vm_errno)
+        })?;
         attach_process_resources(
             child_pid,
             staged_address_space

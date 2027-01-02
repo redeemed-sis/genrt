@@ -9,6 +9,8 @@ Partially superseded by
 userspace sleep interface only. Active-read validation and batched time
 publication remain in effect.
 
+Partially superseded by [ADR-0124](ADR-0124-user-mappings.md) for private stack read shortcut.
+
 ## Context
 
 Periodic EL0 sleeps repeat user-memory validation, nanosecond conversion and

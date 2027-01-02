@@ -19,6 +19,9 @@ use alloc::vec::Vec;
 
 const O_CLOEXEC: usize = 0o2000000;
 const AT_FDCWD: isize = -100;
+// Private libc adapter for single-component openat/unlinkat beneath a
+// verified tmpfs mount. The retained base prevents an unmount race.
+const AT_SHM: isize = -101;
 const AT_REMOVEDIR: usize = 0x200;
 const F_GETFD: usize = 1;
 const F_SETFD: usize = 2;
@@ -81,6 +84,18 @@ fn path_base(dirfd: isize, path: &[u8]) -> Result<Location, Errno> {
         return Err(errno::ENOTDIR);
     }
     Ok(entry.location().clone())
+}
+
+fn shm_base(name: &[u8]) -> Result<Location, Errno> {
+    if matches!(name, b"" | b"." | b"..") || name.contains(&b'/') {
+        return Err(errno::EINVAL);
+    }
+    let ns = namespace()?;
+    let base = ns.resolve_nofollow(ns.root(), b"/dev/shm")?;
+    if !base.is_tmpfs_root() {
+        return Err(errno::ENOENT);
+    }
+    Ok(base)
 }
 
 fn pathconf(request: SyscallRequest) -> Result<usize, Errno> {
@@ -187,8 +202,19 @@ fn execute(context: &mut ActiveContext<'_>, request: SyscallRequest) -> Result<u
             let raw = request.arg(2);
             let flags = prepare_open_flags(raw & !O_CLOEXEC, request.arg(3))?;
             let path = copy_path(request.arg(1))?;
-            let base = path_base(request.arg(0) as isize, &path)?;
+            let dir = request.arg(0) as isize;
+            let base = if dir == AT_SHM {
+                if !flags.no_follow {
+                    return Err(errno::EINVAL);
+                }
+                shm_base(&path)?
+            } else {
+                path_base(dir, &path)?
+            };
             let description = open(namespace()?, base, &path, flags)?;
+            if dir == AT_SHM && description.location().node().kind != Kind::File {
+                return Err(errno::EINVAL);
+            }
             process::install_current_fd(&mut Some(description), raw & O_CLOEXEC != 0)
         }
         SYS_RENAMEAT => {
@@ -241,7 +267,12 @@ fn execute(context: &mut ActiveContext<'_>, request: SyscallRequest) -> Result<u
                 _ => return Err(errno::EINVAL),
             };
             let path = copy_path(request.arg(1))?;
-            let base = path_base(request.arg(0) as isize, &path)?;
+            let dir = request.arg(0) as isize;
+            let base = if dir == AT_SHM && request.number() == SYS_UNLINKAT && request.arg(2) == 0 {
+                shm_base(&path)?
+            } else {
+                path_base(dir, &path)?
+            };
             namespace()?.mutate(base, &path, operation)?;
             Ok(0)
         }

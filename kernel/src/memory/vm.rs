@@ -1,10 +1,10 @@
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-mod brk;
 mod pages;
-pub(crate) use brk::ProgramBreak;
+mod regions;
 pub(crate) use pages::map_user_page_range;
 pub use pages::{query_user_mapping, translate_user_va};
+pub(crate) use regions::UserRegions;
 
 use super::{PhysAddr, PhysRange, VirtAddr};
 use crate::{
@@ -103,6 +103,7 @@ impl VmFlags {
 pub struct UserMapFlags(u64);
 
 impl UserMapFlags {
+    pub const SHARED: Self = Self(1 << 3);
     pub const WRITE: Self = Self(1 << 1);
     pub const EXECUTE: Self = Self(1 << 2);
 
@@ -173,7 +174,7 @@ impl AddressSpaceId {
 /// [`OwnedUserAddressSpace`]. This type has no implicit `Drop` cleanup.
 pub(crate) struct StagedUserAddressSpace {
     root_pa: PhysAddr,
-    program_break: Option<ProgramBreak>,
+    regions: Option<UserRegions>,
 }
 
 impl StagedUserAddressSpace {
@@ -189,13 +190,13 @@ impl StagedUserAddressSpace {
     /// Returns the unique published owner and its copyable identity. This
     /// consumes the staged mapping capability without allocation, blocking, or
     /// IRQ-state changes. Only the current process may resize its heap.
-    pub(crate) const fn assign_owner(self, owner_cpu: CpuId) -> OwnedUserAddressSpace {
+    pub(crate) fn assign_owner(self, owner_cpu: CpuId) -> OwnedUserAddressSpace {
         OwnedUserAddressSpace {
             id: AddressSpaceId {
                 root_pa: self.root_pa,
                 owner_cpu,
             },
-            program_break: self.program_break,
+            regions: self.regions,
         }
     }
 }
@@ -209,7 +210,7 @@ impl StagedUserAddressSpace {
 /// cleanup.
 pub struct OwnedUserAddressSpace {
     id: AddressSpaceId,
-    program_break: Option<ProgramBreak>,
+    regions: Option<UserRegions>,
 }
 
 impl OwnedUserAddressSpace {
@@ -235,10 +236,7 @@ impl OwnedUserAddressSpace {
     /// Returns a host-test owner without allocating, touching page tables, or
     /// altering IRQ state. Production code cannot call this helper.
     pub(crate) const fn for_test(id: AddressSpaceId) -> Self {
-        Self {
-            id,
-            program_break: None,
-        }
+        Self { id, regions: None }
     }
 }
 
@@ -250,6 +248,8 @@ pub struct UserMappingInfo {
     pub readable: bool,
     pub writable: bool,
     pub executable: bool,
+    /// A peer or backing object can access these bytes independently.
+    pub shared: bool,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -425,7 +425,7 @@ pub(crate) fn create_user_address_space() -> Result<StagedUserAddressSpace, VmEr
     vm_result(unsafe { arch_create_user_address_space(&mut root_pa) })?;
     Ok(StagedUserAddressSpace {
         root_pa,
-        program_break: None,
+        regions: None,
     })
 }
 
@@ -449,8 +449,8 @@ pub(crate) fn create_user_address_space() -> Result<StagedUserAddressSpace, VmEr
 pub(crate) fn destroy_staged_user_address_space(
     aspace: StagedUserAddressSpace,
 ) -> Result<(), VmError> {
-    if let Some(program_break) = aspace.program_break {
-        program_break.release();
+    if let Some(regions) = aspace.regions {
+        regions.release();
     }
     // SAFETY: the unpublished owner was consumed and its data pages detached.
     vm_result(unsafe { arch_destroy_user_address_space(aspace.root_pa) })
@@ -488,8 +488,8 @@ pub(crate) unsafe fn destroy_user_address_space(
     {
         return Err(VmError::ActiveAddressSpace);
     }
-    if let Some(program_break) = aspace.program_break {
-        program_break.release();
+    if let Some(regions) = aspace.regions {
+        regions.release();
     }
     // SAFETY: the caller retired all references and no CPU records this root.
     vm_result(unsafe { arch_destroy_user_address_space(aspace.id.root_pa()) })

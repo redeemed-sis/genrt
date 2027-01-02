@@ -218,6 +218,10 @@ impl Backend for TmpFs {
 }
 
 impl FileOps for Open {
+    fn page_store(&self) -> Option<Arc<PageStore>> {
+        self.0.data.file.clone()
+    }
+
     fn read(&mut self, offset: u64, out: &mut [u8]) -> Result<Progress, Errno> {
         let count = self
             .0

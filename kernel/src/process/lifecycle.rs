@@ -1,5 +1,5 @@
 use crate::{
-    memory::vm::ProgramBreak,
+    memory::vm::UserRegions,
     sched,
     sync::{LocalIrqGuard, WaitQueue},
 };
@@ -151,15 +151,15 @@ pub(super) fn finish_current_process(
     if let Some(thread) = thread {
         crate::profile::cleanup(thread);
     }
-    let (files, program_break) = {
+    let (files, regions) = {
         let _irq_guard = LocalIrqGuard::save_and_disable();
         detach_process(pid).ok_or(ProcessFaultError::InvalidProcess)?
     };
     {
-        let _window = crate::sync::task::TaskWindow::enter();
-        // No return to EL0. Release live heap pages on their owner CPU even
+        let _window = crate::sync::task::SyscallWindow::enter();
+        // No return to EL0. Release live mappings on their owner CPU even
         // if no parent ever reaps this zombie. The root survives thread join.
-        program_break.release();
+        regions.release();
         files.fds.abandon_private();
         drop(files);
     }
@@ -185,29 +185,29 @@ pub(super) fn finish_current_process(
     sched::thread_exit(thread_code)
 }
 
-fn detach_process(pid: ProcessId) -> Option<(super::files::ProcessFileState, ProgramBreak)> {
+fn detach_process(pid: ProcessId) -> Option<(super::files::ProcessFileState, UserRegions)> {
     let mut table = table_mut();
-    let (files, program_break) = {
+    let (files, regions) = {
         let slot = table.slot_mut(pid)?;
         if slot.process.state != ProcessState::Running {
             return None;
         }
-        let program_break = slot
+        let regions = slot
             .process
             .resources
             .image
             .address_space
             .as_mut()?
-            .take_current_brk()?;
+            .take_current_regions()?;
         let files = core::mem::replace(
             &mut slot.process.resources.files,
             super::files::ProcessFileState::free(),
         );
         slot.process.state = ProcessState::Exiting;
-        (files, program_break)
+        (files, regions)
     };
     table.unbind_main_thread(pid);
-    Some((files, program_break))
+    Some((files, regions))
 }
 
 enum ConsumeProcessError {

@@ -117,7 +117,11 @@ Changes that invalidate one require architecture review and an ADR.
   its eligible owner CPU, outside process/scheduler locks and without handoff
   or concurrent usercopy. Commit only complete growth. Preserve a stack guard,
   zero newly exposed bytes and invalidate locally before reusing unmapped
-  frames. All other published mappings remain fixed.
+  frames. ELF and stack mappings remain fixed. The break cannot cross a
+  [dynamic mapping](decisions/ADR-0124-user-mappings.md). Reserve all
+  translation storage before pinning shared pages. Never span PTE edits
+  with a store lease; retire translations before dropping pins or locations.
+  Shared copies use byte atomics. Fork duplicates pins, not shared bytes.
 - Each user thread owns exactly one `OwnedUserStack`; the process table does not
   own user-stack frames. Initial argument pages belong to that same owner
   but never consume working stack space below the entry SP. The heap guard
@@ -368,7 +372,8 @@ Changes that invalidate one require architecture review and an ADR.
   File I/O and directory batches retain requested lengths; stdin/profile
   staging is not a global transfer policy.
 - [devfs](decisions/ADR-0103-devfs.md) is present before namespace publication.
-  Only task-context registration publishes names and stable device IDs.
+  Reserve the empty `shm` directory. Task-context registration publishes
+  all device names and stable device IDs.
   Registry lookup and enumeration never open devices; never hold the registry
   lease through callbacks or usercopy. Inodes pin registrations, descriptions
   own sessions, and consuming reads prevalidate their destination.

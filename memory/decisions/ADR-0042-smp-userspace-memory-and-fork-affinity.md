@@ -10,6 +10,8 @@ activation/clear invalidation and idle-root handoff only.
 Superseded in part by [ADR-0086](ADR-0086-process-heap-and-brk.md) for
 published heap mappings only. Immutable CPU ownership remains in force.
 
+Partially superseded by [ADR-0124](ADR-0124-user-mappings.md) for dynamic mappings.
+
 ## Context
 
 ADR-0040 activated a scheduler context on every registered CPU, and ADR-0041

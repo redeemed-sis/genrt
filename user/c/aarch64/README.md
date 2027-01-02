@@ -280,6 +280,21 @@ bits, directory/link types and invalid device arguments give EINVAL.
 Creation permissions use the caller's umask. A link itself starts at
 0777 on testfs. See [per-backend support and lookup rules](../../../kernel/src/fs/README.md#symbolic-links-and-special-nodes).
 
+## Memory mappings
+
+| Number | Raw name | Arguments in x0 through x5, in order |
+| --- | --- | --- |
+| 58 | MMAP | address hint, length, protections, flags, fd, signed byte offset |
+| 59 | MUNMAP | page-aligned address, length |
+
+The raw result is a virtual address or zero respectively, or negative errno.
+See the [C interface](../common/README.md#shared-memory) and
+[VM layout](../../../kernel/src/memory/README.md#dynamic-mappings).
+Only the private OPENAT (with O_NOFOLLOW) and UNLINKAT (flags zero) adapters
+use GENRT_AT_SHM (-101) with one relative component. The kernel resolves and
+pins the tmpfs root at `/dev/shm`; there is no public shm syscall. Ordinary
+negative public dirfds cannot select this base.
+
 ## Directory streams and relative operations
 
 **Rebuild all static ELFs and initramfs with the kernel.** The previous raw

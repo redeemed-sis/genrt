@@ -209,6 +209,11 @@ Four-CPU `smp-userspace-contract` also runs the production initializer and
 shell without a disk. `tmpfs-diskless` checks the mount report and concurrent
 `mkstemp`/`mkdtemp` creation and cleanup. `tmpfs-lifecycle` in `storage-contract`
 checks that tmpfs loses its marker on the same reboot that preserves FAT data.
+[Anonymous and named mappings](../tests/qemu/user/shared_memory.h) run on
+four CPUs before and after the stock init mounts `/dev/shm`. Two processes
+exchange mapped bytes at different addresses and through file I/O. The
+test also covers protection faults, fork, exec, unmap, unlink, quota
+rollback and final unmount.
 [Host tests](../kernel/src/fs/tmpfs/tests.rs) verify quota, rollback, sparse
 tails, modes and final-close reclamation.
 See [FAT measurements](storage.md#sequential-io-measurements) for the opt-in
@@ -330,7 +335,7 @@ child checks eager copying, independent growth, rejection of a malformed
 ELF and reset on successful exec. Separate children must fault on heap
 execution and on reading a just-unmapped page. `kernel-contract` crosses
 an L3 boundary and `user-fault` terminates with live pages; both compare free
-frame counts before spawn and after reap. [Host VM tests](../kernel/src/memory/vm/brk/tests.rs)
+frame counts before spawn and after reap. [Host VM tests](../kernel/src/memory/vm/regions/tests.rs)
 exhaust a small frame pool and grow into an occupied page. They check that
 rollback preserves data and existing mappings, and that fork copies the
 bytes into private frames. Only QEMU exercises the AArch64 page tables here.

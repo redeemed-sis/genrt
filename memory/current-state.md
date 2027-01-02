@@ -88,8 +88,9 @@ accepted ADRs remain authoritative when details differ.
   frame ranges.
 - [PageStore](../kernel/src/memory/README.md#shared-page-storage) owns sparse
   shared backing with a caller-provided byte budget, atomic append and
-  splittable range pins. Tmpfs uses the storage and budget; user mappings
-  are not implemented. See [ADR-0122](decisions/ADR-0122-page-store.md).
+  splittable range pins. Shared anonymous and tmpfs mappings use the
+  same backing model. See [ADR-0122](decisions/ADR-0122-page-store.md)
+  and [ADR-0124](decisions/ADR-0124-user-mappings.md).
 - A fixed 16 MiB bootstrap heap is allocated from physical frames and exposed
   through the high direct map.
 - Heap allocation is permitted during bootstrap and thread context. The heap and
@@ -117,9 +118,9 @@ accepted ADRs remain authoritative when details differ.
   below SP and 1 to 16 extra pages for argc, argv, envp and their strings
   above it. The same owner covers both regions and fork copies them together.
   See [ADR-0090](decisions/ADR-0090-exec-argument-pages.md).
-- The only mutable part of a published root is its process heap. It starts
+- The process heap and dynamic mappings share one gap. The heap starts
   after the highest mapped ELF segment and grows on request, subject to the
-  stack guard and available physical frames. Pages are writable and NX.
+  lowest mapping, stack guard and available frames. Heap pages are writable and NX.
   Live mapping changes perform local TLB maintenance.
   See [ADR-0086](decisions/ADR-0086-process-heap-and-brk.md) and
   [ADR-0087](decisions/ADR-0087-process-heap-growth.md).
@@ -132,8 +133,8 @@ accepted ADRs remain authoritative when details differ.
   retains inner-shareable broadcast invalidation.
 - `copy_from_user` and `copy_to_user` validate the active user address space;
   fault recovery during the actual copy is not implemented yet.
-  Full-range validation precedes aligned volatile word copies with byte edges;
-  C-string scans remain bytewise. Successful SVC dispatch avoids diagnostic
+  Private fixed-size buffers use validated word copies with byte edges;
+  shared transfers use relaxed byte atomics, including C-string scans. Successful SVC dispatch avoids diagnostic
   frame copies and FAR reads, without changing the full exception-frame ABI.
 
 ## Scheduling and time
@@ -201,8 +202,8 @@ accepted ADRs remain authoritative when details differ.
   lifetime but not usercopy eligibility.
   See [ADR-0058](decisions/ADR-0058-bounded-sleep-and-vm-owned-usercopy.md).
 - POSIX sleep uses one time-owner sleep/quantum publication transaction.
-  Single-page user reads use architecture EL0 permission translation with the
-  VM active-owner check; crossing-page reads and writes retain software walks.
+  Single-page private stack reads use EL0 permission translation and
+  VM eligibility. Other reads and writes walk the tables to check sharing.
   See [ADR-0059](decisions/ADR-0059-native-counter-sleep-and-active-read-validation.md).
 - The native counter-sleep syscall, public helper/header, and rtbench `-C`
   trial interface have been removed. POSIX sleep, internal counter deadlines,
@@ -470,7 +471,7 @@ accepted ADRs remain authoritative when details differ.
 - [mkstemp and mkdtemp](../user/c/common/README.md#temporary-files-and-directories)
   use exclusive open and mkdir in a caller-selected writable directory.
   The stock `/init` mounts [tmpfs](decisions/ADR-0123-tmpfs.md) at `/tmp`
-  before disk entries. Each instance has its own sparse stores and quota.
+  and `/dev/shm` before disk entries. Each instance has its own sparse stores and quota.
   Only an explicit `size=` limits the mount in bytes; otherwise it draws
   from the shared frame pool without reserving memory.
   Detaching by target or rebooting discards contents. No disk fallback.

@@ -72,9 +72,10 @@ fn live_directory_preserves_cookies_and_never_opens_devices() {
         record[..count].to_vec()
     };
 
-    for name in ["", "..", ".", "a/b", "bad\0name"] {
+    for name in ["", "..", ".", "shm", "a/b", "bad\0name"] {
         assert_eq!(add(name, CHAR, DeviceKind::Character), Err(errno::EINVAL));
     }
+    assert_eq!(&next()[18..23], b"\x04shm\0");
     assert!(next().is_empty());
     assert_eq!(add("tty", CHAR, DeviceKind::Character), Ok(()));
     assert_eq!(add("tty", BLOCK, DeviceKind::Block), Err(errno::EEXIST));

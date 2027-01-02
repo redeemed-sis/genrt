@@ -2,14 +2,15 @@
 //!
 //! These helpers are intended for syscall/trap context. They assume the current
 //! root installed by the scheduler matches `vm::current_user_address_space()`
-//! and therefore copy through the current user VA. They do not copy from an
-//! arbitrary inactive process address space.
+//! and only copy data from that image. Shared loads use the writable kernel
+//! alias of a validated frame, including for read-only EL0 mappings.
 //!
 //! The copy loops are bring-up-only: validation happens before the copy, but
 //! there is not yet an exception/fixup table for fault recovery if the actual
 //! load/store faults.
 
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU8, Ordering};
 
 pub use crate::config::GENRT_PATH_MAX;
 
@@ -159,6 +160,14 @@ pub enum UserCopyError {
     OutOfMemory,
 }
 
+// AtomicU8::from_ptr requires a writable alias even for a relaxed load.
+// The caller validated the read range and stabilizes the active root.
+fn read_alias(va: VirtAddr) -> VirtAddr {
+    let root = vm::current_user_address_space().expect("validated user root");
+    let pa = vm::translate_user_va(root, va).expect("validated user page");
+    super::phys_to_kernel_va(pa)
+}
+
 /// Copy the complete kernel-slice length from the current user address space.
 ///
 /// The complete range is validated before copying aligned user words and byte
@@ -185,7 +194,23 @@ pub fn copy_from_user(dst: &mut [u8], user_src: VirtAddr) -> Result<(), UserCopy
     if dst.is_empty() {
         return Ok(());
     }
-    validate_user_read_range(user_src, dst.len())?;
+    let shared = validate_user_range(user_src, dst.len(), AccessKind::Read)?;
+    if shared {
+        // Match the backing store's access width even for a mixed range.
+        let mut done = 0;
+        while done < dst.len() {
+            let va = user_src + done;
+            let base = read_alias(va);
+            let count = (PAGE_SIZE - va % PAGE_SIZE).min(dst.len() - done);
+            for (i, byte) in dst[done..done + count].iter_mut().enumerate() {
+                // SAFETY: the live frame's direct map is writable and stable.
+                *byte =
+                    unsafe { AtomicU8::from_ptr((base + i) as *mut u8) }.load(Ordering::Relaxed);
+            }
+            done += count;
+        }
+        return Ok(());
+    }
 
     // SAFETY: validation checked the entire readable user range. The current
     // address space remains installed and stable until the copy completes.
@@ -219,7 +244,15 @@ pub fn copy_to_user(user_dst: VirtAddr, src: &[u8]) -> Result<(), UserCopyError>
     if src.is_empty() {
         return Ok(());
     }
-    validate_user_range(user_dst, src.len(), AccessKind::Write)?;
+    let shared = validate_user_range(user_dst, src.len(), AccessKind::Write)?;
+    if shared {
+        for (i, byte) in src.iter().enumerate() {
+            // SAFETY: full writable interval checked before the first store.
+            unsafe { AtomicU8::from_ptr((user_dst + i) as *mut u8) }
+                .store(*byte, Ordering::Relaxed);
+        }
+        return Ok(());
+    }
     // SAFETY: validation checked the entire writable user range, whose
     // validated mappings remain stable until the copy completes.
     unsafe { write_validated_user_bytes(user_dst, src) };
@@ -259,13 +292,15 @@ pub fn copy_cstr_to_user(
         return Err(UserCopyError::TooLarge);
     }
     validate_user_range(user_dst, required, AccessKind::Write)?;
-    // SAFETY: the complete value-plus-NUL range was validated as writable.
-    unsafe { write_validated_user_bytes(user_dst, value) };
+    for (i, byte) in value.iter().enumerate() {
+        // SAFETY: full string and NUL validated; may be shared.
+        unsafe { AtomicU8::from_ptr((user_dst + i) as *mut u8) }.store(*byte, Ordering::Relaxed);
+    }
     let nul_dst = user_dst
         .checked_add(value.len())
         .ok_or(UserCopyError::AddressOverflow)?;
     // SAFETY: the complete value-plus-NUL range was validated as writable.
-    unsafe { (nul_dst as *mut u8).write_volatile(0) };
+    unsafe { AtomicU8::from_ptr(nul_dst as *mut u8) }.store(0, Ordering::Relaxed);
     Ok(required)
 }
 
@@ -372,7 +407,7 @@ unsafe fn write_validated_user_bytes(user_dst: VirtAddr, src: &[u8]) {
 /// # Errors
 /// Empty, overflowing, non-user, unmapped or unreadable ranges are rejected.
 pub fn validate_user_read_range(ptr: VirtAddr, len: usize) -> Result<(), UserCopyError> {
-    validate_user_range(ptr, len, AccessKind::Read)
+    validate_user_range(ptr, len, AccessKind::Read).map(|_| ())
 }
 
 /// Validate every page of a writable user range without allocation or copying.
@@ -385,7 +420,7 @@ pub fn validate_user_read_range(ptr: VirtAddr, len: usize) -> Result<(), UserCop
 /// # Errors
 /// Empty, overflowing, non-user, unmapped or readonly ranges are rejected.
 pub fn validate_user_write_range(ptr: VirtAddr, len: usize) -> Result<(), UserCopyError> {
-    validate_user_range(ptr, len, AccessKind::Write)
+    validate_user_range(ptr, len, AccessKind::Write).map(|_| ())
 }
 
 /// Copy one bounded non-empty pathname C string from the current userspace.
@@ -440,13 +475,20 @@ pub fn copy_cstr_from_user(ptr: VirtAddr, max_len: usize) -> Result<Vec<u8>, Use
             .ok_or(UserCopyError::AddressOverflow)?;
         let remaining_scan = (max_len + 1) - scanned;
         let chunk_len = page_end.saturating_sub(cursor).min(remaining_scan);
-        validate_user_read_range(cursor, chunk_len)?;
+        let shared = validate_user_range(cursor, chunk_len, AccessKind::Read)?;
+        let alias = shared.then(|| read_alias(cursor));
 
         let mut offset = 0usize;
         while offset < chunk_len {
             // SAFETY: the current chunk is validated as user-readable. This is
             // still bring-up-only and does not recover from a faulting load.
-            let byte = unsafe { (cursor as *const u8).add(offset).read_volatile() };
+            let byte = match alias {
+                // SAFETY: this validated chunk never crosses a page boundary.
+                Some(base) => unsafe { AtomicU8::from_ptr((base + offset) as *mut u8) }
+                    .load(Ordering::Relaxed),
+                // SAFETY: no peer can mutate a private page during this read.
+                None => unsafe { ((cursor + offset) as *const u8).read_volatile() },
+            };
             if byte == 0 {
                 return Ok(path);
             }
@@ -477,7 +519,12 @@ enum AccessKind {
     Write,
 }
 
-fn validate_user_range(ptr: VirtAddr, len: usize, access: AccessKind) -> Result<(), UserCopyError> {
+// Return whether word transfers are unsafe because the range includes shared data.
+fn validate_user_range(
+    ptr: VirtAddr,
+    len: usize,
+    access: AccessKind,
+) -> Result<bool, UserCopyError> {
     if len == 0 {
         return Err(UserCopyError::Empty);
     }
@@ -486,13 +533,14 @@ fn validate_user_range(ptr: VirtAddr, len: usize, access: AccessKind) -> Result<
         return Err(UserCopyError::NotUserRange);
     }
 
-    // A small read in one page needs only current user read permission.
-    // Cross-page reads and all writes retain the complete software walk.
+    // The guaranteed stack prefix below the top is always private. Preserve
+    // the one-page hardware check for stack arguments (notably sleep).
     if matches!(access, AccessKind::Read)
+        && ptr >= USER_STACK_TOP - crate::config::GENRT_USER_STACK_BYTES
         && align_down(ptr, PAGE_SIZE) == align_down(end - 1, PAGE_SIZE)
     {
         return if vm::current_user_page_readable(ptr) {
-            Ok(())
+            Ok(false)
         } else {
             Err(UserCopyError::NotReadable)
         };
@@ -501,16 +549,18 @@ fn validate_user_range(ptr: VirtAddr, len: usize, access: AccessKind) -> Result<
     let address_space =
         vm::current_user_address_space().ok_or(UserCopyError::NoCurrentAddressSpace)?;
 
+    let mut shared = false;
     let mut cursor = align_down(ptr, PAGE_SIZE);
     while cursor < end {
         let mapping =
             vm::query_user_mapping(address_space, cursor).ok_or(UserCopyError::NotMapped)?;
         check_mapping(mapping, access)?;
+        shared |= mapping.shared;
         cursor = cursor
             .checked_add(PAGE_SIZE)
             .ok_or(UserCopyError::AddressOverflow)?;
     }
-    Ok(())
+    Ok(shared)
 }
 
 fn check_mapping(mapping: UserMappingInfo, access: AccessKind) -> Result<(), UserCopyError> {

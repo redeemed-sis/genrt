@@ -66,6 +66,8 @@ static int metadata(void) {
     DIR *dev = opendir("/dev");
     if (!dev || fstat(dirfd(dev), &other) || !S_ISDIR(other.st_mode)
         || other.st_dev == file.st_dev || other.st_rdev != 0) return 15;
+    struct dirent *shm = readdir(dev);
+    if (!shm || shm->d_type != DT_DIR || strcmp(shm->d_name, "shm")) return 16;
     const char *names[] = {"console", "uart0"};
     for (unsigned i = 0; i < 2; ++i) {
         struct dirent *entry = readdir(dev);

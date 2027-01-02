@@ -57,7 +57,7 @@ heap-only charges and index bytes together may consume at most half the
 bootstrap heap. The shared check returns `NoMemory` and rolls back an
 unsatisfied reservation; it never charges physical frame bytes to the heap.
 
-`PagePin::frame(i)` gives the physical base of relative page `i`. It may
+`PagePin::frames` fills temporary scratch with pinned physical bases. It may
 sleep: obtain addresses before entering VM critical sections. No store or
 filesystem lock needs to span a page-table update. `split_off(n)` transfers
 the suffix after `n` pages without changing the backing. After invalidating
@@ -91,7 +91,8 @@ broadcast invalidation, and only reclaims table frames after invalidation.
 Address-space construction begins as a non-copyable
 `StagedUserAddressSpace`. ELF and stack mapping APIs accept only this unpublished
 mutable stage. Assigning a future logical CPU consumes it and yields the
-process-owned `OwnedUserAddressSpace`. Only its heap may change after publication. Scheduler
+process-owned `OwnedUserAddressSpace`. Only its break and dynamic mappings
+may change after publication. Scheduler
 handoff stores only a copyable, non-owning `AddressSpaceId` containing the same
 owner, which can activate the root but cannot map or destroy it.
 
@@ -134,17 +135,17 @@ inner-shareable broadcast invalidation protocol. See
 
 ## Process heap
 
-Each address space owns a [program break](vm/brk.rs). It starts at the end of
+Each address space owns a [program break](vm/regions.rs). It starts at the end of
 the highest mapped `PT_LOAD` segment, rounded up to a page boundary. No heap
 frames are allocated at that point. The break can advance to the start of
-the guard page below the user stack. There is no separate per-process quota;
+the first mapping or the guard below the stack. There is no separate heap quota;
 growth requires free frames for both data and page tables. Mapped leaves from
 the base to the page-rounded break identify the exact owned frames.
 This is the boundary of the process data segment, not a second object allocator.
 The [userspace runtime](../../../user/c/common/README.md#dynamic-allocation)
 requests its initial 64 KiB after entering EL0, before calling main.
 
-`ProgramBreak` decides which pages must change and when to commit the new
+`UserRegions` decides which pages must change and when to commit the new
 byte boundary. [vm/pages.rs](vm/pages.rs) handles page operations. ELF and
 stack mappings borrow caller-owned frames. For the program break, `DataPages`
 maps fresh zeroed frames or private copies of parent pages and returns
@@ -165,6 +166,30 @@ before its tables. Page work can delay local preemption in proportion to
 the number of pages processed. See [ADR-0086](../../../memory/decisions/ADR-0086-process-heap-and-brk.md)
 and [ADR-0087](../../../memory/decisions/ADR-0087-process-heap-growth.md).
 
+## Dynamic mappings
+
+The [region owner](vm/regions.rs) holds the break and a sorted vector of
+[mappings](vm/regions/mappings.rs) in the same gap. Use a page-aligned hint
+only when the entire rounded interval fits above the page-rounded break and
+below the guard. Otherwise choose the highest fitting hole. Partial unmap
+reserves any needed split before editing leaves, ignores holes and does not
+remove ELF, heap or stack pages. There is no fixed heap/mapping split.
+
+Private anonymous memory is zeroed and copied eagerly at fork. Shared
+anonymous and tmpfs mappings retain a `PagePin`; the latter also pins the
+file's location. Fork duplicates the pin without touching any bytes. A
+shared byte is identified by its store and logical offset, including after
+splitting or unlink. Anonymous pages are reclaimed on last unpin; file pages
+remain with their store. Only a successful exec replaces the mappings.
+
+Reserve intermediate tables and invalid leaf slots before materializing
+shared pages. On failure retire the reservations; on success publish the
+pinned frames without further allocation. No VFS or store lease spans a
+translation edit. Mark detached leaves and empty parents invalid, synchronize
+once for the live root, then reclaim tables and private frames before dropping
+pins. A batch excludes handoff; mapping and fork are not hard RT operations.
+See [ADR-0124](../../../memory/decisions/ADR-0124-user-mappings.md).
+
 ## User copies
 
 `memory::user` validates complete multi-page ranges against the current active
@@ -181,15 +206,17 @@ stable syscall context, never retained across handoff. Per-CPU publication uses
 fixed, separately aligned storage. See
 [ADR-0058](../../../memory/decisions/ADR-0058-bounded-sleep-and-vm-owned-usercopy.md).
 
-Validation finishes before any destination byte changes. Single-page reads
-are validated through the current hardware EL0 translation;
+Validation finishes before any destination byte changes. Single-page reads in
+the guaranteed private stack area are validated through the current hardware EL0 translation;
 AArch64 uses AT S1E0R and preserves PAR under local IRQ exclusion. Generic
-range checks and VM current-user eligibility remain mandatory. Cross-page
-reads and all writes retain software mapping/permission walks. No validation
+range checks and VM current-user eligibility remain mandatory. Other reads
+and all writes retain software mapping/permission walks. No validation
 result is cached across roots or context handoff. See
 [ADR-0059](../../../memory/decisions/ADR-0059-native-counter-sleep-and-active-read-validation.md).
 
-Fixed-length copies use volatile, naturally aligned machine-word accesses to
+Copies involving shared pages use relaxed byte atomics. Shared reads
+use the writable kernel alias of each frame after validating the user
+permissions. Private fixed-length copies use volatile, naturally aligned machine-word accesses to
 user memory with byte prefixes and tails; kernel buffers need not be
 word-aligned. No access extends past the validated range, and aligned words
 cannot straddle a 4 KiB page.

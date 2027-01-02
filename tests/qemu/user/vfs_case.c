@@ -259,10 +259,16 @@ static int device_listing(void) {
     unsigned seen = 0;
     FILE *list = fopen(A "/devices", "r");
     CHECK(list);
-    for (unsigned row = 0; row < count; row++) {
+    int saw_shm = 0;
+    for (unsigned row = 0; row < count + 1; row++) {
         char line[160], mode[11];
         unsigned links, uid, gid, maj, min;
         CHECK(fgets(line, sizeof(line), list) && strchr(line, '\n'));
+        if (line[0] == 'd') {
+            CHECK(!saw_shm && !strcmp(strrchr(line, ' '), " shm\n"));
+            saw_shm = 1;
+            continue;
+        }
         CHECK(sscanf(line, "%10s %u %u %u %u, %u", mode, &links, &uid, &gid, &maj, &min) == 6);
         CHECK(links == 1 && uid == 0 && gid == 0);
         /* Skip the clock-dependent timestamp; fixture names contain no spaces. */
@@ -275,7 +281,7 @@ static int device_listing(void) {
         CHECK(!strcmp(mode, devices[i].mode) && maj == devices[i].maj && min == devices[i].min);
         seen |= 1u << i;
     }
-    CHECK(fgetc(list) == EOF && !ferror(list) && fclose(list) == 0);
+    CHECK(saw_shm && fgetc(list) == EOF && !ferror(list) && fclose(list) == 0);
     return 0;
 }
 
@@ -291,14 +297,17 @@ static int devfs(void) {
     CHECK(access(ch, R_OK | W_OK) == 0 && FAILS(access(blk, W_OK), EACCES));
     int dir = open("/dev", O_DIRECTORY);
     char bytes[64];
-    CHECK(dir >= 3 && entry(dir, "console", 1, GENRT_DT_CHR) == 0);
-    CHECK(entry(dir, "uart0", 2, GENRT_DT_CHR) == 0);
-    CHECK(entry(dir, "test-char", 3, GENRT_DT_CHR) == 0);
-    CHECK(entry(dir, "test-block", 4, GENRT_DT_BLK) == 0);
+    CHECK(dir >= 3 && entry(dir, "shm", 1, GENRT_DT_DIR) == 0);
+    CHECK(entry(dir, "console", 2, GENRT_DT_CHR) == 0);
+    CHECK(entry(dir, "uart0", 3, GENRT_DT_CHR) == 0);
+    CHECK(entry(dir, "test-char", 4, GENRT_DT_CHR) == 0);
+    CHECK(entry(dir, "test-block", 5, GENRT_DT_BLK) == 0);
     CHECK(getdents64(dir, bytes, sizeof bytes) == 0 && close(dir) == 0);
     DIR *stream = opendir("/dev");
     CHECK(stream);
     struct dirent *e = readdir(stream);
+    CHECK(e && !strcmp(e->d_name, "shm") && e->d_type == DT_DIR);
+    e = readdir(stream);
     CHECK(e && !strcmp(e->d_name, "console") && e->d_type == DT_CHR);
     e = readdir(stream);
     CHECK(e && !strcmp(e->d_name, "uart0") && e->d_type == DT_CHR);

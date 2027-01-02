@@ -11,6 +11,8 @@ for production storage registration.
 Partially superseded by [ADR-0109](ADR-0109-devfs-uart.md)
 for UART registration and bounded session cleanup.
 
+Partially superseded by [ADR-0124](ADR-0124-user-mappings.md) for shm mountpoint.
+
 ## Context
 
 A pathname must not determine a driver's identity, and exposing a device must

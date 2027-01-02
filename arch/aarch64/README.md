@@ -185,9 +185,12 @@ diagnostics; generic kernel code does not own platform constants.
   broadcast invalidation.
 - The generic VM layer requests architecture operations through narrow C ABI
   hooks; descriptor and system-register details stay here.
-- Current single-page user reads use `AT S1E0R` permission translation. The hook
+- Single-page reads in the private user stack use `AT S1E0R` permission translation. The hook
   preserves PAR and local IRQ state; generic code still checks user ranges and
-  VM eligibility. Inactive-root queries and cross-page copies keep table walks.
+  VM eligibility. Other reads and writes walk the tables to identify shared
+  pages via a software descriptor bit. Shared mapping preparation reserves
+  invalid leaves. Unmap retires leaves and empty tables, synchronizes the
+  live root once, then reclaims the descriptors and table frames.
 
 ## Exceptions, IRQ, and task return
 

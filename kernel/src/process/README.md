@@ -24,12 +24,12 @@ corresponding `Thread` owns its `OwnedUserStack` and retains only a non-owning
 `AddressSpaceId`.
 
 The address space owns the [process heap](../memory/README.md#process-heap).
-`brk` and eager fork temporarily take just the heap under process-table
-ownership, leaving the ID available to affinity queries. They return it
-before the task window ends, including on failure. Successful exec replaces
-the entire image, including the break. Exit, abort and fault detach the heap with
-the terminal status and release its frames outside the lock before the
-scheduler handoff. No waiting parent is required for heap reclamation.
+The sole thread checks out the break and [dynamic mappings](../memory/README.md#dynamic-mappings)
+under process-table ownership, leaving the ID available to affinity queries.
+It returns them on both success and failure. Fork copies the borrowed stack
+before any wait and duplicates shared pins outside preemption exclusion.
+Successful exec replaces the entire image. Exit, abort and fault release the
+dynamic regions and files before publishing status, without waiting for reap.
 
 The [file creation mask](../../../memory/decisions/ADR-0110-file-creation-mask.md)
 belongs to the process, not its open descriptions. Init starts at `0022`.
@@ -110,7 +110,7 @@ Selection and the single-consumer claim share the table lock. No eligible
 child means `ECHILD`. If eligible children exist but none is ready, the
 parent subscribes to its slot's stable queue and checks again before sleep.
 
-An `Exiting` child releases its heap and files outside the table lock,
+An `Exiting` child releases its regions and files outside the table lock,
 then publishes `Zombie` and its status together. Notification happens
 after unlocking. A wake is only a hint: the scan compares full parent
 generations. Both selectors join the chosen main thread without the table

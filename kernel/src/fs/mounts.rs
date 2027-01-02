@@ -252,7 +252,7 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        assert_eq!(dir.readdir(0, &mut [0; 512]).unwrap().next, 1);
+        assert_eq!(dir.readdir(0, &mut [0; 512]).unwrap().next, 2);
         assert_eq!(reads.load(Ordering::Relaxed), 1);
     }
 

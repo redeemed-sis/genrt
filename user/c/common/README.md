@@ -237,6 +237,52 @@ this sysroot). The kernel applies [umask](../aarch64/README.md#file-creation-mas
 once. Tmpfs records the resulting mode. FAT32 synthesizes permissions; the
 requested modes do not provide Unix access isolation on that backend.
 
+## Shared memory
+
+Include [`<sys/mman.h>`](../include/sys/mman.h), `<fcntl.h>` and `<unistd.h>`.
+Create one name per object. For example, inside a function returning int:
+
+```c
+int fd = shm_open("/queue", O_CREAT | O_EXCL | O_RDWR, 0600);
+if (fd < 0) return -1;
+void *queue = MAP_FAILED;
+if (ftruncate(fd, 4096) == 0)
+    queue = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+close(fd);
+if (queue == MAP_FAILED) {
+    shm_unlink("/queue");
+    return -1;
+}
+/* Let peers open /queue and coordinate access before removing the name. */
+shm_unlink("/queue");
+return munmap(queue, 4096);
+```
+
+[shm_open and shm_unlink](mman.c) use one nonempty `/name` component
+other than `.` or `..`, with no embedded slash or final link traversal.
+Open with `O_RDONLY` or `O_RDWR`; creation uses the process umask.
+`O_EXCL` requires `O_CREAT`, `O_TRUNC` requires `O_RDWR`. New objects
+start empty. Descriptors default to `FD_CLOEXEC`; clear it with `fcntl`
+to retain the FD (not the mapping) across exec. Unlink removes only the
+name. A replacement has distinct storage. Without the tmpfs mount,
+named calls fail with `ENOENT`.
+
+Use `MAP_SHARED` with a readable tmpfs file and a nonnegative page-aligned
+byte offset. The requested bytes must fit within EOF. Writable mappings
+require a read/write FD. Use `MAP_ANONYMOUS` with `MAP_PRIVATE` or
+`MAP_SHARED`, fd -1 and offset zero for zeroed memory without a file.
+`PROT_READ` and `PROT_READ | PROT_WRITE` are supported. No executable
+mapping, `MAP_FIXED`, private file snapshot, device or disk mapping.
+
+`mmap` returns `MAP_FAILED` on failure; `munmap` returns zero or -1.
+Both set errno on failure: `EINVAL` for invalid length, offset, range or
+flag combinations, `EOVERFLOW` for arithmetic overflow, `ENOTSUP` for
+unsupported facilities, `EBADF` for a bad FD, `EACCES` for access mismatch,
+`ENOMEM` for exhausted space or memory, `ENOSPC` for a tmpfs quota.
+Shrinking a file through a mapped page fails with `EBUSY`.
+[Placement and lifetime](../../../kernel/src/memory/README.md#dynamic-mappings)
+are per process; use offsets inside shared data and synchronize explicitly.
+
 ## Dynamic allocation
 
 Picolibc's `<stdlib.h>` provides `malloc`, `calloc`, `realloc`

@@ -111,4 +111,14 @@ subject = "secondary-rtbench"
 [[steps]]
 action = "expect_case"
 producer = "smp-api-supervisor"
+subject = "anonymous-memory"
+
+[[steps]]
+action = "expect_case"
+producer = "smp-api-supervisor"
 subject = "tmpfs-diskless"
+
+[[steps]]
+action = "expect_case"
+producer = "smp-api-supervisor"
+subject = "named-memory"

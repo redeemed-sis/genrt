@@ -5,6 +5,8 @@
 Accepted. Supersedes [ADR-0086](ADR-0086-process-heap-and-brk.md) only for
 the configured per-process heap ceiling.
 
+Partially superseded by [ADR-0124](ADR-0124-user-mappings.md) for mapping collisions.
+
 ## Context
 
 The 4 MiB quota rejected requests even when the image had enough address

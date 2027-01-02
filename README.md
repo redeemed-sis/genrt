@@ -27,7 +27,7 @@ cargo xtask run-aarch64
 ```
 
 QEMU uses your terminal as the serial console. No disk is required:
-`/init` mounts a writable [RAM-backed `/tmp`](docs/storage.md#temporary-storage),
+`/init` mounts independent [tmpfs instances](docs/storage.md#temporary-storage) at `/tmp` and `/dev/shm`,
 warns about the two missing FAT32 mounts and starts the shell.
 Try these commands at the `root@genrt:/#` prompt:
 
@@ -65,7 +65,8 @@ Changes to the image survive a reboot.
   targeted cross-CPU wakeups and explicit child placement with `taskset`.
   [Scheduler design](kernel/src/sched/README.md)
 - **Processes.** Separate address spaces, static ELF loading, eager-copy
-  `fork`, `execve` and `waitpid`. Userspace supports FP and NEON, with
+  `fork` for private pages, [shared mappings](user/c/common/README.md#shared-memory),
+  `execve` and `waitpid`. Userspace supports FP and NEON, with
   [Picolibc and TLSF](user/c/common/README.md) for the C runtime.
 - **Filesystems.** A read-only initramfs, [devfs and procfs](kernel/src/fs/README.md)
   and [FAT32 mounts](docs/storage.md#managing-mounts). Inspect devices under

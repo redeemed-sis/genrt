@@ -148,7 +148,7 @@ pub unsafe extern "C" fn arch_map_user_page(
     }
 }
 
-/// Finish a batch of new mappings before returning to the same address space.
+/// Finish a batch of changed mappings before returning to the same address space.
 /// # Arguments
 /// * `root_pa` - Physical root that received the mappings.
 /// # Returns
@@ -162,21 +162,53 @@ pub unsafe extern "C" fn arch_sync_user_mappings(root_pa: usize) {
     unsafe { super::hva::sync_user_mappings(root_pa) };
 }
 
-/// Detach an owned heap mapping and invalidate it before frame reuse.
+/// Reserve a user leaf without granting access to a frame.
 /// # Arguments
-/// * `root_pa` - Physical TTBR0 root exclusively held by the caller.
-/// * `va` - Aligned virtual address in the mapped heap prefix.
+/// * `root_pa` - Exclusively held physical root.
+/// * `va` - Page-aligned absent address.
 /// # Returns
-/// Physical data frame. Bounded by table depth and fan-out; no allocation.
-/// # Panics
-/// Panics on a missing mapping, which violates the heap ownership invariant.
+/// VM status; may allocate table frames, never blocks.
 /// # Safety
-/// Caller guarantees a mapped heap page and exclusive mutation on the
-/// current owner CPU or an inactive (staged or retired) root.
+/// Exclusive root owner must install or retire each successful reservation.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_unmap_user_page(root_pa: usize, va: usize) -> usize {
-    // SAFETY: forwarded from the VM owner per the contract above.
-    unsafe { super::hva::unmap_user_page(root_pa, va) }
+pub unsafe extern "C" fn arch_reserve_user_page(root_pa: usize, va: usize) -> u64 {
+    // SAFETY: the owner holds this root until the mapping transaction ends.
+    match unsafe { super::hva::reserve_user_page(root_pa, va) } {
+        Ok(()) => 0,
+        Err(error) => vm_error_code(error),
+    }
+}
+
+/// Retire a leaf and any now unused ancestors, without freeing frames.
+/// # Arguments
+/// * `root_pa` - Exclusively held physical root.
+/// * `va` - Aligned mapped address.
+/// # Returns
+/// Nothing. No allocation, blocking or IRQ changes.
+/// # Panics
+/// If the mapping is absent.
+/// # Safety
+/// Exclude access, new mappings and handoff through sync and reclamation.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn arch_retire_user_page(root_pa: usize, va: usize) {
+    // SAFETY: the owner holds the root for both passes.
+    unsafe { super::hva::retire_user_page(root_pa, va) }
+}
+
+/// Reclaim retired page tables after batch synchronization.
+/// # Arguments
+/// * `root_pa` - Exclusively held physical root.
+/// * `va` - Retired address.
+/// # Returns
+/// Detached data frame, without allocating or blocking.
+/// # Panics
+/// If no retirement record exists.
+/// # Safety
+/// Each retired address must be reclaimed once, after arch_sync_user_mappings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn arch_reclaim_user_page(root_pa: usize, va: usize) -> usize {
+    // SAFETY: the VM owner completed the batch invalidation.
+    unsafe { super::hva::reclaim_user_page(root_pa, va) }
 }
 
 #[unsafe(no_mangle)]
@@ -219,6 +251,7 @@ pub unsafe extern "C" fn arch_query_user_mapping(
                         readable: info.readable,
                         writable: info.writable,
                         executable: info.executable,
+                        shared: info.shared,
                     },
                 )
             };

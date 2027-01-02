@@ -266,9 +266,9 @@ The kernel mounts [devfs](../kernel/src/fs/README.md#device-nodes) at `/dev`
 before `/init`. Disk and partition paths support read-only raw access, seek
 and byte-capacity queries through `stat` or `fstat`.
 `user/initramfs/etc/fstab` requests [tmpfs](../docs/storage.md#temporary-storage)
-at `/tmp` first, then `/dev/disk0p1` read-only at `/mnt/disk`
+at `/tmp` and `/dev/shm` first, then `/dev/disk0p1` read-only at `/mnt/disk`
 and `/dev/disk0p2` read-write at `/mnt/disk/DATA`. Diskless boot continues
-with warnings; keep just the tmpfs row to omit disk requests.
+with warnings; keep just the two tmpfs rows to omit disk requests.
 The kernel parses the archive and loads ELF segments; QEMU
 does not set the userspace PC.
 

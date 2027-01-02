@@ -82,6 +82,37 @@ impl OpenState {
 }
 
 impl OpenDescription {
+    /// Retain the backing and mount independently of this descriptor slot.
+    /// # Arguments
+    /// * `writable` - Require an open for writing as well as reading.
+    /// # Returns
+    /// Store and pinned location. May wait for the description lease; no I/O.
+    /// # Errors
+    /// `EACCES` for incompatible access, `ENOTSUP` for non-mappable descriptions.
+    pub(crate) fn mapping(
+        &self,
+        writable: bool,
+    ) -> Result<
+        (
+            alloc::sync::Arc<crate::memory::page_store::PageStore>,
+            super::vfs::Location,
+        ),
+        Errno,
+    > {
+        if self.location().node().kind != Kind::File {
+            return Err(errno::ENOTSUP);
+        }
+        // Open already checked mount writability. Access bits are immutable.
+        if !self.flags.read || (writable && !self.flags.write) {
+            return Err(errno::EACCES);
+        }
+        let store = self
+            .state
+            .with(|state| state.file().page_store())
+            .ok_or(errno::ENOTSUP)?;
+        Ok((store, self.location().clone()))
+    }
+
     pub(super) fn seek(&self, displacement: i64, whence: u8) -> Result<usize, Errno> {
         self.state.with(|state| {
             let current = state.offset;

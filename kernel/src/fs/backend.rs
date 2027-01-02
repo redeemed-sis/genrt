@@ -384,6 +384,11 @@ pub(super) trait Backend: Send + Sync + Sized + 'static {
 /// Typed per-open object, erased only after construction. Drop releases local
 /// resources without blocking or flushing. Transfers borrow the OFD's staging.
 pub(super) trait FileOps: Send + 'static {
+    // Opt in only when file I/O and VM share exactly the same frames.
+    fn page_store(&self) -> Option<Arc<crate::memory::page_store::PageStore>> {
+        None
+    }
+
     fn private_owner(&self) -> Option<Arc<dyn crate::device::ImagePrivate>> {
         None
     }

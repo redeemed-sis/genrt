@@ -103,6 +103,10 @@ pub const SYS_SYMLINKAT: usize = 55;
 pub const SYS_READLINKAT: usize = 56;
 /// Create a regular or special entry without opening it.
 pub const SYS_MKNODAT: usize = 57;
+/// Install anonymous or shared file-backed user pages.
+pub const SYS_MMAP: usize = 58;
+/// Detach user mappings over a page interval.
+pub const SYS_MUNMAP: usize = 59;
 
 // Picolibc <time.h> values are passed through unchanged.
 const CLOCK_REALTIME: isize = 1;
@@ -191,6 +195,15 @@ fn dispatch_other(
             let _window = crate::sync::task::TaskWindow::enter();
             let target = (nr == SYS_DUP2).then_some(request.arg(1));
             let result = process::dup_current_fd(request.arg(0), target);
+            context.set_syscall_result(errno::syscall_ret(result));
+            Ok(())
+        }
+        SYS_MMAP | SYS_MUNMAP => {
+            let result = if nr == SYS_MMAP {
+                process::mmap_current(*request.args())
+            } else {
+                process::munmap_current(request.arg(0), request.arg(1))
+            };
             context.set_syscall_result(errno::syscall_ret(result));
             Ok(())
         }
@@ -303,7 +316,6 @@ fn sys_close(context: &mut ActiveContext<'_>, request: SyscallRequest) {
 }
 
 fn sys_fork(context: &mut ActiveContext<'_>) {
-    let _window = crate::sync::task::TaskWindow::enter();
     let result = process::fork_current(context);
     context.set_syscall_result(errno::syscall_ret(result));
 }

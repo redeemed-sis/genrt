@@ -1,4 +1,4 @@
-//! Flat namespace over the device registry. The VFS owns all live inodes,
+//! Device registry and the empty shm mountpoint. The VFS owns all live inodes,
 //! bindings and offsets. Device I/O borrows the OFD buffer directly.
 
 use super::{
@@ -22,11 +22,16 @@ const ROOT: Node = Node {
     kind: Kind::Directory,
 };
 
+const SHM: Node = Node {
+    id: 2,
+    kind: Kind::Directory,
+};
+
 // The registry only appends, so neither existing inode numbers nor directory
 // cookies change when the next device appears.
 fn node(index: usize, entry: &Registration) -> Node {
     Node {
-        id: index as u64 + 2,
+        id: index as u64 + 3,
         kind: Kind::Device(entry.kind),
     }
 }
@@ -48,8 +53,18 @@ impl Backend for DevFs {
     }
 
     fn lookup(&self, parent: &Inode<Self>, name: &[u8]) -> Result<Child<Self::InodeData>, Errno> {
+        if parent.node == SHM {
+            return Err(errno::ENOENT);
+        }
         if parent.node != ROOT {
             return Err(errno::ENOTDIR);
+        }
+        if name == b"shm" {
+            return Ok(Child {
+                node: SHM,
+                name: name.to_vec(),
+                data: None,
+            });
         }
         let (index, entry) = self
             .0
@@ -105,7 +120,9 @@ impl Backend for DevFs {
 
     fn open(&self, inode: Arc<Inode<Self>>, _: &Dentry, flags: OpenFlags) -> Result<Open, Errno> {
         let Some(entry) = &inode.data else {
-            return Ok(Open::Directory(self.0.clone()));
+            return Ok(Open::Directory(
+                (inode.node == ROOT).then(|| self.0.clone()),
+            ));
         };
         if flags.truncate && self.terminal(&inode).is_none() {
             return Err(errno::EINVAL);
@@ -147,7 +164,7 @@ impl DeviceFile for Raw {
 }
 
 pub(super) enum Open {
-    Directory(Arc<Registry>),
+    Directory(Option<Arc<Registry>>),
     Device(Box<dyn DeviceFile>),
     Storage(Raw),
 }
@@ -225,14 +242,19 @@ impl FileOps for Open {
         let Self::Directory(registry) = self else {
             return Err(errno::ENOTDIR);
         };
+        let Some(registry) = registry else {
+            return progress(offset, 0);
+        };
         registry.with_entries(|entries| {
             dirent::batch(
                 out,
                 offset,
-                entries
-                    .iter()
-                    .enumerate()
-                    .map(|(i, e)| (e.name.as_bytes(), node(i, e))),
+                core::iter::once((b"shm".as_slice(), SHM)).chain(
+                    entries
+                        .iter()
+                        .enumerate()
+                        .map(|(i, e)| (e.name.as_bytes(), node(i, e))),
+                ),
                 Ok,
             )
         })

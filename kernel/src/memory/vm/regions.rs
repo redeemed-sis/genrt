@@ -1,16 +1,24 @@
-//! The program break bounds the owned prefix `[base, page_ceil(current))`.
-//! Only the byte boundary, not a second list of physical frames, is tracked.
+//! The program break and ordered mappings share one gap and one root.
 
+mod mappings;
+use super::UserMapFlags;
 use super::pages::DataPages;
 use super::{OwnedUserAddressSpace, StagedUserAddressSpace, VmError, current_user_address_space};
 use crate::memory::{PAGE_SIZE, align_up};
+use alloc::vec::Vec;
+use mappings::Mapping;
 
-/// Exclusive heap capability. Kept in the image except during a synchronous
-/// operation on its sole running thread. Like the root, it is released explicitly.
-pub(crate) struct ProgramBreak {
-    pages: DataPages,
+struct ProgramBreak {
     base: usize,
     current: usize,
+}
+
+/// Dynamic mappings of a single image. Checked out by its sole thread;
+/// the root identity stays published even while that thread sleeps.
+pub(crate) struct UserRegions {
+    pages: DataPages,
+    brk: ProgramBreak,
+    mappings: Vec<Mapping>,
     stack_guard: usize,
 }
 
@@ -23,12 +31,12 @@ impl StagedUserAddressSpace {
     /// Success without allocating pages or blocking.
     /// # Errors
     /// Invalid or repeated layout, arithmetic overflow or no space for a guard.
-    pub(crate) fn init_brk(
+    pub(crate) fn init_regions(
         &mut self,
         segments: impl Iterator<Item = (usize, usize)>,
         stack_base: usize,
     ) -> Result<(), VmError> {
-        if self.program_break.is_some() {
+        if self.regions.is_some() {
             return Err(VmError::AlreadyMapped);
         }
         let mut end = 0;
@@ -42,68 +50,78 @@ impl StagedUserAddressSpace {
         if base == 0 || base > stack_guard || !stack_base.is_multiple_of(PAGE_SIZE) {
             return Err(VmError::InvalidRange);
         }
-        self.program_break = Some(ProgramBreak {
+        self.regions = Some(UserRegions {
             pages: DataPages::new(self.root_pa),
-            base,
-            current: base,
+            brk: ProgramBreak {
+                base,
+                current: base,
+            },
+            mappings: Vec::new(),
             stack_guard,
         });
         Ok(())
     }
 
-    /// Eagerly copy heap pages into a distinct, unpublished child root.
+    /// Copy private pages and pin shared pages into a distinct, unpublished child root.
     /// # Arguments
     /// * `parent` - Current parent's exclusively held, stable heap.
     /// # Returns
     /// Success after copying all mapped pages in task context outside locks.
     /// # Errors
     /// Existing heap, allocation or mapping failure. Rolls back partial copies.
-    pub(crate) fn clone_brk(&mut self, parent: &ProgramBreak) -> Result<(), VmError> {
-        if self.program_break.is_some() {
+    pub(crate) fn clone_regions(&mut self, parent: &UserRegions) -> Result<(), VmError> {
+        if self.regions.is_some() {
             return Err(VmError::AlreadyMapped);
         }
-        let mut child = ProgramBreak {
+        let mut child = UserRegions {
             pages: DataPages::new(self.root_pa),
-            base: parent.base,
-            current: parent.base,
+            brk: ProgramBreak {
+                base: parent.brk.base,
+                current: parent.brk.base,
+            },
+            mappings: Vec::new(),
             stack_guard: parent.stack_guard,
         };
-        child.resize(parent.current, Some(&parent.pages))?;
-        self.program_break = Some(child);
+        child.resize(parent.brk.current, Some(&parent.pages))?;
+        if let Err(error) = child.clone_mappings(parent) {
+            child.release();
+            return Err(error);
+        }
+        self.regions = Some(child);
         Ok(())
     }
 }
 
 impl OwnedUserAddressSpace {
-    /// Check out just the heap, leaving the published identity readable.
+    /// Check out the dynamic mappings, leaving the published identity readable.
     /// # Returns
     /// Unique capability for the current eligible CPU/root, or none for an
     /// inactive, retained, foreign or already borrowed heap. No allocation.
-    pub(crate) fn take_current_brk(&mut self) -> Option<ProgramBreak> {
-        self.take_brk_for(current_user_address_space())
+    pub(crate) fn take_current_regions(&mut self) -> Option<UserRegions> {
+        self.take_regions_for(current_user_address_space())
     }
 
-    fn take_brk_for(&mut self, current: Option<super::AddressSpaceId>) -> Option<ProgramBreak> {
+    fn take_regions_for(&mut self, current: Option<super::AddressSpaceId>) -> Option<UserRegions> {
         if current != Some(self.id) {
             return None;
         }
-        self.program_break.take()
+        self.regions.take()
     }
 
-    /// End the synchronous heap operation before permitting any handoff.
+    /// Return the checked out regions to the same image.
     /// # Arguments
-    /// * `program_break` - The capability taken from this owner.
+    /// * `regions` - The capability taken from this owner.
     /// # Returns
     /// Restores ownership without allocation or blocking.
     /// # Panics
     /// Panics on a mismatched root or duplicate return.
-    pub(crate) fn restore_brk(&mut self, program_break: ProgramBreak) {
-        assert!(self.program_break.is_none() && self.id.root_pa() == program_break.pages.root);
-        self.program_break = Some(program_break);
+    pub(crate) fn restore_regions(&mut self, regions: UserRegions) {
+        assert!(self.regions.is_none() && self.id.root_pa() == regions.pages.root);
+        self.regions = Some(regions);
     }
 }
 
-impl ProgramBreak {
+impl UserRegions {
     /// Query or adjust this process's byte break in a nonblocking task window.
     /// # Arguments
     /// * `requested` - Absolute byte address, or zero to query.
@@ -116,35 +134,40 @@ impl ProgramBreak {
     }
 
     fn resize(&mut self, requested: usize, source: Option<&DataPages>) -> Result<usize, VmError> {
-        if requested == 0 || requested == self.current {
-            return Ok(self.current);
+        if requested == 0 || requested == self.brk.current {
+            return Ok(self.brk.current);
         }
-        if !(self.base..=self.stack_guard).contains(&requested) {
+        let limit = self
+            .mappings
+            .first()
+            .map_or(self.stack_guard, |m| m.range.start);
+        if !(self.brk.base..=limit).contains(&requested) {
             return Err(VmError::InvalidRange);
         }
-        let old_end = align_up(self.current, PAGE_SIZE).ok_or(VmError::InvalidRange)?;
+        let old_end = align_up(self.brk.current, PAGE_SIZE).ok_or(VmError::InvalidRange)?;
         let new_end = align_up(requested, PAGE_SIZE).ok_or(VmError::InvalidRange)?;
-        if requested < self.current {
-            self.pages.remove(new_end..old_end);
+        if requested < self.brk.current {
+            self.pages.remove(new_end..old_end, true);
         } else {
-            self.pages.install(old_end..new_end, source)?;
-            if self.current < old_end {
+            self.pages
+                .install_private(old_end..new_end, source, UserMapFlags::WRITE)?;
+            if self.brk.current < old_end {
                 // Userspace can dirty the unused tail after a shrink. Clear newly
                 // visible bytes only after every fallible mapping has succeeded.
                 self.pages
-                    .zero_tail(self.current, requested.min(old_end) - self.current);
+                    .zero_tail(self.brk.current, requested.min(old_end) - self.brk.current);
             }
         }
-        self.current = requested;
+        self.brk.current = requested;
         Ok(requested)
     }
 
     /// Consume every mapped frame of a terminal or discarded image.
     /// # Returns
-    /// Nothing. Work scales with the mapped pages. Call outside locks in task
+    /// Nothing. May wait to release pins. Call outside locks in task
     /// context, only for an inactive root or the current thread at exit.
     pub(crate) fn release(mut self) {
-        self.pages.remove(self.base..self.current);
+        self.detach_all();
     }
 }
 

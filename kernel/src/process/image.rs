@@ -7,7 +7,7 @@ use crate::{
     memory::{
         self,
         user::{self, OwnedUserStack, USER_STACK_TOP},
-        vm::{ProgramBreak, StagedUserAddressSpace, VmError},
+        vm::{StagedUserAddressSpace, UserRegions, VmError},
     },
 };
 
@@ -38,13 +38,13 @@ pub(super) fn load_user_image(
     }
 }
 
-// Both callers hold a TaskWindow, so the sole live thread cannot hand off,
-// exec or be reaped. Leave the address-space ID visible to remote queries.
-pub(super) fn with_current_brk<T>(
-    work: impl FnOnce(&mut ProgramBreak) -> Result<T, VmError>,
+// The sole thread may park while resolving a store. Neither exec nor
+// reaping can run against its image. PTE edits exclude handoff locally.
+pub(super) fn with_current_regions<T>(
+    work: impl FnOnce(&mut UserRegions) -> Result<T, errno::Errno>,
 ) -> Result<T, errno::Errno> {
     let pid = current_process_id().ok_or(errno::EINVAL)?;
-    let mut program_break = {
+    let mut regions = {
         let mut table = table_mut();
         let process = &mut table.slot_mut(pid).ok_or(errno::EINVAL)?.process;
         if process.state != ProcessState::Running
@@ -57,16 +57,16 @@ pub(super) fn with_current_brk<T>(
             .image
             .address_space
             .as_mut()
-            .and_then(|owner| owner.take_current_brk())
+            .and_then(|owner| owner.take_current_regions())
             .ok_or(errno::EINVAL)?
     };
-    let result = work(&mut program_break);
+    let result = work(&mut regions);
     table_mut()
         .slot_mut(pid)
         .and_then(|slot| slot.process.resources.image.address_space.as_mut())
-        .expect("running heap owner disappeared")
-        .restore_brk(program_break);
-    result.map_err(vm_errno)
+        .expect("running image owner disappeared")
+        .restore_regions(regions);
+    result
 }
 
 /// Query or resize the current process's heap during syscall task work.
@@ -77,7 +77,32 @@ pub(super) fn with_current_brk<T>(
 /// # Errors
 /// EINVAL for invalid ownership or address, ENOMEM for frame exhaustion.
 pub(crate) fn brk_current(requested: usize) -> Result<usize, errno::Errno> {
-    with_current_brk(|brk| brk.set(requested))
+    with_current_regions(|regions| regions.set(requested).map_err(vm_errno))
+}
+
+/// Install a mapping on the running image in preemptible task context.
+/// # Arguments
+/// * `args` - Six raw mmap arguments in ABI order.
+/// # Returns
+/// Virtual base. May allocate or wait for backing storage.
+/// # Errors
+/// Invalid image, unsupported mapping, FD access failure or insufficient memory.
+pub(crate) fn mmap_current(args: [usize; 6]) -> Result<usize, errno::Errno> {
+    with_current_regions(|regions| {
+        regions.map(args, |fd, write| super::current_fd(fd)?.mapping(write))
+    })
+}
+
+/// Remove part or all of one or more mappings.
+/// # Arguments
+/// * `start` - Page-aligned start.
+/// * `len` - Nonzero length in bytes.
+/// # Returns
+/// Zero. May allocate split metadata or wait for backing storage.
+/// # Errors
+/// Invalid image, alignment, length, overflow or allocation failure.
+pub(crate) fn munmap_current(start: usize, len: usize) -> Result<usize, errno::Errno> {
+    with_current_regions(|regions| regions.unmap(start, len))
 }
 
 /// Kernel-owned argv/envp captured before staging or committing a process image.
@@ -165,7 +190,7 @@ fn build_initial_user_stack(
     let arg_bytes = (table_bytes + args.string_bytes).next_multiple_of(memory::PAGE_SIZE);
     let mapping_size = USER_STACK_SIZE + arg_bytes;
     staged
-        .init_brk(
+        .init_regions(
             image
                 .segments()
                 .iter()

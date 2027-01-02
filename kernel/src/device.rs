@@ -273,7 +273,7 @@ impl Registry {
             return Err(errno::ENAMETOOLONG);
         }
         if id.major == 0
-            || matches!(name, "" | "." | "..")
+            || matches!(name, "" | "." | ".." | "shm")
             || !name
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))

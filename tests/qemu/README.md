@@ -241,6 +241,9 @@ remain uninstrumented and reject diagnostic kernel markers.
   `taskset 1 rtbench` run. `tmpfs-diskless` runs the real initializer with
   stock fstab and the production shell, checks `mount` output in `/tmp`, then
   verifies [concurrent temporary creation and cleanup](user/temporary_files.h).
+  [Shared memory](user/shared_memory.h) checks private vs shared fork,
+  faults and unmapping before init, then independently opened mappings at
+  different addresses, exec, unlink, quota and unmount after init.
   `wait-any` checks concurrent fork/exec batches,
   foreign and stale PIDs, status-pointer retry and unsupported selectors.
   [`realtime-clock`](user/realtime.h) verifies the boot epoch, calendar
